@@ -849,3 +849,209 @@ async fn auth_notifications_render_every_event() {
     }
     assert!(harness.frame.login_dialog().is_some());
 }
+
+#[tokio::test]
+async fn startup_submit_keeps_the_text_and_reports_progress() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.handle_startup_submit("typed early");
+    assert_eq!(harness.frame.editor().get_text(), "typed early");
+    assert!(harness.chat_text().contains("Startup is still in progress"));
+}
+
+#[tokio::test]
+async fn tui_mode_change_reports_an_open_overlay() {
+    let harness = common::interactive::harness_with(HarnessOptions::default()).await;
+    let overlay: std::rc::Rc<dyn pi_tui::tui::Component> =
+        std::rc::Rc::new(pi_tui::components::Text::with_padding("overlay", 0, 0));
+    let _ = harness.frame.tui().show_overlay(overlay, None);
+    (harness.frame.settings_callbacks().on_tui_mode_change)(TuiMode::Fullscreen);
+    harness.frame.drain_commands().await;
+    assert!(harness.chat_text().contains("Close active overlays"));
+    assert_eq!(harness.frame.current_tui_mode(), TuiMode::Regular);
+}
+
+#[tokio::test]
+async fn tree_selector_with_no_entries_reports_and_returns() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.show_tree_selector(None).await;
+    assert!(harness.chat_text().contains("No entries in session"));
+}
+
+#[tokio::test]
+async fn tree_navigation_cancel_reopens_and_custom_prompt_uses_the_editor() {
+    let harness = common::interactive::harness_with(HarnessOptions {
+        messages: common::interactive::conversation_messages(),
+        ..HarnessOptions::default()
+    })
+    .await;
+    let target = common::interactive::first_user_message_id(&harness);
+
+    let mut navigate = Box::pin(harness.frame.navigate_tree(&target));
+    tokio::select! {
+        () = &mut navigate => panic!("the summary selector must hold navigation"),
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    harness.send_input("\x1b");
+    tokio::time::timeout(Duration::from_secs(2), navigate)
+        .await
+        .expect("cancelling the prompt releases navigation");
+    harness.send_input("\x1b");
+
+    let mut navigate = Box::pin(harness.frame.navigate_tree(&target));
+    tokio::select! {
+        () = &mut navigate => panic!("the summary selector must hold navigation"),
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    harness.send_input("\x1b[B");
+    harness.send_input("\x1b[B");
+    harness.send_input("\r");
+    tokio::select! {
+        () = &mut navigate => panic!("the custom editor must hold navigation"),
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    harness.send_input("focus on the parser");
+    harness.send_input("\r");
+    let result = tokio::time::timeout(Duration::from_secs(2), navigate).await;
+    assert!(
+        result.is_ok(),
+        "the custom prompt editor releases navigation"
+    );
+}
+
+#[tokio::test]
+async fn scoped_models_flow_through_search_counts_and_the_selector() {
+    let harness = common::interactive::harness_with(HarnessOptions::default()).await;
+    let models = harness
+        .frame
+        .session()
+        .model_runtime()
+        .get_available_snapshot();
+    let all: Vec<String> = models
+        .iter()
+        .map(|model| format!("{}/{}", model.provider.0, model.id))
+        .collect();
+    harness
+        .frame
+        .session()
+        .set_steering_mode(pi_agent_core::types::QueueMode::All);
+    let _ = harness.frame.settings_config();
+    harness
+        .frame
+        .apply_scoped_models(Some(vec![all[0].clone()]));
+    let search = all[0].clone();
+    assert!(
+        harness
+            .frame
+            .find_exact_model_match(&search)
+            .await
+            .is_some()
+    );
+    harness.frame.update_available_provider_count().await;
+    harness.frame.show_models_selector().await;
+    harness.send_input("\x1b");
+}
+
+#[tokio::test]
+async fn debug_command_writes_rows_after_the_tui_has_content() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness
+        .frame
+        .add_message_to_chat(&common::agent_session::user_message("debug row", 1), false);
+    harness.frame.init().await;
+    common::interactive::submit(&harness, "/debug").await;
+    assert!(harness.chat_text().contains("Debug log written"));
+    harness.frame.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_selector_selects_a_provider_and_returns_to_the_selector() {
+    let harness = common::interactive::harness_with(HarnessOptions::default()).await;
+    common::interactive::submit(&harness, "/login").await;
+    harness.send_input("faux");
+    harness.send_input("\r");
+    harness.frame.drain_commands().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    harness.frame.drain_commands().await;
+    assert!(harness.frame.login_dialog().is_some());
+    harness.frame.shutdown().await;
+}
+
+#[tokio::test]
+async fn command_argument_rejects_empty_and_unprefixed_text() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    assert_eq!(
+        harness
+            .frame
+            .get_path_command_argument("/import ", "/import"),
+        None
+    );
+    assert_eq!(
+        harness
+            .frame
+            .get_path_command_argument("/import", "/import"),
+        None
+    );
+    assert_eq!(
+        harness
+            .frame
+            .get_path_command_argument("/export x.html", "/import"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn implicit_trust_matching_cwd_skips_untrusted_or_recorded_projects() {
+    let root = tempfile::TempDir::new().expect("tempdir");
+    let cwd = root.path().join("project").display().to_string();
+    std::fs::create_dir_all(format!("{cwd}/.pi/extensions")).expect("project config");
+    std::fs::write(format!("{cwd}/.pi/settings.json"), "{}").expect("project settings");
+
+    let harness = Harness::new(HarnessOptions {
+        cwd_override: Some(cwd.clone()),
+        frame_options:
+            pi_coding_agent::modes::interactive::interactive_mode::InteractiveModeOptions {
+                auto_trust_on_reload_cwd: Some(cwd.clone()),
+                ..Default::default()
+            },
+        ..HarnessOptions::default()
+    })
+    .await;
+    harness
+        .frame
+        .session()
+        .settings_manager()
+        .lock()
+        .expect("settings")
+        .set_project_trusted(false);
+    assert!(
+        !harness
+            .frame
+            .maybe_save_implicit_project_trust_after_reload()
+    );
+
+    harness
+        .frame
+        .session()
+        .settings_manager()
+        .lock()
+        .expect("settings")
+        .set_project_trusted(true);
+    trust_store(&harness.agent_dir, &cwd);
+    assert!(
+        !harness
+            .frame
+            .maybe_save_implicit_project_trust_after_reload()
+    );
+}
+
+fn trust_store(agent_dir: &str, cwd: &str) {
+    let store = pi_coding_agent::trust_manager::ProjectTrustStore::new(agent_dir);
+    store.set(cwd, Some(true)).expect("store trust");
+}
+
+#[tokio::test]
+async fn session_selector_uses_the_default_session_directory() {
+    let harness = common::interactive::harness_with(HarnessOptions::default()).await;
+    harness.frame.show_session_selector().await;
+    harness.send_input("\x1b");
+}

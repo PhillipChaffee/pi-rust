@@ -247,7 +247,8 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 is_error,
                 ..
             } => {
-                if let Some(component) = self.pending_tools.borrow().get(&tool_call_id).cloned() {
+                let component = self.pending_tools.borrow().get(&tool_call_id).cloned();
+                if let Some(component) = component {
                     component.update_result(result, is_error, false);
                     self.pending_tools.borrow_mut().remove(&tool_call_id);
                     self.tui.request_render(false);

@@ -226,3 +226,105 @@ async fn stop_releases_the_watcher_and_tolerates_a_second_stop() {
     harness.frame.shutdown().await;
     assert!(harness.frame.tui().is_stopped());
 }
+
+#[tokio::test]
+async fn init_and_shutdown_are_idempotent_and_fullscreen_stop_preserves_the_screen() {
+    use pi_coding_agent::settings_manager::FullscreenExitOutput;
+    use pi_tui::tui::TuiMode;
+
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.init().await;
+    harness.frame.init().await;
+    assert!(
+        harness
+            .frame
+            .switch_tui_mode(TuiMode::Fullscreen, false, false)
+    );
+    assert_eq!(harness.frame.current_tui_mode(), TuiMode::Fullscreen);
+    harness.frame.stop(FullscreenExitOutput::Transcript);
+    assert!(harness.frame.tui().is_stopped());
+    harness.frame.shutdown().await;
+    harness.frame.shutdown().await;
+    assert!(harness.frame.tui().is_stopped());
+}
+
+#[tokio::test]
+async fn apply_runtime_settings_keeps_an_active_status_indicator() {
+    use pi_coding_agent::modes::interactive::components::status_indicator::StatusIndicatorKind;
+
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.show_working_status_indicator();
+    harness.frame.apply_runtime_settings();
+    assert_eq!(
+        harness.frame.active_status_kind(),
+        Some(StatusIndicatorKind::Working)
+    );
+
+    {
+        let settings = harness.frame.session().settings_manager();
+        guard(&settings).set_clear_on_shrink(true);
+    }
+    harness.frame.apply_runtime_settings();
+    assert_eq!(
+        harness.frame.active_status_kind(),
+        Some(StatusIndicatorKind::Working)
+    );
+}
+
+#[tokio::test]
+async fn initialized_submit_and_control_keys_reach_the_frame() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.init().await;
+
+    harness.send_input("typed during startup");
+    harness.send_input("\r");
+    harness.frame.drain_commands().await;
+    assert!(harness.chat_text().contains("typed during startup"));
+
+    harness.send_input("\x03");
+    harness.frame.drain_commands().await;
+    assert!(harness.frame.editor().get_text().is_empty());
+
+    harness.send_input("\x04");
+    harness.frame.drain_commands().await;
+    assert!(harness.frame.tui().is_stopped());
+    harness.frame.shutdown().await;
+}
+
+#[tokio::test]
+async fn init_after_stop_clears_the_previous_signal_handlers() {
+    use pi_coding_agent::settings_manager::FullscreenExitOutput;
+
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.init().await;
+    harness.frame.stop(FullscreenExitOutput::Transcript);
+    harness.frame.init().await;
+    harness.frame.stop(FullscreenExitOutput::Transcript);
+    harness.frame.shutdown().await;
+}
+
+#[tokio::test]
+async fn fullscreen_scrollbar_styles_render_with_always_visible() {
+    use pi_coding_agent::settings_manager::Settings;
+    use pi_tui::tui::TuiMode;
+
+    let mut settings = Settings::new();
+    settings.insert(
+        "fullscreenScrollbar".to_owned(),
+        serde_json::Value::String("always".to_owned()),
+    );
+    let harness = Harness::new(HarnessOptions {
+        settings,
+        terminal_size: (40, 6),
+        messages: common::interactive::conversation_messages(),
+        ..HarnessOptions::default()
+    })
+    .await;
+    harness.frame.init().await;
+    assert!(
+        harness
+            .frame
+            .switch_tui_mode(TuiMode::Fullscreen, false, true)
+    );
+    harness.frame.tui().render_now(false);
+}

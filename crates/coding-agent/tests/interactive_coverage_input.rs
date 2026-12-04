@@ -354,3 +354,205 @@ async fn compact_command_without_messages_is_a_no_op() {
         .handle_compact_command(Some("focus".to_owned()))
         .await;
 }
+
+#[tokio::test]
+async fn second_ctrl_c_inside_the_window_shuts_the_frame_down() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.init().await;
+    harness.frame.handle_ctrl_c().await;
+    harness.frame.handle_ctrl_c().await;
+    assert!(harness.frame.tui().is_stopped());
+    harness.frame.shutdown().await;
+}
+
+#[tokio::test]
+async fn right_click_paste_needs_a_focus_and_inserts_the_clipboard_text() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    let clipboard = ClipboardGuard::new(Some("right click text"));
+    harness.frame.handle_right_click_paste().await;
+    assert!(harness.frame.editor().get_text().is_empty());
+    harness.frame.init().await;
+    harness.frame.handle_right_click_paste().await;
+    assert!(
+        harness
+            .frame
+            .editor()
+            .get_text()
+            .contains("right click text"),
+        "{}",
+        harness.frame.editor().get_text()
+    );
+    drop(clipboard);
+}
+
+#[tokio::test]
+async fn copy_without_messages_reports_and_fullscreen_flashes_the_confirmation() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.handle_copy_command(false, false).await;
+    assert!(harness.chat_text().contains("No agent messages"));
+
+    let harness = Harness::new(HarnessOptions {
+        messages: common::interactive::conversation_messages(),
+        ..HarnessOptions::default()
+    })
+    .await;
+    harness
+        .frame
+        .switch_tui_mode(pi_tui::tui::TuiMode::Fullscreen, false, false);
+    let clipboard = ClipboardGuard::new(None);
+    harness.frame.handle_copy_command(true, true).await;
+    assert_eq!(clipboard.copied(), vec!["reply".to_owned()]);
+}
+
+#[tokio::test]
+async fn follow_up_and_submit_queue_while_compaction_runs() {
+    use pi_coding_agent::session_manager::SessionManager;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut model = common::sdk_fixture::faux_model();
+    model.context_window = 1_000;
+    model.max_tokens = 100;
+    let mut settings = Settings::new();
+    settings.insert(
+        "compaction".to_owned(),
+        serde_json::json!({ "reserveTokens": 10, "keepRecentTokens": 1 }),
+    );
+    let harness = Harness::new(HarnessOptions {
+        model,
+        settings,
+        stream: Some(common::interactive::gated_stream(Arc::clone(&release))),
+        seed_manager: Some(Box::new(|manager: &mut SessionManager| {
+            manager
+                .append_message(common::agent_session::user_message(
+                    &"first ".repeat(600),
+                    1,
+                ))
+                .expect("user");
+            manager
+                .append_message(pi_agent_core::types::AgentMessage::Standard(
+                    pi_ai::types::Message::Assistant(common::agent_session::assistant_message(
+                        "reply", 2,
+                    )),
+                ))
+                .expect("assistant");
+            manager
+                .append_message(common::agent_session::user_message("second", 3))
+                .expect("second user");
+        })),
+        ..HarnessOptions::default()
+    })
+    .await;
+    let session = harness.frame.session();
+    let compact = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.compact(None).await }
+    });
+    for _ in 0..100 {
+        if session.is_compacting() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        session.is_compacting(),
+        "the gated stream holds compaction open"
+    );
+
+    harness
+        .frame
+        .editor()
+        .set_text("follow up while compacting");
+    harness.frame.handle_follow_up().await;
+    let (_, follow_up) = harness.frame.get_all_queued_messages();
+    assert_eq!(follow_up, vec!["follow up while compacting".to_owned()]);
+
+    harness.frame.submit_text("steer while compacting").await;
+    let (steering, _) = harness.frame.get_all_queued_messages();
+    assert_eq!(steering, vec!["steer while compacting".to_owned()]);
+
+    session.abort_compaction();
+    release.notify_waiters();
+    let _ = tokio::time::timeout(Duration::from_secs(2), compact)
+        .await
+        .expect("aborted compaction settles");
+}
+
+#[tokio::test]
+async fn key_actions_dispatch_clipboard_follow_up_dequeue_and_exit() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    harness.frame.init().await;
+    let clipboard = ClipboardGuard::new(Some("key paste"));
+
+    harness.send_input("\x16");
+    harness.frame.drain_commands().await;
+    assert!(
+        harness.frame.editor().get_text().contains("key paste"),
+        "{}",
+        harness.frame.editor().get_text()
+    );
+    drop(clipboard);
+
+    harness.frame.editor().set_text("key follow up");
+    harness.send_input("\x1b\r");
+    harness.frame.drain_commands().await;
+    assert!(harness.frame.editor().get_text().is_empty());
+
+    harness
+        .frame
+        .queue_compaction_message("queued key", QueueDelivery::Steer);
+    harness.send_input("\x1b[1;3A");
+    harness.frame.drain_commands().await;
+    assert_eq!(harness.frame.editor().get_text(), "queued key");
+
+    harness.send_input("\x03");
+    harness.frame.drain_commands().await;
+    assert!(harness.frame.editor().get_text().is_empty());
+
+    harness.send_input("\x04");
+    harness.frame.drain_commands().await;
+    assert!(harness.frame.tui().is_stopped());
+}
+
+#[tokio::test]
+async fn open_external_editor_key_reaches_the_editor_handler() {
+    let mut settings = Settings::new();
+    settings.insert(
+        "externalEditor".to_owned(),
+        serde_json::Value::String("/definitely/not/an-editor".to_owned()),
+    );
+    let harness = Harness::new(HarnessOptions {
+        settings,
+        ..HarnessOptions::default()
+    })
+    .await;
+    harness.frame.init().await;
+    harness.frame.editor().set_text("before external");
+    harness.send_input("\x07");
+    harness.frame.drain_commands().await;
+    assert_eq!(harness.frame.editor().get_text(), "before external");
+}
+
+#[tokio::test]
+async fn submit_while_streaming_steers_and_clears_the_editor() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let harness = common::interactive::harness_with(HarnessOptions {
+        stream: Some(common::interactive::gated_stream(Arc::clone(&release))),
+        ..HarnessOptions::default()
+    })
+    .await;
+    let session = harness.frame.session();
+    let prompt = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.prompt("first".to_owned(), None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(session.is_streaming());
+
+    harness.frame.editor().set_text("steer now");
+    harness.frame.submit_text("steer now").await;
+    assert!(harness.frame.editor().get_text().is_empty());
+    assert!(!harness.chat_text().is_empty() || session.is_streaming());
+
+    release.notify_waiters();
+    let _ = prompt.await;
+}

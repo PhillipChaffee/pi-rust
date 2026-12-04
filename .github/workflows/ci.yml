@@ -31,12 +31,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # The instrumented workspace suite grew past the old 20-minute bound when
-    # the interactive frame's coverage suites landed (#131); tests finish in
-    # ~14 minutes, the llvm-cov report takes the rest, and a cold sccache
-    # build pushes the job past 31 minutes. 45 keeps the report step inside
-    # the bound while still capping a hung network gate.
-    timeout-minutes: 45  # bounds a hung network gate; GitHub's default is 360
+    # Leave room for the instrumented build and both coverage reports (#131).
+    timeout-minutes: 45
     env:
       # sccache fronts rustc for the build-heavy steps below so repeated runs
       # stop rebuilding the instrumented 57K-line tree from scratch. GitHub
@@ -143,10 +139,14 @@ jobs:
       # The gate's thresholds are the only failure signal, and --lcov
       # suppresses the per-file table. Print the totals and the uncovered
       # function count on every run, pass or fail, so a red gate names the
-      # metric that missed.
+      # metric that missed. Regenerate lcov here from the collected profile
+      # data: a gate that the job bound cuts off never reaches its own
+      # --lcov write, and the line-level report is what makes a red gate
+      # actionable.
       - name: Coverage summary
         if: always()
         run: |
+          cargo llvm-cov report --workspace --lcov --ignore-filename-regex '(^|/)tests\.rs$' --output-path lcov.info
           cargo llvm-cov report --workspace --json --summary-only --ignore-filename-regex '(^|/)tests\.rs$' > coverage.json
           python3 - <<'PY'
           import json
@@ -172,9 +172,7 @@ jobs:
           for missing, filename in sorted(rows, reverse=True)[:30]:
               print(f"uncovered lines {missing:6}  {filename}")
           PY
-      # The lcov and JSON reports are the only line-level record of a run the
-      # cancelled-timeout era lost; keep them on the run so a red gate can be
-      # read without rerunning it.
+      # Preserve coverage details so failed gates can be investigated offline.
       - name: Upload coverage report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4

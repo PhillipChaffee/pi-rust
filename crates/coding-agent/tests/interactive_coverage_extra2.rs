@@ -1079,3 +1079,355 @@ async fn session_info_renders_multi_model_cost_breakdown() {
     assert!(text.contains("multi model"), "{text}");
     assert!(text.contains("Cost"), "{text}");
 }
+
+#[tokio::test]
+async fn auto_retry_and_summarization_events_drive_the_status_rows() {
+    use pi_coding_agent::core::agent_session::AgentSessionEvent;
+    use pi_coding_agent::core::agent_session::SummarizationSource;
+    use pi_coding_agent::modes::interactive::components::status_indicator::StatusIndicatorKind;
+
+    let harness = Harness::new(HarnessOptions::default()).await;
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::AutoRetryStart {
+            attempt: 1,
+            max_attempts: 3,
+            delay_ms: 10,
+            error_message: "overloaded".to_owned(),
+        });
+    assert_eq!(
+        harness.frame.active_status_kind(),
+        Some(StatusIndicatorKind::Retry)
+    );
+
+    harness.frame.handle_event(AgentSessionEvent::AutoRetryEnd {
+        success: false,
+        attempt: 1,
+        final_error: Some("still overloaded".to_owned()),
+    });
+    assert_eq!(harness.frame.active_status_kind(), None);
+    assert!(harness.chat_text().contains("Retry failed"));
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::SummarizationRetryScheduled {
+            attempt: 1,
+            max_attempts: 2,
+            delay_ms: 5,
+            error_message: "summarize again".to_owned(),
+        });
+    assert!(harness.chat_text().contains("summarize again"));
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::SummarizationRetryAttemptStart {
+            source: SummarizationSource::BranchSummary,
+        });
+    assert_eq!(harness.frame.active_status_kind(), None);
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::SummarizationRetryFinished);
+    assert_eq!(harness.frame.active_status_kind(), None);
+}
+
+#[tokio::test]
+async fn compaction_end_covers_abort_and_error_arms() {
+    use pi_coding_agent::core::agent_session::AgentSessionEvent;
+    use pi_coding_agent::extensions::reasons::CompactionReason;
+    use pi_coding_agent::modes::interactive::components::status_indicator::StatusIndicatorKind;
+
+    let harness = Harness::new(HarnessOptions::default()).await;
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionStart {
+            reason: CompactionReason::Manual,
+        });
+    assert_eq!(
+        harness.frame.active_status_kind(),
+        Some(StatusIndicatorKind::Compaction)
+    );
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionEnd {
+            reason: CompactionReason::Manual,
+            result: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        });
+    assert_eq!(harness.frame.active_status_kind(), None);
+    assert!(harness.chat_text().contains("Compaction cancelled"));
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionStart {
+            reason: CompactionReason::Threshold,
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionEnd {
+            reason: CompactionReason::Threshold,
+            result: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        });
+    assert!(harness.chat_text().contains("Auto-compaction cancelled"));
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionStart {
+            reason: CompactionReason::Manual,
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionEnd {
+            reason: CompactionReason::Manual,
+            result: None,
+            aborted: false,
+            will_retry: false,
+            error_message: Some("manual failure".to_owned()),
+        });
+    assert!(harness.chat_text().contains("manual failure"));
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionStart {
+            reason: CompactionReason::Threshold,
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionEnd {
+            reason: CompactionReason::Threshold,
+            result: None,
+            aborted: false,
+            will_retry: false,
+            error_message: Some("auto failure".to_owned()),
+        });
+    assert!(harness.chat_text().contains("auto failure"));
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionEnd {
+            reason: CompactionReason::Manual,
+            result: None,
+            aborted: false,
+            will_retry: false,
+            error_message: None,
+        });
+}
+
+#[tokio::test]
+async fn tool_execution_events_build_update_and_finish_components() {
+    use pi_coding_agent::core::agent_session::AgentSessionEvent;
+
+    let harness = Harness::new(HarnessOptions::default()).await;
+    let before = harness.frame.chat_container().children.borrow().len();
+    let args = serde_json::json!({ "command": "ls" });
+    let result = || pi_agent_core::types::AgentToolResult {
+        content: vec![pi_ai::types::ToolResultBlock::Text(
+            pi_ai::types::TextContent {
+                text: "listed".to_owned(),
+                text_signature: None,
+            },
+        )],
+        details: serde_json::json!({}),
+        usage: None,
+        added_tool_names: None,
+        terminate: None,
+    };
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::ToolExecutionStart {
+            tool_call_id: "call-1".to_owned(),
+            tool_name: "bash".to_owned(),
+            args: args.clone(),
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::ToolExecutionStart {
+            tool_call_id: "call-1".to_owned(),
+            tool_name: "bash".to_owned(),
+            args: args.clone(),
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::ToolExecutionUpdate {
+            tool_call_id: "call-1".to_owned(),
+            tool_name: "bash".to_owned(),
+            args: args.clone(),
+            partial_result: result(),
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::ToolExecutionUpdate {
+            tool_call_id: "missing".to_owned(),
+            tool_name: "bash".to_owned(),
+            args,
+            partial_result: result(),
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::ToolExecutionEnd {
+            tool_call_id: "call-1".to_owned(),
+            tool_name: "bash".to_owned(),
+            result: result(),
+            is_error: false,
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::ToolExecutionEnd {
+            tool_call_id: "missing".to_owned(),
+            tool_name: "bash".to_owned(),
+            result: result(),
+            is_error: true,
+        });
+    assert!(
+        harness.frame.chat_container().children.borrow().len() > before,
+        "the first start appends one component"
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_events_reach_the_title_footer_and_transcript() {
+    use pi_coding_agent::core::agent_session::AgentSessionEvent;
+    use pi_coding_agent::session_manager::{CustomEntry, SessionEntry, SessionEntryBase};
+
+    let harness = Harness::new(HarnessOptions::default()).await;
+    let writes_before = harness.terminal.writes().len();
+
+    harness.frame.session().set_session_name("event session");
+    harness.frame.handle_event(AgentSessionEvent::AgentStart);
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::SessionInfoChanged {
+            name: Some("event session".to_owned()),
+        });
+    assert!(harness.terminal.writes().contains("event session"));
+    assert!(harness.terminal.writes().len() > writes_before);
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::ThinkingLevelChanged {
+            level: pi_agent_core::types::ThinkingLevel::High,
+        });
+    harness.frame.handle_event(AgentSessionEvent::QueueUpdate {
+        steering: vec!["steer".to_owned()],
+        follow_up: vec!["follow".to_owned()],
+    });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::EntryAppended {
+            entry: SessionEntry::Custom(CustomEntry {
+                custom_type: "unregistered".to_owned(),
+                data: None,
+                base: SessionEntryBase {
+                    id: Some("custom-1".to_owned()),
+                    parent_id: None,
+                    timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                    extras: serde_json::Map::new(),
+                },
+                extras: serde_json::Map::new(),
+            }),
+        });
+    harness.frame.handle_event(AgentSessionEvent::MessageStart {
+        message: common::agent_session::user_message("event message", 7),
+    });
+    harness.frame.handle_event(AgentSessionEvent::MessageEnd {
+        message: common::agent_session::user_message("event message", 7),
+    });
+    harness.frame.handle_event(AgentSessionEvent::AgentEnd {
+        messages: Vec::new(),
+        will_retry: false,
+    });
+    assert!(harness.chat_text().contains("event message"));
+
+    harness.frame.handle_event(AgentSessionEvent::AgentSettled);
+    harness.frame.handle_event(AgentSessionEvent::TurnEnd {
+        message: common::agent_session::user_message("turn", 8),
+        tool_results: Vec::new(),
+    });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::MessageUpdate {
+            message: common::agent_session::user_message("update", 9),
+            assistant_message_event: pi_ai::types::AssistantMessageEvent::Start {
+                partial: common::agent_session::assistant_message("partial", 10),
+            },
+        });
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::BashExecutionUpdate {
+            id: None,
+            delta: "bash delta".to_owned(),
+        });
+}
+
+#[tokio::test]
+async fn compaction_progress_writes_and_escape_handler_are_installed() {
+    use pi_coding_agent::core::agent_session::AgentSessionEvent;
+    use pi_coding_agent::extensions::reasons::CompactionReason;
+    use pi_coding_agent::settings_manager::Settings;
+
+    let mut settings = Settings::new();
+    settings.insert(
+        "terminal".to_owned(),
+        serde_json::json!({ "showTerminalProgress": true }),
+    );
+    let harness = Harness::new(HarnessOptions {
+        settings,
+        ..HarnessOptions::default()
+    })
+    .await;
+
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionStart {
+            reason: CompactionReason::Manual,
+        });
+    assert!(harness.terminal.writes().contains("\x1b]9;4;3\x07"));
+    let escape = harness.frame.editor().on_escape().expect("escape handler");
+    escape();
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::CompactionEnd {
+            reason: CompactionReason::Manual,
+            result: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        });
+    assert!(harness.terminal.writes().contains("\x1b]9;4;0\x07"));
+    assert!(harness.frame.editor().on_escape().is_some());
+}
+
+#[tokio::test]
+async fn entry_appended_renders_a_registered_custom_row() {
+    use pi_coding_agent::core::agent_session::AgentSessionEvent;
+    use pi_coding_agent::session_manager::{CustomEntry, SessionEntry, SessionEntryBase};
+
+    let harness = Harness::new(HarnessOptions {
+        fixtures: Some(common::interactive::renderer_fixtures()),
+        ..HarnessOptions::default()
+    })
+    .await;
+    harness
+        .frame
+        .handle_event(AgentSessionEvent::EntryAppended {
+            entry: SessionEntry::Custom(CustomEntry {
+                custom_type: "note-entry".to_owned(),
+                data: Some(serde_json::json!({ "text": "x" })),
+                base: SessionEntryBase {
+                    id: Some("custom-2".to_owned()),
+                    parent_id: None,
+                    timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                    extras: serde_json::Map::new(),
+                },
+                extras: serde_json::Map::new(),
+            }),
+        });
+    assert!(harness.chat_text().contains("CUSTOM ENTRY"));
+}

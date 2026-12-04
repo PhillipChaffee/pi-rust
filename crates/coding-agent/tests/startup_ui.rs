@@ -52,6 +52,7 @@ struct ScriptedTerminal {
     inputs: VecDeque<String>,
     inputs_armed: bool,
     scheme_reply: Option<&'static str>,
+    polls_remaining: usize,
 }
 
 impl ScriptedTerminal {
@@ -62,6 +63,7 @@ impl ScriptedTerminal {
             inputs: inputs.iter().map(|input| (*input).to_string()).collect(),
             inputs_armed: scheme_reply.is_none(),
             scheme_reply,
+            polls_remaining: 256,
         }
     }
 }
@@ -113,8 +115,13 @@ impl Terminal for ScriptedTerminal {
     fn set_progress(&mut self, _active: bool) {}
 
     fn poll(&mut self, _timeout: Duration) {
+        assert!(
+            self.polls_remaining > 0,
+            "startup dialog did not consume its scripted answer"
+        );
+        self.polls_remaining -= 1;
         let mut pending: Vec<String> = self.replies.drain(..).collect();
-        if self.inputs_armed {
+        if pending.is_empty() && self.inputs_armed {
             pending.extend(self.inputs.drain(..));
         }
         if let Some(on_input) = &mut self.on_input {

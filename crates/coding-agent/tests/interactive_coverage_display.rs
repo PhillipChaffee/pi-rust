@@ -666,3 +666,133 @@ async fn tool_options_and_registered_tool_definitions_read_the_session() {
     let transformers = harness.frame.markdown_transformers();
     assert!(!transformers.is_empty());
 }
+
+#[tokio::test]
+async fn quiet_startup_hides_the_listing_but_keeps_requested_diagnostics() {
+    let fixtures = ResourceFixtures {
+        skill_diagnostics: vec![pi_coding_agent::diagnostics::ResourceDiagnostic {
+            kind: pi_coding_agent::diagnostics::ResourceDiagnosticKind::Warning,
+            message: "quiet duplicate".to_owned(),
+            path: None,
+            collision: None,
+        }],
+        ..ResourceFixtures::default()
+    };
+    let harness = Harness::new(HarnessOptions {
+        settings: settings_with("quietStartup", serde_json::Value::Bool(true)),
+        fixtures: Some(fixtures),
+        ..HarnessOptions::default()
+    })
+    .await;
+
+    harness.frame.show_loaded_resources(false);
+    assert!(harness.resources_text().is_empty());
+
+    harness.frame.show_loaded_resources(true);
+    let text = harness.resources_text();
+    assert!(text.contains("[Skill conflicts]"), "{text}");
+    assert!(text.contains("quiet duplicate"), "{text}");
+    assert!(!text.contains("[Skills]"), "{text}");
+}
+
+#[tokio::test]
+async fn cache_miss_notice_covers_cost_idle_and_plain_labels() {
+    let mut model = common::sdk_fixture::faux_model();
+    model.cost.rates.cache_read = 3.0;
+    let previous = {
+        let mut message = common::agent_session::assistant_message("previous", 1);
+        message.provider = pi_ai::types::ProviderId("faux".to_owned());
+        message.model = "faux-1".to_owned();
+        message.usage.cache_read = 50_000;
+        message
+    };
+    let current = |timestamp: i64, model_id: &str| {
+        let mut message = common::agent_session::assistant_message("current", timestamp);
+        message.provider = pi_ai::types::ProviderId("faux".to_owned());
+        message.model = model_id.to_owned();
+        message.usage.input = 50_000;
+        message.usage.total_tokens = 100_000;
+        message
+    };
+
+    let harness = Harness::new(HarnessOptions {
+        model,
+        settings: settings_with("showCacheMissNotices", serde_json::Value::Bool(true)),
+        seed_manager: Some(Box::new(move |manager: &mut SessionManager| {
+            manager
+                .append_message(AgentMessage::Standard(Message::Assistant(previous.clone())))
+                .expect("previous");
+        })),
+        ..HarnessOptions::default()
+    })
+    .await;
+
+    harness
+        .frame
+        .maybe_show_cache_miss_notice(&current(2_000, "faux-1"));
+    let text = harness.chat_text();
+    assert!(text.contains("Cache miss"), "{text}");
+    assert!(text.contains('$'), "the cost label renders: {text}");
+
+    harness
+        .frame
+        .maybe_show_cache_miss_notice(&current(2_000 + 30 * 60_000, "faux-1"));
+    assert!(harness.chat_text().contains("Cache miss after 30m idle"));
+}
+
+#[tokio::test]
+async fn every_expandable_row_forwards_the_toggle() {
+    let harness = Harness::new(HarnessOptions {
+        fixtures: Some(common::interactive::renderer_fixtures()),
+        ..HarnessOptions::default()
+    })
+    .await;
+    harness.frame.add_message_to_chat(
+        &common::agent_session::user_message(
+            "<skill name=\"demo\" location=\"/x\">\nbody\n</skill>\n\nask",
+            1,
+        ),
+        false,
+    );
+    harness.frame.add_message_to_chat(
+        &custom(
+            "bashExecution",
+            serde_json::json!({ "command": "ls", "output": "x" }),
+        ),
+        false,
+    );
+    harness
+        .frame
+        .add_custom_entry_to_chat(&custom_entry("note-entry"));
+    harness.frame.handle_event(
+        pi_coding_agent::core::agent_session::AgentSessionEvent::ToolExecutionStart {
+            tool_call_id: "call-toggle".to_owned(),
+            tool_name: "read".to_owned(),
+            args: serde_json::json!({ "path": "x" }),
+        },
+    );
+
+    harness.frame.toggle_tool_output_expansion();
+    assert!(harness.chat_text().contains("Tool output: expanded"));
+    harness.frame.toggle_tool_output_expansion();
+    assert!(harness.chat_text().contains("Tool output: collapsed"));
+}
+
+#[tokio::test]
+async fn custom_entry_helpers_ignore_non_custom_entries() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    let message = pi_coding_agent::session_manager::SessionEntry::Message(
+        pi_coding_agent::session_manager::MessageEntry {
+            base: pi_coding_agent::session_manager::SessionEntryBase {
+                id: Some("m1".to_owned()),
+                parent_id: None,
+                timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                extras: serde_json::Map::new(),
+            },
+            message: Some(common::agent_session::user_message("ignored", 1)),
+            extras: serde_json::Map::new(),
+        },
+    );
+    harness.frame.add_custom_entry_to_chat(&message);
+    assert!(harness.chat_text().is_empty());
+}

@@ -562,7 +562,11 @@ impl Default for HarnessOptions {
             stream: None,
             seed_manager: None,
             verbose: false,
-            frame_options: pi_coding_agent::modes::interactive::interactive_mode::InteractiveModeOptions::default(),
+            frame_options:
+                pi_coding_agent::modes::interactive::interactive_mode::InteractiveModeOptions {
+                    skip_managed_tool_setup: true,
+                    ..Default::default()
+                },
             cwd_override: None,
             use_settings_tui_mode: false,
         }
