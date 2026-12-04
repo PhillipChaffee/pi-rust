@@ -535,8 +535,20 @@ async fn open_external_editor_key_reaches_the_editor_handler() {
 #[tokio::test]
 async fn submit_while_streaming_steers_and_clears_the_editor() {
     let release = Arc::new(tokio::sync::Notify::new());
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let gated = common::interactive::gated_stream(Arc::clone(&release));
     let harness = common::interactive::harness_with(HarnessOptions {
-        stream: Some(common::interactive::gated_stream(Arc::clone(&release))),
+        stream: Some(Arc::new(move |model, context, options| {
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                return gated(model, context, options);
+            }
+            let stream = pi_ai::utils::event_stream::assistant_message_event_stream();
+            stream.push(pi_ai::types::AssistantMessageEvent::Done {
+                reason: pi_ai::types::StopReason::Stop,
+                message: common::sdk_fixture::done_message(),
+            });
+            stream
+        })),
         ..HarnessOptions::default()
     })
     .await;
@@ -551,8 +563,12 @@ async fn submit_while_streaming_steers_and_clears_the_editor() {
     harness.frame.editor().set_text("steer now");
     harness.frame.submit_text("steer now").await;
     assert!(harness.frame.editor().get_text().is_empty());
-    assert!(!harness.chat_text().is_empty() || session.is_streaming());
-
     release.notify_waiters();
-    let _ = prompt.await;
+    tokio::time::timeout(Duration::from_secs(2), prompt)
+        .await
+        .expect("steered turn settles")
+        .expect("prompt task")
+        .expect("prompt succeeds");
+    harness.frame.drain_events();
+    assert!(harness.chat_text().contains("steer now"));
 }

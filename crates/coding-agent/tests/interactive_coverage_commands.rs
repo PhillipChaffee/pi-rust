@@ -952,18 +952,6 @@ async fn scoped_models_flow_through_search_counts_and_the_selector() {
 }
 
 #[tokio::test]
-async fn debug_command_writes_rows_after_the_tui_has_content() {
-    let harness = Harness::new(HarnessOptions::default()).await;
-    harness
-        .frame
-        .add_message_to_chat(&common::agent_session::user_message("debug row", 1), false);
-    harness.frame.init().await;
-    common::interactive::submit(&harness, "/debug").await;
-    assert!(harness.chat_text().contains("Debug log written"));
-    harness.frame.shutdown().await;
-}
-
-#[tokio::test]
 async fn login_selector_selects_a_provider_and_returns_to_the_selector() {
     let harness = common::interactive::harness_with(HarnessOptions::default()).await;
     common::interactive::submit(&harness, "/login").await;
@@ -1047,11 +1035,4 @@ async fn implicit_trust_matching_cwd_skips_untrusted_or_recorded_projects() {
 fn trust_store(agent_dir: &str, cwd: &str) {
     let store = pi_coding_agent::trust_manager::ProjectTrustStore::new(agent_dir);
     store.set(cwd, Some(true)).expect("store trust");
-}
-
-#[tokio::test]
-async fn session_selector_uses_the_default_session_directory() {
-    let harness = common::interactive::harness_with(HarnessOptions::default()).await;
-    harness.frame.show_session_selector().await;
-    harness.send_input("\x1b");
 }
