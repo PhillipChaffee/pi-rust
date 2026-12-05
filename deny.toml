@@ -26,6 +26,7 @@ unsound = "workspace"
 # Ignore only with a parsed advisory id and a reason that carries the review
 # date; an entry without a reason gets deleted on the next review.
 ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "Reviewed 2026-12-04: dalek 4.1.3's affected AVX-512 backend requires nightly; this workspace pins stable 1.98.0. Revisit with toolchain or dalek changes." },
 ]
 # The advisory database refreshes on every run; when fetching is disabled and
 # the cached database is older than this, the gate fails instead of scanning

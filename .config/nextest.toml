@@ -15,6 +15,12 @@ max-threads = 1
 [test-groups.oauth-radius]
 max-threads = 1
 
+# A lost scripted dialog answer must fail its test before the job loses
+# the coverage report. These headless scenarios do not await human input.
+[[profile.default.overrides]]
+filter = "binary(~interactive) or binary(startup_ui)"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [[profile.default.overrides]]
 filter = "binary(oauth_flows_manual)"
 test-group = "oauth-manual"

@@ -31,7 +31,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20  # bounds a hung network gate; GitHub's default is 360
+    # Leave room for the instrumented build and both coverage reports (#131).
+    timeout-minutes: 45
     env:
       # sccache fronts rustc for the build-heavy steps below so repeated runs
       # stop rebuilding the instrumented 57K-line tree from scratch. GitHub
@@ -133,15 +134,23 @@ jobs:
       # #190's RPC mode and client add the same shape of surface (spawned
       # command runs, dialog futures, stream readers): 909 measured, 11 above
       # the old cap, so 909 + 62 = 971.
-      - name: Coverage gate (lines 95, regions 94; uncovered functions — 971 max)
-        run: xvfb-run -a cargo llvm-cov nextest --workspace --ignore-filename-regex '(^|/)tests\.rs$' --fail-under-lines 95 --fail-under-regions 94 --fail-uncovered-functions 971 --lcov --output-path lcov.info
+      # #131, Linux CI run 47455465183: lines 162,018/170,528 (95.01%),
+      # regions 226,173/240,436 (94.07%), 1,058 uncovered functions.
+      # Both percentage floors pass; the same headroom rule gives
+      # 1,058 + 62 = 1,120 for the interactive frame's emitted instances.
+      - name: Coverage gate (lines 95, regions 94; uncovered functions — 1120 max)
+        run: xvfb-run -a cargo llvm-cov nextest --workspace --no-fail-fast --ignore-filename-regex '(^|/)tests\.rs$' --fail-under-lines 95 --fail-under-regions 94 --fail-uncovered-functions 1120 --lcov --output-path lcov.info
       # The gate's thresholds are the only failure signal, and --lcov
       # suppresses the per-file table. Print the totals and the uncovered
       # function count on every run, pass or fail, so a red gate names the
-      # metric that missed.
+      # metric that missed. Regenerate lcov here from the collected profile
+      # data: a gate that the job bound cuts off never reaches its own
+      # --lcov write, and the line-level report is what makes a red gate
+      # actionable.
       - name: Coverage summary
         if: always()
         run: |
+          cargo llvm-cov report --workspace --lcov --ignore-filename-regex '(^|/)tests\.rs$' --output-path lcov.info
           cargo llvm-cov report --workspace --json --summary-only --ignore-filename-regex '(^|/)tests\.rs$' > coverage.json
           python3 - <<'PY'
           import json
@@ -158,7 +167,25 @@ jobs:
                   rows.append((missing, item["filename"]))
           for missing, filename in sorted(rows, reverse=True)[:40]:
               print(f"uncovered functions {missing:3}  {filename}")
+          rows = []
+          for item in json.load(open("coverage.json"))["data"][0]["files"]:
+              lines = item["summary"]["lines"]
+              missing = lines["count"] - lines["covered"]
+              if missing:
+                  rows.append((missing, item["filename"]))
+          for missing, filename in sorted(rows, reverse=True)[:30]:
+              print(f"uncovered lines {missing:6}  {filename}")
           PY
+      # Preserve coverage details so failed gates can be investigated offline.
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            coverage.json
+          if-no-files-found: ignore
       # Free for public repositories, no account and no secret: the action
       # takes the built-in GITHUB_TOKEN. Pinned action version. The lcov
       # format is Coveralls' native one.

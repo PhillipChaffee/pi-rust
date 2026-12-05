@@ -742,3 +742,209 @@ fn component_trait_surfaces_delegate_and_render() {
     let _ = theme.handle_mouse(&click(0, 20));
     theme.handle_input("\x1b");
 }
+
+#[test]
+fn image_rows_cycle_when_the_terminal_advertises_an_image_protocol() {
+    use pi_tui::terminal_image::{CapabilityOverrides, ImageProtocol, set_capability_overrides};
+
+    setup(&[]);
+    set_capability_overrides(CapabilityOverrides {
+        images: Some(Some(ImageProtocol::Kitty)),
+        ..CapabilityOverrides::default()
+    });
+
+    let show_images = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let selector = component(
+        &SettingsConfig {
+            show_images: true,
+            ..config()
+        },
+        SettingsCallbacks {
+            on_show_images_change: {
+                let changes = Rc::clone(&show_images);
+                Rc::new(move |value| changes.borrow_mut().push(value))
+            },
+            ..noop_callbacks()
+        },
+    );
+    let list = selector.get_settings_list();
+    for character in "Show images".chars() {
+        list.handle_input(&character.to_string());
+    }
+    list.handle_input("\r");
+    assert_eq!(*show_images.borrow(), vec![false]);
+
+    let widths = Rc::new(RefCell::new(Vec::<i64>::new()));
+    let selector = component(
+        &SettingsConfig {
+            image_width_cells: 80,
+            ..config()
+        },
+        SettingsCallbacks {
+            on_image_width_cells_change: {
+                let changes = Rc::clone(&widths);
+                Rc::new(move |value| changes.borrow_mut().push(value))
+            },
+            ..noop_callbacks()
+        },
+    );
+    let list = selector.get_settings_list();
+    for character in "Image width".chars() {
+        list.handle_input(&character.to_string());
+    }
+    for _ in 0..3 {
+        list.handle_input("\r");
+    }
+    assert_eq!(*widths.borrow(), vec![120, 60, 80]);
+    set_capability_overrides(CapabilityOverrides::default());
+}
+
+#[test]
+fn automatic_theme_falls_back_to_the_first_available_theme() {
+    setup(&[]);
+    let selector = component(
+        &SettingsConfig {
+            current_theme: "custom".to_string(),
+            available_themes: vec!["midnight".to_string()],
+            terminal_theme: TerminalTheme::Dark,
+            ..config()
+        },
+        noop_callbacks(),
+    );
+    let list = selector.get_settings_list();
+    list.select_item("theme");
+    list.handle_input("\r");
+    let rendered = output(list.as_ref(), 120);
+    assert!(rendered.contains("midnight"), "{rendered}");
+    list.handle_input("\x1b");
+    list.handle_input("\x1b");
+}
+
+#[test]
+fn component_debug_shapes_and_input_flags_are_reachable() {
+    setup(&[]);
+    let callbacks = noop_callbacks();
+    assert!(format!("{callbacks:?}").contains("SettingsCallbacks"));
+    let selector = component(&config(), callbacks);
+    assert!(selector.wants_input());
+    assert!(format!("{selector:?}").contains("SettingsSelectorComponent"));
+
+    let done: SettingsSubmenuDone = Rc::new(|_, _| {});
+    let theme = ThemeSubmenu::new(
+        "dark",
+        TerminalTheme::Dark,
+        vec!["dark".to_string()],
+        noop_callbacks(),
+        done,
+    );
+    assert!(theme.wants_input());
+    assert!(format!("{theme:?}").contains("ThemeSubmenu"));
+}
+
+#[test]
+fn configured_transport_and_fullscreen_values_render_without_cycling() {
+    setup(&[]);
+    for (transport, mermaid, scrollbar) in [
+        (
+            Transport::Sse,
+            MermaidRenderingMode::Off,
+            ScrollViewScrollbar::Always,
+        ),
+        (
+            Transport::Websocket,
+            MermaidRenderingMode::Final,
+            ScrollViewScrollbar::Hidden,
+        ),
+        (
+            Transport::WebsocketCached,
+            MermaidRenderingMode::Streaming,
+            ScrollViewScrollbar::Auto,
+        ),
+    ] {
+        let selector = component(
+            &SettingsConfig {
+                transport,
+                mermaid_rendering_mode: mermaid,
+                fullscreen_scrollbar: scrollbar,
+                tui_mode: TuiMode::Fullscreen,
+                fullscreen_exit_output: FullscreenExitOutput::ResumeHint,
+                ..config()
+            },
+            noop_callbacks(),
+        );
+        let list = selector.get_settings_list();
+        list.select_item("tui-mode");
+        assert!(output(list.as_ref(), 120).contains("fullscreen"));
+        list.select_item("fullscreen-exit-output");
+        assert!(output(list.as_ref(), 120).contains("resume-hint"));
+    }
+}
+
+#[test]
+fn model_thinking_orders_current_then_default_and_handles_nonreasoning_models() {
+    setup(&[]);
+    let mut models = Vec::new();
+    for name in ["z-last", "current", "default", "a-first"] {
+        let mut model = thinking_model();
+        model.id = name.to_owned();
+        model.name = name.to_owned();
+        model.reasoning = false;
+        models.push(model);
+    }
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&changes);
+    let selector = component(
+        &SettingsConfig {
+            default_model: "test-provider/default".to_owned(),
+            current_model: Some(models[1].clone()),
+            available_default_models: models,
+            ..config()
+        },
+        SettingsCallbacks {
+            on_model_thinking_level_change: Rc::new(move |provider, id, level| {
+                record
+                    .borrow_mut()
+                    .push((provider.to_owned(), id.to_owned(), level));
+            }),
+            ..noop_callbacks()
+        },
+    );
+    let list = selector.get_settings_list();
+    list.select_item("model-thinking");
+    list.handle_input("\r");
+    let text = output(list.as_ref(), 120);
+    assert!(
+        matches!(
+            (text.find("current"), text.find("default")),
+            (Some(current), Some(default)) if current < default
+        ),
+        "{text}"
+    );
+    list.handle_input("\r");
+    list.handle_input("\r");
+    assert_eq!(changes.borrow()[0].2, ThinkingLevel::Off);
+}
+
+#[test]
+fn fixed_theme_selection_applies_the_browsed_theme() {
+    setup(&[]);
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&changes);
+    let selector = component(
+        &SettingsConfig {
+            current_theme: "dark".to_owned(),
+            available_themes: vec!["dark".to_owned(), "light".to_owned()],
+            ..config()
+        },
+        SettingsCallbacks {
+            on_theme_change: Rc::new(move |name| record.borrow_mut().push(name.to_owned())),
+            ..noop_callbacks()
+        },
+    );
+    let list = selector.get_settings_list();
+    list.select_item("theme");
+    list.handle_input("\r");
+    list.handle_input("\x1b[B");
+    list.handle_input("\r");
+    assert_eq!(*changes.borrow(), ["light".to_owned()]);
+}

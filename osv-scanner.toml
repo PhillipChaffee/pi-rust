@@ -2,6 +2,14 @@
 # Cargo.lock's directory). Rule of the house: every override carries its
 # reason, and it comes off when the condition it papers over disappears.
 
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "Reviewed 2026-12-04: chrono 0.4.45 is transitive through cbor-diag and the AWS protocol-test helper; this is an informational unmaintained notice with no fixed release. Remove when the AWS dependency chain replaces chrono."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+reason = "Reviewed 2026-12-04: curve25519-dalek 4.1.3 enables the affected AVX-512 backend only on nightly; rust-toolchain.toml pins stable 1.98.0. Serial and AVX2 backends are unaffected. Revisit with any toolchain or dalek version change."
+
 # Unpublished workspace crates resolve as UNKNOWN from the lockfile because
 # crates.io has no metadata for them; each member's manifest declares its
 # license. Add one override per new workspace crate.
@@ -171,4 +179,3 @@ reason = "unpublished workspace crate; license declared in crates/import/Cargo.t
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0441"
 reason = "pin-utils 0.1.1 rides aws-smithy-http's pin-projection helper inside the AWS SDK; the advisory is the informational unmaintained notice with no fixed release"
-
