@@ -516,10 +516,29 @@ impl ProcessTerminal {
             let _ = out.write_all(data.as_bytes());
             let _ = out.flush();
         });
+        Self::with_write_sink(Arc::new(Mutex::new(sink)))
+    }
+
+    /// The real terminal writing output to stderr, keeping stdout clean when
+    /// stdout is reserved for a structured protocol such as JSON or RPC.
+    #[must_use]
+    pub fn stderr() -> Self {
+        let sink: Box<dyn FnMut(&str) + Send> = Box::new(|data: &str| {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(data.as_bytes());
+            let _ = err.flush();
+        });
+        Self::with_write_sink(Arc::new(Mutex::new(sink)))
+    }
+
+    /// The real terminal using the process stdin/raw-mode backend and a
+    /// caller-supplied output sink.
+    #[must_use]
+    pub fn with_write_sink(write_sink: WriteSink) -> Self {
         let env_lookup: EnvLookup = default_env_lookup();
         Self {
             backend: Box::new(CrosstermBackend),
-            write_sink: Arc::new(Mutex::new(sink)),
+            write_sink,
             write_log_path: resolve_write_log_path(env_lookup.as_ref()),
             env_lookup,
             clock: Box::new(Instant::now),
