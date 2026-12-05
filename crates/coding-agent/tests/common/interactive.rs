@@ -513,6 +513,8 @@ pub type ManagerSeeder = Box<dyn FnMut(&mut SessionManager)>;
 pub struct HarnessOptions {
     /// The initial settings.
     pub settings: Settings,
+    /// Optional trusted project settings merged over [`Self::settings`].
+    pub project_settings: Option<Settings>,
     /// The session model.
     pub model: Model,
     /// Additional models the runtime offers.
@@ -551,6 +553,7 @@ impl Default for HarnessOptions {
     fn default() -> Self {
         Self {
             settings: Settings::new(),
+            project_settings: None,
             model: super::sdk_fixture::faux_model(),
             extra_models: Vec::new(),
             auth: pi_coding_agent::auth_storage::AuthStorageData::new(),
@@ -612,7 +615,7 @@ impl Harness {
         let runtime = registry.runtime().clone();
         register_models(&runtime, &options);
         let settings_manager =
-            SettingsManager::in_memory(&options.settings, SettingsManagerCreateOptions::default());
+            build_in_memory_settings_manager(&options.settings, options.project_settings.as_ref());
         let settings = Arc::new(Mutex::new(settings_manager));
 
         let mut manager = if options.persisted {
@@ -628,6 +631,7 @@ impl Harness {
         }
 
         let settings_seed = options.settings.clone();
+        let project_settings_seed = options.project_settings.clone();
         let fixtures = options.fixtures.clone();
         let model = options.model.clone();
         let runtime_for_factory = runtime.clone();
@@ -640,6 +644,7 @@ impl Harness {
             let fixtures = fixtures.clone();
             let model = model.clone();
             let settings_seed = settings_seed.clone();
+            let project_settings_seed = project_settings_seed.clone();
             let loader = loader_options(
                 &runtime_options.cwd,
                 &runtime_options.agent_dir,
@@ -650,9 +655,9 @@ impl Harness {
                     CreateAgentSessionServicesOptions {
                         cwd: runtime_options.cwd.clone(),
                         agent_dir: Some(runtime_options.agent_dir.clone()),
-                        settings_manager: Some(SettingsManager::in_memory(
+                        settings_manager: Some(build_in_memory_settings_manager(
                             &settings_seed,
-                            SettingsManagerCreateOptions::default(),
+                            project_settings_seed.as_ref(),
                         )),
                         model_runtime: Some(runtime),
                         model_runtime_signal: None,
@@ -766,6 +771,31 @@ impl Harness {
             preserve_screen: false,
         });
     }
+}
+
+/// Build an in-memory settings manager with optional trusted project overrides.
+fn build_in_memory_settings_manager(
+    global: &Settings,
+    project: Option<&Settings>,
+) -> SettingsManager<InMemorySettingsStorage> {
+    let Some(project) = project else {
+        return SettingsManager::in_memory(global, SettingsManagerCreateOptions::default());
+    };
+    let storage = InMemorySettingsStorage::default();
+    storage.seed(
+        pi_coding_agent::settings_manager::SettingsScope::Global,
+        serde_json::to_string_pretty(global).unwrap_or_else(|_| "{}".to_owned()),
+    );
+    storage.seed(
+        pi_coding_agent::settings_manager::SettingsScope::Project,
+        serde_json::to_string_pretty(project).unwrap_or_else(|_| "{}".to_owned()),
+    );
+    SettingsManager::from_storage(
+        storage,
+        SettingsManagerCreateOptions {
+            project_trusted: Some(true),
+        },
+    )
 }
 
 /// Render every child of `container` and normalize the text the way the
