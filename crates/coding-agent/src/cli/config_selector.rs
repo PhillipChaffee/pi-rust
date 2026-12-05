@@ -95,12 +95,15 @@ pub fn select_config<S: SettingsStorage + 'static>(options: ConfigSelectorOption
         stop_theme_watcher();
     });
     let weak = Rc::downgrade(&ui);
+    let close_on_exit = Rc::clone(&closed);
     let on_exit: Rc<dyn Fn()> = Rc::new(move || {
+        if close_on_exit.replace(true) {
+            return;
+        }
         if let Some(ui) = weak.upgrade() {
             ui.stop(TuiStopOptions::default());
         }
         stop_theme_watcher();
-        std::process::exit(0);
     });
     let weak = Rc::downgrade(&ui);
     let request_render: Rc<dyn Fn()> = Rc::new(move || {

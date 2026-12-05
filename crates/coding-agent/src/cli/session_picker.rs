@@ -19,15 +19,41 @@ pub type SessionProgress = Rc<dyn Fn(u64, u64)>;
 pub type SessionsLoader =
     Rc<dyn Fn(SessionProgress) -> LocalBoxFuture<'static, Result<Vec<SessionInfo>, String>>>;
 
+/// The startup session-picker settlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerOutcome {
+    /// A session file path was selected.
+    Selected(String),
+    /// The user cancelled selection (Esc).
+    Cancelled,
+    /// The user asked to exit the picker immediately (Ctrl+C / Ctrl+D).
+    Exit,
+}
+
+/// Show the startup session picker and return its [`PickerOutcome`] without
+/// exiting the process, allowing the CLI entry to run cleanup guards cleanly.
+pub async fn select_session_outcome<S: SettingsStorage>(
+    current_sessions_loader: SessionsLoader,
+    all_sessions_loader: SessionsLoader,
+    settings_manager: &SettingsManager<S>,
+) -> PickerOutcome {
+    let ui = create_startup_tui(settings_manager).await;
+    select_session_on(
+        &ui,
+        current_sessions_loader,
+        all_sessions_loader,
+        settings_manager,
+    )
+    .await
+}
+
 /// Return the chosen path, or `None` when dismissed.
 pub async fn select_session<S: SettingsStorage>(
     current_sessions_loader: SessionsLoader,
     all_sessions_loader: SessionsLoader,
     settings_manager: &SettingsManager<S>,
 ) -> Option<String> {
-    let ui = create_startup_tui(settings_manager).await;
-    match select_session_on(
-        &ui,
+    match select_session_outcome(
         current_sessions_loader,
         all_sessions_loader,
         settings_manager,
@@ -38,13 +64,6 @@ pub async fn select_session<S: SettingsStorage>(
         PickerOutcome::Cancelled => None,
         PickerOutcome::Exit => std::process::exit(0),
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PickerOutcome {
-    Selected(String),
-    Cancelled,
-    Exit,
 }
 
 fn settle(result: &RefCell<Option<PickerOutcome>>, outcome: PickerOutcome) {
