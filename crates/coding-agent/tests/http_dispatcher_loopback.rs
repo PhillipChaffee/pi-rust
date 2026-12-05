@@ -84,27 +84,7 @@ async fn spawn_proxy_server(
 }
 
 async fn spawn_origin_server(body: &'static str) -> (String, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
-    let addr = listener.local_addr().expect("local addr");
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&hits);
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            counter.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                if read_http_headers(&mut socket).await.is_none() {
-                    return;
-                }
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            });
-        }
-    });
-    (format!("http://{addr}"), hits)
+    spawn_counting_server("127.0.0.1:0", body).await
 }
 
 fn get_request(url: String, timeout_ms: Option<u64>) -> HttpRequest {
@@ -517,4 +497,99 @@ async fn schemeless_proxy_and_no_proxy_wildcard_ipv6_and_port_rules() {
         );
     }
     assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+}
+
+async fn spawn_counting_server(bind_addr: &str, body: &'static str) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind(bind_addr).await.expect("bind server");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if read_http_headers(&mut socket).await.is_none() {
+                    return;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let url = if addr.is_ipv6() {
+        format!("http://[{}]:{}", addr.ip(), addr.port())
+    } else {
+        format!("http://{addr}")
+    };
+    (url, hits)
+}
+
+#[tokio::test]
+async fn no_proxy_cidr_bypasses_proxy_for_ipv4_and_ipv6_with_separate_counters() {
+    let (proxy_url, proxy_hits) = spawn_counting_server("127.0.0.1:0", "from-proxy").await;
+    let (v4_origin_url, v4_origin_hits) = spawn_counting_server("127.0.0.1:0", "direct-v4").await;
+    let (v6_origin_url, v6_origin_hits) = spawn_counting_server("[::1]:0", "direct-v6").await;
+
+    let bypass_client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
+        settings_proxy: None,
+        idle_timeout_ms: None,
+        proxy_env: Some(BTreeMap::from([
+            ("HTTP_PROXY".to_owned(), proxy_url.clone()),
+            ("NO_PROXY".to_owned(), "127.0.0.0/8, ::1/128".to_owned()),
+        ])),
+    })
+    .expect("cidr bypass client");
+
+    let v4_resp = bypass_client
+        .execute(get_request(format!("{v4_origin_url}/cidr-v4"), None))
+        .await
+        .expect("ipv4 cidr bypass request");
+    assert_eq!(
+        pi_ai::http::client::read_body_text(v4_resp.body)
+            .await
+            .expect("v4 body"),
+        "direct-v4"
+    );
+    assert_eq!(v4_origin_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+    let v6_resp = bypass_client
+        .execute(get_request(format!("{v6_origin_url}/cidr-v6"), None))
+        .await
+        .expect("ipv6 cidr bypass request");
+    assert_eq!(
+        pi_ai::http::client::read_body_text(v6_resp.body)
+            .await
+            .expect("v6 body"),
+        "direct-v6"
+    );
+    assert_eq!(v6_origin_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+    let non_matching_client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
+        settings_proxy: None,
+        idle_timeout_ms: None,
+        proxy_env: Some(BTreeMap::from([
+            ("HTTP_PROXY".to_owned(), proxy_url),
+            ("NO_PROXY".to_owned(), "10.0.0.0/8, fd00::/8".to_owned()),
+        ])),
+    })
+    .expect("non-matching cidr client");
+
+    let proxied_resp = non_matching_client
+        .execute(get_request(format!("{v4_origin_url}/proxied"), None))
+        .await
+        .expect("proxied request");
+    assert_eq!(
+        pi_ai::http::client::read_body_text(proxied_resp.body)
+            .await
+            .expect("proxied body"),
+        "from-proxy"
+    );
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(v4_origin_hits.load(Ordering::SeqCst), 1);
 }
