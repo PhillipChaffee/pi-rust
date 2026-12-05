@@ -125,6 +125,14 @@ fn accepts_empty_chunks_and_a_clean_empty_stream() {
 }
 
 #[test]
+fn decodes_consecutive_empty_frames() {
+    let mut decoder = new_decoder();
+    let frames = decoder.push(&[0; 8]).expect("two empty frames");
+    assert_eq!(frames, [Vec::<u8>::new(), Vec::new()]);
+    decoder.end().expect("complete frames");
+}
+
+#[test]
 fn rejects_a_truncated_stream_at_end_partial_header() {
     let mut frame_decoder = new_decoder();
     assert_eq!(
