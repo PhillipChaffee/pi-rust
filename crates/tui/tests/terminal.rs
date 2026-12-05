@@ -1134,6 +1134,18 @@ fn debug_and_default_round_trip() {
 
     let mut default_terminal = ProcessTerminal::default();
     default_terminal.stop();
+
+    let mut stderr_terminal = ProcessTerminal::stderr();
+    stderr_terminal.write("");
+    stderr_terminal.stop();
+
+    let custom_writes = Arc::new(Mutex::new(Vec::new()));
+    let mut custom_terminal = ProcessTerminal::with_write_sink(capture_sink(&custom_writes));
+    custom_terminal.write("routed");
+    assert_eq!(
+        *custom_writes.lock().unwrap_or_else(PoisonError::into_inner),
+        ["routed"]
+    );
 }
 
 #[test]

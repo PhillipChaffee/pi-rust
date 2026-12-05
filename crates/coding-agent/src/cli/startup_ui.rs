@@ -183,9 +183,15 @@ pub async fn create_startup_tui_with<S: SettingsStorage>(
     ));
 
     let ui = Tui::new(TuiConfig {
-        terminal: options
-            .terminal
-            .or_else(|| Some(Box::new(ProcessTerminal::new()))),
+        terminal: options.terminal.or_else(|| {
+            Some(Box::new(
+                if crate::core::output_guard::stdout_is_taken_over() {
+                    ProcessTerminal::stderr()
+                } else {
+                    ProcessTerminal::new()
+                },
+            ))
+        }),
         renderer: Some(Box::new(TuiMainScreen::new(TuiMainScreenConfig::default()))),
         show_hardware_cursor: Some(settings_manager.get_show_hardware_cursor()),
         log_directory: Some(PathBuf::from(&options.agent_dir)),
