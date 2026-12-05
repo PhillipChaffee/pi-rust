@@ -220,6 +220,33 @@ async fn stores_wrapper_factories_and_rebuilds_autocomplete_immediately() {
         .autocomplete_provider()
         .expect("the provider is rebuilt");
     assert_eq!(provider.trigger_characters(), vec!["$".to_owned()]);
+    let line = "/thinking h".to_owned();
+    let options = pi_tui::autocomplete::AutocompleteQueryOptions {
+        signal: tokio_util::sync::CancellationToken::new(),
+        force: false,
+    };
+    let suggestions = provider
+        .get_suggestions(std::slice::from_ref(&line), 0, line.len(), &options)
+        .expect("thinking suggestions");
+    let high = suggestions
+        .items
+        .iter()
+        .find(|item| item.value == "high")
+        .expect("high thinking level");
+    let applied = provider.apply_completion(
+        std::slice::from_ref(&line),
+        0,
+        line.len(),
+        high,
+        &suggestions.prefix,
+    );
+    assert_eq!(applied.lines[0].trim(), "/thinking high");
+    assert!(provider.should_trigger_file_completion(&["file".to_owned()], 0, 4));
+    assert!(
+        provider
+            .get_suggestions(&["/thinking no-such-level".to_owned()], 0, 23, &options,)
+            .is_none()
+    );
 }
 
 #[tokio::test]

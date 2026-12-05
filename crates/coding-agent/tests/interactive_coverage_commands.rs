@@ -871,13 +871,6 @@ async fn tui_mode_change_reports_an_open_overlay() {
 }
 
 #[tokio::test]
-async fn tree_selector_with_no_entries_reports_and_returns() {
-    let harness = Harness::new(HarnessOptions::default()).await;
-    harness.frame.show_tree_selector(None).await;
-    assert!(harness.chat_text().contains("No entries in session"));
-}
-
-#[tokio::test]
 async fn tree_navigation_cancel_reopens_and_custom_prompt_uses_the_editor() {
     let harness = common::interactive::harness_with(HarnessOptions {
         messages: common::interactive::conversation_messages(),

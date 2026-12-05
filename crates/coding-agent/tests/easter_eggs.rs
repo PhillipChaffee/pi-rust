@@ -67,6 +67,27 @@ fn every_non_rain_effect_terminates() {
 }
 
 #[test]
+fn rain_updates_the_art_and_invalidating_preserves_the_current_frame() {
+    init_theme(Some("dark"), false);
+    let component = armin(ArminEffect::Rain);
+    let first = component.render(80);
+    for _ in 0..300 {
+        component.tick();
+    }
+    let later = component.render(80);
+    assert_ne!(first, later);
+    assert_eq!(
+        component.render(80),
+        later,
+        "an unchanged frame uses its cached rendering"
+    );
+    component.invalidate();
+    assert_eq!(component.render(80), later);
+    assert!(strip_ansi(&later.join("\n")).contains("ARMIN SAYS HI"));
+    assert!(format!("{component:?}").contains("Rain"));
+}
+
+#[test]
 fn scanline_reveals_one_row_per_tick() {
     init_theme(Some("dark"), false);
     let component = armin(ArminEffect::Scanline);
@@ -103,6 +124,9 @@ fn daxnuts_reveals_the_image_and_the_text_finale() {
         component.tick();
     }
     let lines = component.render(80);
+    assert_eq!(component.render(80), lines);
+    component.invalidate();
+    assert_eq!(component.render(80), lines);
     assert_eq!(lines.len(), 25);
     let rendered = strip_ansi(&lines.join("\n"));
     assert!(rendered.contains("Free Kimi K2.5 via OpenCode Zen"));

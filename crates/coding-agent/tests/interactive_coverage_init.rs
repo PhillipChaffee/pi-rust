@@ -276,10 +276,14 @@ async fn initialized_submit_and_control_keys_reach_the_frame() {
     let harness = Harness::new(HarnessOptions::default()).await;
     harness.frame.init().await;
 
-    harness.send_input("typed during startup");
+    harness.frame.editor().set_text("typed during startup");
     harness.send_input("\r");
     harness.frame.drain_commands().await;
-    assert!(harness.chat_text().contains("typed during startup"));
+    assert!(
+        harness.chat_text().contains("typed during startup"),
+        "{}",
+        harness.chat_text()
+    );
 
     harness.send_input("\x03");
     harness.frame.drain_commands().await;

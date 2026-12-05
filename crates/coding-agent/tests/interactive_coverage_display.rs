@@ -711,6 +711,7 @@ async fn cache_miss_notice_covers_cost_idle_and_plain_labels() {
         message.provider = pi_ai::types::ProviderId("faux".to_owned());
         message.model = model_id.to_owned();
         message.usage.input = 50_000;
+        message.usage.cost.input = 0.75;
         message.usage.total_tokens = 100_000;
         message
     };
@@ -795,4 +796,90 @@ async fn custom_entry_helpers_ignore_non_custom_entries() {
     );
     harness.frame.add_custom_entry_to_chat(&message);
     assert!(harness.chat_text().is_empty());
+}
+
+#[test]
+fn package_resource_listings_preserve_relative_paths_and_prompt_names() {
+    use pi_coding_agent::modes::interactive::interactive_mode::{
+        LoadedPromptEntry, LoadedResource, LoadedResourcesOptions, LoadedResourcesView,
+        LoadedThemeEntry, render_loaded_resource_sections,
+    };
+    pi_coding_agent::modes::interactive::theme::theme::init_theme(Some("dark"), false);
+    for (path, package, expected) in [
+        (
+            "/cache/node_modules/@scope/pkg/extensions/helper.ts",
+            "npm:@scope/pkg",
+            "helper.ts",
+        ),
+        (
+            "/cache/git/owner/repo/extensions/helper.ts",
+            "git:github.com/owner/repo",
+            "helper.ts",
+        ),
+        (
+            "/cache/node_modules/pkg/extensions/helper.ts",
+            "npm:",
+            "helper.ts",
+        ),
+    ] {
+        let resource = LoadedResource {
+            path: path.to_owned(),
+            source_info: Some(source(path, package, SourceScope::Project)),
+        };
+        let view = LoadedResourcesView {
+            extensions: vec![resource.clone()],
+            prompts: vec![LoadedPromptEntry {
+                name: "review".to_owned(),
+                resource: resource.clone(),
+            }],
+            themes: vec![LoadedThemeEntry {
+                name: Some("custom".to_owned()),
+                resource,
+            }],
+            ..Default::default()
+        };
+        let sections = render_loaded_resource_sections(&view, &LoadedResourcesOptions::default());
+        let text = sections
+            .iter()
+            .map(|s| format!("{}\n{}", s.collapsed, s.expanded))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = pi_coding_agent::utils::ansi::strip_ansi(&text);
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("/review"), "{text}");
+        assert!(text.contains("[Themes]"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn working_visibility_and_indicator_changes_apply_during_a_stream() {
+    use std::sync::Arc;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let harness = Harness::new(HarnessOptions {
+        stream: Some(common::interactive::gated_stream(Arc::clone(&release))),
+        ..HarnessOptions::default()
+    })
+    .await;
+    let session = harness.frame.session();
+    let prompt = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.prompt("first".to_owned(), None).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(session.is_streaming());
+    harness.frame.set_working_visible(false);
+    harness.frame.set_working_visible(true);
+    assert_eq!(harness.frame.active_status_kind(), Some(
+        pi_coding_agent::modes::interactive::components::status_indicator::StatusIndicatorKind::Working
+    ));
+    harness.frame.set_working_indicator(None);
+    harness.frame.toggle_thinking_block_visibility();
+    harness.frame.toggle_thinking_block_visibility();
+    assert!(harness.chat_text().contains("Thinking blocks: visible"));
+    release.notify_waiters();
+    tokio::time::timeout(std::time::Duration::from_secs(2), prompt)
+        .await
+        .expect("response settles")
+        .expect("prompt task")
+        .expect("prompt");
 }

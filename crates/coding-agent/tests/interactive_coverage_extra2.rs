@@ -1431,3 +1431,27 @@ async fn entry_appended_renders_a_registered_custom_row() {
         });
     assert!(harness.chat_text().contains("CUSTOM ENTRY"));
 }
+
+#[tokio::test]
+async fn footer_session_adapter_projects_the_live_session() {
+    use pi_coding_agent::modes::interactive::components::footer::FooterSession;
+    let harness = Harness::new(HarnessOptions {
+        messages: common::interactive::conversation_messages(),
+        ..HarnessOptions::default()
+    })
+    .await;
+    let session = harness.frame.session();
+    session.set_session_name("footer adapter");
+    let source: &dyn FooterSession = session.as_ref();
+    assert_eq!(source.model().expect("model").id, "faux-1");
+    assert_eq!(source.thinking_level(), session.thinking_level());
+    assert_eq!(source.context_usage(), session.context_usage());
+    assert_eq!(source.cwd(), harness.cwd);
+    assert_eq!(source.session_name().as_deref(), Some("footer adapter"));
+    assert!(!source.is_using_subscription("faux"));
+    let mut count = 0;
+    source.for_each_entry(&mut |_| count += 1);
+    assert!(count >= 3);
+    assert!(format!("{:?}", harness.frame).contains("InteractiveMode"));
+    assert!(format!("{:?}", harness.frame.footer_component()).contains("FooterComponent"));
+}

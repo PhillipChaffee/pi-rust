@@ -18,6 +18,23 @@
 
 mod common;
 
+#[tokio::test]
+async fn malformed_dialog_requests_fail_without_mounting_a_dialog() {
+    use pi_coding_agent::extensions::host::UiCallHandler;
+    let harness = Harness::new(HarnessOptions::default()).await;
+    let ui = harness.frame.ui_context();
+    for (method, params) in [
+        ("select", None),
+        ("confirm", Some(serde_json::json!({"title": "title"}))),
+        ("input", Some(serde_json::json!({"title": false}))),
+        ("editor", None),
+    ] {
+        assert!(ui.call(method, params).await.is_err(), "{method}");
+    }
+    assert!(harness.frame.extension_selector().is_none());
+    assert!(harness.frame.extension_editor().is_none());
+}
+
 use std::sync::Arc;
 
 use common::interactive::{Harness, HarnessOptions, ResourceFixtures};

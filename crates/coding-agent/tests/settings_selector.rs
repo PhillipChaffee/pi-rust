@@ -840,3 +840,111 @@ fn component_debug_shapes_and_input_flags_are_reachable() {
     assert!(theme.wants_input());
     assert!(format!("{theme:?}").contains("ThemeSubmenu"));
 }
+
+#[test]
+fn configured_transport_and_fullscreen_values_render_without_cycling() {
+    setup(&[]);
+    for (transport, mermaid, scrollbar) in [
+        (
+            Transport::Sse,
+            MermaidRenderingMode::Off,
+            ScrollViewScrollbar::Always,
+        ),
+        (
+            Transport::Websocket,
+            MermaidRenderingMode::Final,
+            ScrollViewScrollbar::Hidden,
+        ),
+        (
+            Transport::WebsocketCached,
+            MermaidRenderingMode::Streaming,
+            ScrollViewScrollbar::Auto,
+        ),
+    ] {
+        let selector = component(
+            &SettingsConfig {
+                transport,
+                mermaid_rendering_mode: mermaid,
+                fullscreen_scrollbar: scrollbar,
+                tui_mode: TuiMode::Fullscreen,
+                fullscreen_exit_output: FullscreenExitOutput::ResumeHint,
+                ..config()
+            },
+            noop_callbacks(),
+        );
+        let list = selector.get_settings_list();
+        list.select_item("tui-mode");
+        assert!(output(list.as_ref(), 120).contains("fullscreen"));
+        list.select_item("fullscreen-exit-output");
+        assert!(output(list.as_ref(), 120).contains("resume-hint"));
+    }
+}
+
+#[test]
+fn model_thinking_orders_current_then_default_and_handles_nonreasoning_models() {
+    setup(&[]);
+    let mut models = Vec::new();
+    for name in ["z-last", "current", "default", "a-first"] {
+        let mut model = thinking_model();
+        model.id = name.to_owned();
+        model.name = name.to_owned();
+        model.reasoning = false;
+        models.push(model);
+    }
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&changes);
+    let selector = component(
+        &SettingsConfig {
+            default_model: "test-provider/default".to_owned(),
+            current_model: Some(models[1].clone()),
+            available_default_models: models,
+            ..config()
+        },
+        SettingsCallbacks {
+            on_model_thinking_level_change: Rc::new(move |provider, id, level| {
+                record
+                    .borrow_mut()
+                    .push((provider.to_owned(), id.to_owned(), level));
+            }),
+            ..noop_callbacks()
+        },
+    );
+    let list = selector.get_settings_list();
+    list.select_item("model-thinking");
+    list.handle_input("\r");
+    let text = output(list.as_ref(), 120);
+    assert!(
+        matches!(
+            (text.find("current"), text.find("default")),
+            (Some(current), Some(default)) if current < default
+        ),
+        "{text}"
+    );
+    list.handle_input("\r");
+    list.handle_input("\r");
+    assert_eq!(changes.borrow()[0].2, ThinkingLevel::Off);
+}
+
+#[test]
+fn fixed_theme_selection_applies_the_browsed_theme() {
+    setup(&[]);
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&changes);
+    let selector = component(
+        &SettingsConfig {
+            current_theme: "dark".to_owned(),
+            available_themes: vec!["dark".to_owned(), "light".to_owned()],
+            ..config()
+        },
+        SettingsCallbacks {
+            on_theme_change: Rc::new(move |name| record.borrow_mut().push(name.to_owned())),
+            ..noop_callbacks()
+        },
+    );
+    let list = selector.get_settings_list();
+    list.select_item("theme");
+    list.handle_input("\r");
+    list.handle_input("\x1b[B");
+    list.handle_input("\r");
+    assert_eq!(*changes.borrow(), ["light".to_owned()]);
+}

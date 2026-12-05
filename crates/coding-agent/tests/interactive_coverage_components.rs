@@ -36,6 +36,38 @@ use pi_tui::components::select_list::SelectItem;
 use pi_tui::tui::{Component, Focusable, TuiStopOptions};
 
 #[tokio::test]
+async fn custom_editor_scroll_borders_fit_wide_and_narrow_views() {
+    let harness = Harness::new(HarnessOptions::default()).await;
+    let editor = CustomEditor::with_options(
+        &harness.frame.tui(),
+        get_editor_theme(),
+        Rc::new(AppKeybindingsManager::create(std::path::Path::new(
+            &harness.agent_dir,
+        ))),
+        CustomEditorOptions {
+            editor: EditorOptions::default(),
+            embed_working_status: false,
+        },
+    );
+    editor.set_text(
+        &(0..60)
+            .map(|n| format!("row {n}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    assert!(format!("{editor:?}").contains("CustomEditor"));
+    for width in [80, 24, 16, 8, 3, 0] {
+        let rows = editor.render(width);
+        assert!(
+            rows.iter()
+                .all(|row| pi_tui::utils::visible_width(row) <= width)
+        );
+    }
+    editor.handle_input("\x1b[H");
+    assert!(!editor.render(80).is_empty());
+}
+
+#[tokio::test]
 async fn custom_editor_submit_change_disable_and_shortcut_paths() {
     init_theme(Some("dark"), false);
     let harness = Harness::new(HarnessOptions::default()).await;
