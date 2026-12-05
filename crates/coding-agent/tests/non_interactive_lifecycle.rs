@@ -1635,7 +1635,13 @@ async fn rpc_abort_bash_cancels_running_bash_command_before_natural_exit() {
     let cancel_deadline = Instant::now() + Duration::from_secs(2);
     let lines = loop {
         let lines = captured.parsed();
-        if lines.iter().any(|l| l["id"] == "ab-1") && lines.iter().any(|l| l["id"] == "b-long") {
+        let has_abort = lines
+            .iter()
+            .any(|l| l["type"] == "response" && l["id"] == "ab-1");
+        let has_bash = lines
+            .iter()
+            .any(|l| l["type"] == "response" && l["id"] == "b-long");
+        if has_abort && has_bash {
             break lines;
         }
         assert!(
@@ -1648,13 +1654,13 @@ async fn rpc_abort_bash_cancels_running_bash_command_before_natural_exit() {
 
     let abort_resp = lines
         .iter()
-        .find(|l| l["id"] == "ab-1")
+        .find(|l| l["type"] == "response" && l["id"] == "ab-1")
         .expect("abort_bash response");
     assert_eq!(abort_resp["success"], true);
 
     let bash_resp = lines
         .iter()
-        .find(|l| l["id"] == "b-long")
+        .find(|l| l["type"] == "response" && l["id"] == "b-long")
         .expect("bash response");
     assert_eq!(bash_resp["success"], true);
     assert_eq!(bash_resp["data"]["cancelled"], true);
