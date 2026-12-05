@@ -23,9 +23,10 @@ use super::session::{
     read_confirm_answer, resolve_session_path, validate_fork_flags, validate_session_id_flags,
 };
 use super::{
-    collect_extension_flags, deduplicate_runtime_diagnostics, is_plain_runtime_metadata_command,
-    is_truthy_env_flag, load_registered_themes, map_settings_diagnostics, resolve_app_mode,
-    resolve_cli_paths, show_deprecation_warnings, to_print_output_mode,
+    build_env_provider, collect_extension_flags, deduplicate_runtime_diagnostics,
+    is_plain_runtime_metadata_command, is_truthy_env_flag, load_registered_themes,
+    map_settings_diagnostics, report_diagnostics, resolve_app_mode, resolve_cli_paths,
+    show_deprecation_warnings, timeout_token, to_print_output_mode,
 };
 use crate::cli::args::{Args, Mode, parse_args};
 use crate::cli::auth_check::{AuthCheckReason, AuthCheckResult, AuthCheckStatus};
@@ -646,8 +647,7 @@ fn provider_model_input(id: &str) -> crate::provider_composer::ProviderModelInpu
     }
 }
 
-#[tokio::test]
-async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_selection() {
+async fn test_openai_model_runtime() -> ModelRuntime {
     let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
         credentials: Some(Arc::new(crate::auth_storage::AuthStorage::<
             crate::auth_storage::InMemoryAuthStorageBackend,
@@ -673,6 +673,12 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
             },
         )
         .unwrap();
+    runtime
+}
+
+#[tokio::test]
+async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_selection() {
+    let runtime = test_openai_model_runtime().await;
 
     let settings_empty =
         SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
@@ -690,8 +696,22 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
     assert_eq!(built_cli.options.thinking_level, Some(ThinkingLevel::High));
     assert!(built_cli.cli_thinking_from_model);
 
-    let built_err = build_session_options(
+    let built_warn = build_session_options(
         &parse_args(&["--model", "openai/does-not-exist"]),
+        &[],
+        false,
+        &runtime,
+        &settings_empty,
+    );
+    assert!(
+        built_warn
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == AgentSessionRuntimeDiagnosticKind::Warning)
+    );
+
+    let built_err = build_session_options(
+        &parse_args(&["--provider", "nonexistent-provider", "--model", "nope"]),
         &[],
         false,
         &runtime,
@@ -747,23 +767,17 @@ async fn auth_command_dispatch_covers_help_errors_print_and_check_paths() {
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("auth.json"),
+        json!({ "openai": { "type": "api_key", "key": "sk-unit-check" } }).to_string(),
+    )
+    .unwrap();
     let agent_dir_str = agent_dir.display().to_string();
 
-    let env_for = |pairs: Vec<(String, String)>| -> crate::package_manager_cli::EnvLookupProvider {
-        Arc::new(move || {
-            let pairs = pairs.clone();
-            Box::new(move |key| {
-                pairs
-                    .iter()
-                    .find(|(name, _)| name == key)
-                    .map(|(_, value)| value.clone())
-            })
-        })
-    };
-    let env = env_for(vec![
-        ("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str.clone()),
-        ("OPENAI_API_KEY".to_owned(), "sk-unit-check".to_owned()),
-    ]);
+    let env: crate::package_manager_cli::EnvLookupProvider = Arc::new(move || {
+        let agent_dir_str = agent_dir_str.clone();
+        Box::new(move |key| (key == "PI_CODING_AGENT_DIR").then(|| agent_dir_str.clone()))
+    });
     let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 
     assert_eq!(
@@ -784,7 +798,7 @@ async fn auth_command_dispatch_covers_help_errors_print_and_check_paths() {
         Some(2)
     );
     assert_eq!(
-        run_auth_command(&to_args(&["auth", "api-key", "-z"]), &env).await,
+        run_auth_command(&to_args(&["auth", "print-api-key", "-z"]), &env).await,
         Some(1)
     );
     assert_eq!(
@@ -816,12 +830,16 @@ async fn auth_command_dispatch_covers_help_errors_print_and_check_paths() {
         Some(1)
     );
     assert_eq!(
-        run_auth_command(&to_args(&["auth", "api-key", "--provider", "openai"]), &env).await,
+        run_auth_command(
+            &to_args(&["auth", "print-api-key", "--provider", "openai"]),
+            &env
+        )
+        .await,
         Some(0)
     );
     assert_eq!(
         run_auth_command(
-            &to_args(&["auth", "bearer-token", "--provider", "anthropic"]),
+            &to_args(&["auth", "print-bearer-token", "--provider", "anthropic"]),
             &env
         )
         .await,
@@ -838,6 +856,115 @@ async fn auth_command_dispatch_covers_help_errors_print_and_check_paths() {
         .await,
         Some(2)
     );
+}
+
+#[tokio::test]
+async fn session_manager_error_paths_and_entry_helpers_cover_remaining_branches() {
+    let token = timeout_token(5);
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(token.is_cancelled());
+
+    let offline_env = build_env_provider(true);
+    assert_eq!((offline_env)()("PI_OFFLINE").as_deref(), Some("1"));
+    assert_eq!(
+        (offline_env)()("PI_SKIP_VERSION_CHECK").as_deref(),
+        Some("1")
+    );
+    let _ = (offline_env)()("PATH");
+    let online_env = build_env_provider(false);
+    let _ = (online_env)()("PATH");
+
+    report_diagnostics(&[
+        AgentSessionRuntimeDiagnostic {
+            kind: AgentSessionRuntimeDiagnosticKind::Error,
+            message: "err".to_owned(),
+        },
+        AgentSessionRuntimeDiagnostic {
+            kind: AgentSessionRuntimeDiagnosticKind::Warning,
+            message: "warn".to_owned(),
+        },
+        AgentSessionRuntimeDiagnostic {
+            kind: AgentSessionRuntimeDiagnosticKind::Info,
+            message: "info".to_owned(),
+        },
+    ]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let proj_a = dir.path().join("proj-a");
+    let proj_b = dir.path().join("proj-b");
+    let sdir = dir.path().join("sessions");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    std::fs::create_dir_all(&sdir).unwrap();
+    let cwd_a = proj_a.display().to_string();
+    let cwd_b = proj_b.display().to_string();
+    let sdir_str = sdir.display().to_string();
+    let settings =
+        SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
+    let _global = seed_flushed_session(&cwd_b, &sdir_str, "global-only", "Global");
+
+    // Global session in non-interactive stdin (EOF) aborts cleanly with exit 0.
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--session", "global-only"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(0)
+    ));
+    // Invalid session_id / bad paths hit error branches cleanly.
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--no-session", "--session-id", "bad/id"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(1)
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--fork", "./does-not-exist.jsonl"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(1)
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--session", &format!("{sdir_str}/")]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(1)
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--continue"]),
+            &cwd_a,
+            Some("file://remote-host/bad"),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(1)
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args::<&str>(&[]),
+            &cwd_a,
+            Some("file://remote-host/bad"),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(1)
+    ));
 }
 
 #[tokio::test]
