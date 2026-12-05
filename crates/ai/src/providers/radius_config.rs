@@ -162,6 +162,7 @@ pub fn load_radius_gateway_config<'a>(
             headers,
             body: None,
             timeout_ms: None,
+            read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
             signal: signal.clone(),
         };
         let client = crate::http::default_http_client();

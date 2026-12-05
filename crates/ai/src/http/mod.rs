@@ -22,8 +22,8 @@ pub mod sse;
 pub mod websocket;
 
 pub use client::{
-    BoxHttpFuture, HttpByteStream, HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse,
-    status_reason,
+    BoxHttpFuture, HttpByteStream, HttpClient, HttpError, HttpMethod, HttpReadIdleTimeout,
+    HttpRequest, HttpResponse, status_reason,
 };
 pub use mock::{
     MockBody, MockHttpClient, MockResponse, MockWebSocketPeer, MockWebSocketTransport,
@@ -60,6 +60,19 @@ impl DefaultHttpClients {
             Arc::clone(&self.no_redirect_client)
         }
     }
+
+    fn with_idle_timeout(&self, idle_timeout_ms: Option<u64>) -> Self {
+        Self {
+            client: Arc::new(self.client.with_idle_timeout(idle_timeout_ms)),
+            no_redirect_client: Arc::new(
+                self.no_redirect_client.with_idle_timeout(idle_timeout_ms),
+            ),
+        }
+    }
+}
+
+fn same_proxy_config(left: &HttpDispatcherConfig, right: &HttpDispatcherConfig) -> bool {
+    left.settings_proxy == right.settings_proxy && left.proxy_env == right.proxy_env
 }
 
 #[derive(Debug)]
@@ -102,12 +115,44 @@ impl DefaultHttpStateCell {
         config: HttpDispatcherConfig,
         build: fn(&HttpDispatcherConfig) -> Result<DefaultHttpClients, E>,
     ) -> Result<(), E> {
-        let clients = build(&config)?;
         let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = state.clients.as_ref()
+            && same_proxy_config(&state.config, &config)
+        {
+            state.clients = Some(existing.with_idle_timeout(config.idle_timeout_ms));
+            state.config = config;
+            drop(state);
+            return Ok(());
+        }
+        let clients = build(&config)?;
         state.config = config;
         state.clients = Some(clients);
         drop(state);
         Ok(())
+    }
+
+    fn update_proxy_with<E>(
+        &self,
+        settings_proxy: Option<String>,
+        build: fn(&HttpDispatcherConfig) -> Result<DefaultHttpClients, E>,
+    ) -> Result<(), E> {
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut next = state.config.clone();
+        next.settings_proxy = settings_proxy;
+        let clients = build(&next)?;
+        state.config = next;
+        state.clients = Some(clients);
+        drop(state);
+        Ok(())
+    }
+
+    fn update_idle_timeout(&self, idle_timeout_ms: Option<u64>) {
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        state.config.idle_timeout_ms = idle_timeout_ms;
+        if let Some(existing) = state.clients.as_ref() {
+            state.clients = Some(existing.with_idle_timeout(idle_timeout_ms));
+        }
+        drop(state);
     }
 
     fn snapshot_with(
@@ -169,14 +214,17 @@ static DEFAULT_HTTP_CLIENT: OnceLock<Arc<dyn HttpClient>> = OnceLock::new();
 static DEFAULT_NO_REDIRECT_HTTP_CLIENT: OnceLock<Arc<dyn HttpClient>> = OnceLock::new();
 static DEFAULT_WEBSOCKET_TRANSPORT: OnceLock<Arc<dyn WebSocketTransport>> = OnceLock::new();
 
-/// Replace the active process-default HTTP configuration and rebuild clients.
+/// Replace the active process-default HTTP configuration.
 ///
-/// Previously handed-out [`default_http_client`] and
-/// [`default_no_redirect_http_client`] handles observe the new settings on
-/// subsequent requests while in-flight requests retain their snapshot.
+/// Proxy changes rebuild the client pair atomically; idle-only changes clone
+/// the existing pooled clients with the updated ambient read-idle default so
+/// keep-alive connection pools stay intact. Previously handed-out
+/// [`default_http_client`] and [`default_no_redirect_http_client`] handles
+/// observe the new settings on subsequent requests while in-flight requests
+/// retain their snapshot.
 ///
 /// # Errors
-/// Returns the reqwest builder error if the updated client cannot initialize.
+/// Returns the reqwest builder error if a proxy rebuild cannot initialize.
 pub fn configure_default_http_client(config: HttpDispatcherConfig) -> Result<(), reqwest::Error> {
     DEFAULT_HTTP_STATE.configure_with(config, DefaultHttpClients::build)
 }
@@ -187,22 +235,21 @@ pub fn configure_default_http_client(config: HttpDispatcherConfig) -> Result<(),
 /// # Errors
 /// Returns the reqwest builder error if the updated client cannot initialize.
 pub fn update_default_http_proxy(settings_proxy: Option<String>) -> Result<(), reqwest::Error> {
-    let mut next = default_http_config();
-    next.settings_proxy = settings_proxy;
-    configure_default_http_client(next)
+    DEFAULT_HTTP_STATE.update_proxy_with(settings_proxy, DefaultHttpClients::build)
 }
 
-/// Update the active inactivity read timeout on the process-default HTTP
-/// client while preserving the configured proxy settings.
+/// Update the active ambient read-idle timeout on the process-default HTTP
+/// client while preserving the configured proxy settings and existing
+/// connection pools.
 ///
 /// # Errors
-/// Returns the reqwest builder error if the updated client cannot initialize.
+/// Reserved for signature compatibility; idle-only updates reuse existing
+/// pooled clients and never fail to build.
 pub fn update_default_http_idle_timeout(
     idle_timeout_ms: Option<u64>,
 ) -> Result<(), reqwest::Error> {
-    let mut next = default_http_config();
-    next.idle_timeout_ms = idle_timeout_ms;
-    configure_default_http_client(next)
+    DEFAULT_HTTP_STATE.update_idle_timeout(idle_timeout_ms);
+    Ok(())
 }
 
 /// Snapshot the current process-default HTTP configuration.

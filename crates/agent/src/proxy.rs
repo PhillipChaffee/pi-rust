@@ -158,6 +158,7 @@ async fn proxy_fetch_and_read(
         ],
         body: Some(body.into()),
         timeout_ms: None,
+        read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
         signal: options.operation_signal(),
     };
     let client = options.client();

@@ -1039,6 +1039,7 @@ impl AgentInner {
                     on_payload: self.on_payload.clone(),
                     on_response: self.on_response.clone(),
                     http_client: None,
+                    ..TransportOptions::default()
                 },
                 reasoning,
                 session_id,

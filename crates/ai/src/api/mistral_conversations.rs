@@ -14,9 +14,10 @@
 //! - `sanitizeSurrogates` is statically upheld: Rust strings are valid
 //!   UTF-8.
 //! - Upstream's `AbortSignal.timeout`/`AbortSignal.any` collapse into the
-//!   seam request's `timeout_ms` (defaulting to 60 s when unset) plus the
-//!   cancellation token; the timeout surfaces with the upstream wording
-//!   "The operation was aborted due to timeout".
+//!   seam request's `timeout_ms` (defaulting to 60 s only when both
+//!   `timeout_ms` is unset and `transport_options.read_idle_timeout` is
+//!   `Inherit`) plus the cancellation token; the timeout surfaces with the
+//!   upstream wording "The operation was aborted due to timeout".
 //! - The hand-rolled `TextDecoder`/event-boundary matcher collapses into the
 //!   shared [`SseStream`](crate::http::sse) decoder (recorded on the
 //!   HttpClient-seam ticket); the `[DONE]` terminator and the object-with-
@@ -146,7 +147,9 @@ pub struct MistralStreamOptions {
     pub env: Option<crate::types::ProviderEnv>,
     /// Custom HTTP headers merged with provider defaults.
     pub headers: Option<crate::types::ProviderHeaders>,
-    /// HTTP request timeout in milliseconds; defaults to 60 s when unset.
+    /// Total HTTP request deadline in milliseconds; defaults to 60 s only when
+    /// unset and `transport_options.read_idle_timeout` is
+    /// [`crate::http::HttpReadIdleTimeout::Inherit`].
     pub timeout_ms: Option<u64>,
     /// Accepted upstream-side and never used: this adapter issues one
     /// request with no client-side retry.
@@ -1248,12 +1251,24 @@ async fn dispatch_stream_request(
     api_key: &str,
 ) -> Result<crate::http::client::HttpResponse, String> {
     let http_client = options.transport_options.client();
+    let timeout_ms = match (
+        options.timeout_ms,
+        options.transport_options.read_idle_timeout,
+    ) {
+        (Some(timeout_ms), _) => Some(timeout_ms),
+        (None, crate::http::HttpReadIdleTimeout::Inherit) => Some(DEFAULT_TIMEOUT_MS),
+        (
+            None,
+            crate::http::HttpReadIdleTimeout::Disabled | crate::http::HttpReadIdleTimeout::After(_),
+        ) => None,
+    };
     let request = HttpRequest {
         method: HttpMethod::Post,
         url: chat_completions_url(model)?,
         headers: build_request_headers(model, api_key, options),
         body: Some(Bytes::from(to_wire_payload(payload).to_string())),
-        timeout_ms: Some(options.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),
+        timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: options.transport_options.signal(),
     };
     let response = http_client

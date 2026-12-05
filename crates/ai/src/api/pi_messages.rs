@@ -534,6 +534,7 @@ async fn dispatch_stream_request(
         headers,
         body: Some(Bytes::from(payload.to_string())),
         timeout_ms: options.timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: options.transport_options.signal(),
     };
     let response = http_client

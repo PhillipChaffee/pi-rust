@@ -473,6 +473,7 @@ async fn the_reqwest_transport_reports_a_refused_connection() {
         headers: Vec::new(),
         body: None,
         timeout_ms: Some(2_000),
+        read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
         signal: CancellationToken::new(),
     };
     let error = client

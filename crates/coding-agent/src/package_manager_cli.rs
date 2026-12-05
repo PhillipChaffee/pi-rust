@@ -238,6 +238,7 @@ async fn fetch_installer_artifact(
         headers: vec![("User-Agent".to_string(), get_pi_user_agent(VERSION))],
         body: None,
         timeout_ms: None,
+        read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
         signal: CancellationToken::new(),
     };
     let response = client

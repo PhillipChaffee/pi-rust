@@ -214,6 +214,7 @@ pub(crate) fn form_post_request(
         headers: header_pairs,
         body: Some(bytes::Bytes::from(encoded)),
         timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal,
     }
 }
@@ -238,6 +239,7 @@ pub(crate) fn json_post_request(
         headers: header_pairs,
         body: Some(serde_json::to_vec(body).unwrap_or_default().into()),
         timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal,
     }
 }

@@ -2470,6 +2470,7 @@ async fn run_stream(
             // The combined abort signal of the TS attempt collapses onto the
             // seam's total request timeout plus the caller token.
             timeout_ms: http_timeout_ms.filter(|timeout_ms| *timeout_ms > 0),
+            read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
             signal: signal.clone(),
         };
         match sse_attempt(

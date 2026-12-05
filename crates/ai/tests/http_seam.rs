@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use pi_ai::http::{
-    HttpByteStream, HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse, MockBody,
-    MockHttpClient, MockResponse, ServerSentEvent, SseDecoder, default_http_client, json_response,
-    sse_response,
+    HttpByteStream, HttpClient, HttpError, HttpMethod, HttpReadIdleTimeout, HttpRequest,
+    HttpResponse, MockBody, MockHttpClient, MockResponse, ServerSentEvent, SseDecoder,
+    default_http_client, json_response, sse_response,
 };
 use pi_ai::types::{Model, TransportOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -106,6 +106,7 @@ fn request(url: &str) -> HttpRequest {
         headers: Vec::new(),
         body: None,
         timeout_ms: None,
+        read_idle_timeout: HttpReadIdleTimeout::Inherit,
         signal: CancellationToken::new(),
     }
 }
@@ -143,6 +144,7 @@ async fn injected_mock_serves_the_request_and_records_it() {
             headers: vec![("x-api-key".to_owned(), "test-key".to_owned())],
             body: Some(Bytes::from_static(b"{\"stream\":true}")),
             timeout_ms: None,
+            read_idle_timeout: HttpReadIdleTimeout::Inherit,
             signal: CancellationToken::new(),
         })
         .await
@@ -656,6 +658,7 @@ async fn default_client_serves_headers_body_and_status_over_the_wire() {
             headers: vec![("x-probe".to_owned(), "pi".to_owned())],
             body: None,
             timeout_ms: None,
+            read_idle_timeout: HttpReadIdleTimeout::Inherit,
             signal: CancellationToken::new(),
         })
         .await
@@ -718,6 +721,7 @@ async fn error_statuses_resolve_like_fetch_with_their_json_body() {
             headers: vec![("authorization".to_owned(), "Bearer k".to_owned())],
             body: Some(Bytes::from_static(b"{}")),
             timeout_ms: None,
+            read_idle_timeout: HttpReadIdleTimeout::Inherit,
             signal: CancellationToken::new(),
         })
         .await
@@ -1036,6 +1040,7 @@ async fn reqwest_carries_a_post_body_to_the_wire() {
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: Some(Bytes::from_static(b"{\"stream\":true}")),
             timeout_ms: Some(5_000),
+            read_idle_timeout: HttpReadIdleTimeout::Inherit,
             signal: CancellationToken::new(),
         })
         .await

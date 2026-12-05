@@ -138,6 +138,10 @@ pub struct RecordedRequest {
     pub headers: Vec<(String, String)>,
     /// The request body.
     pub body: Option<Bytes>,
+    /// The total request deadline in milliseconds, when set.
+    pub timeout_ms: Option<u64>,
+    /// The per-request read-idle timeout policy.
+    pub read_idle_timeout: crate::http::client::HttpReadIdleTimeout,
 }
 
 /// The seam-level HTTP client mock: routes answering canned responses, plus
@@ -309,6 +313,8 @@ impl HttpClient for MockHttpClient {
                 url: request.url.clone(),
                 headers: request.headers.clone(),
                 body: request.body.clone(),
+                timeout_ms: request.timeout_ms,
+                read_idle_timeout: request.read_idle_timeout,
             };
             inner
                 .recorded

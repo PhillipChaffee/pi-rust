@@ -101,6 +101,7 @@ impl ShareHttpClient for RadiusHttpClient {
                     ],
                     body: Some(body.into()),
                     timeout_ms: None,
+                    read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
                     signal: tokio_util::sync::CancellationToken::new(),
                 })
                 .await;

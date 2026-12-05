@@ -1091,6 +1091,7 @@ fn loopback_get(url: &str) -> pi_ai::http::HttpRequest {
         headers: Vec::new(),
         body: None,
         timeout_ms: None,
+        read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
         signal: tokio_util::sync::CancellationToken::new(),
     }
 }

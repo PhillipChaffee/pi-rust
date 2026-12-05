@@ -1061,10 +1061,9 @@ fn request_stream_options(
         deferred: Some(DeferredRequest::Enabled(false)),
         telemetry_context: Some(get_telemetry_context(context)),
         transport_options: TransportOptions {
-            http_client: options.transport_options.http_client.clone(),
             signal: request_signal(context),
             on_payload: Some(on_payload),
-            on_response: options.transport_options.on_response.clone(),
+            ..options.transport_options.clone()
         },
         ..options.clone()
     }

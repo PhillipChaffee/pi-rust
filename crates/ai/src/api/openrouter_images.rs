@@ -384,6 +384,7 @@ async fn dispatch_generate_request(
         headers,
         body: Some(Bytes::from(payload.to_string())),
         timeout_ms: options.and_then(|options| options.timeout_ms),
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: operation_signal(None),
     };
     let retry_options = ProviderRetryOptions {

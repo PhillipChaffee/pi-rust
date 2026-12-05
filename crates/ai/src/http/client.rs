@@ -2,7 +2,10 @@
 //! builds on, upstream's `FetchFunction` injectability
 //! (`packages/ai/src/types.ts:115`) expressed as a trait.
 
+use std::num::NonZeroU64;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
@@ -55,6 +58,60 @@ impl std::fmt::Display for HttpMethod {
     }
 }
 
+/// Per-request response-header and inter-chunk inactivity policy, distinct
+/// from the whole-request deadline [`HttpRequest::timeout_ms`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HttpReadIdleTimeout {
+    /// Inherit the executing client's ambient default
+    /// ([`crate::http::HttpDispatcherConfig::idle_timeout_ms`]).
+    #[default]
+    Inherit,
+    /// Explicitly disable read-idle timing even when the executing client
+    /// carries a positive ambient default.
+    Disabled,
+    /// Fail with [`HttpError::Timeout`] if waiting for response headers or the
+    /// next body chunk stays idle for this many milliseconds.
+    After(NonZeroU64),
+}
+
+impl HttpReadIdleTimeout {
+    /// Construct from a millisecond setting: `0` maps to [`Self::Disabled`],
+    /// any positive value maps to [`Self::After`].
+    #[must_use]
+    pub const fn from_ms(ms: u64) -> Self {
+        match NonZeroU64::new(ms) {
+            Some(duration) => Self::After(duration),
+            None => Self::Disabled,
+        }
+    }
+
+    /// Resolve against an executing client's ambient default into an optional
+    /// inactivity duration.
+    #[must_use]
+    pub const fn resolve(self, ambient: Option<NonZeroU64>) -> Option<Duration> {
+        let ms = match self {
+            Self::Inherit => ambient,
+            Self::Disabled => None,
+            Self::After(ms) => Some(ms),
+        };
+        match ms {
+            Some(ms) => Some(Duration::from_millis(ms.get())),
+            None => None,
+        }
+    }
+
+    /// Project to the wire integer shape: `Inherit => None`,
+    /// `Disabled => Some(0)`, `After(ms) => Some(ms.get())`.
+    #[must_use]
+    pub const fn as_wire_ms(self) -> Option<u64> {
+        match self {
+            Self::Inherit => None,
+            Self::Disabled => Some(0),
+            Self::After(ms) => Some(ms.get()),
+        }
+    }
+}
+
 /// A provider request the seam sends, the argument pair of
 /// `globalThis.fetch(input, init)` flattened into one struct.
 ///
@@ -71,10 +128,13 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// The request body, when the method carries one.
     pub body: Option<Bytes>,
-    /// Total request timeout in milliseconds, upstream's `timeoutMs` as the
+    /// Total request deadline in milliseconds, upstream's `timeoutMs` as the
     /// SDKs apply it: from request start until the response body finishes.
     /// `None` means unbounded.
     pub timeout_ms: Option<u64>,
+    /// Per-request response-header and inter-chunk read-idle policy, distinct
+    /// from [`Self::timeout_ms`]. Defaults to [`HttpReadIdleTimeout::Inherit`].
+    pub read_idle_timeout: HttpReadIdleTimeout,
     /// Cancellation for the request and its streamed body, upstream's
     /// `init.signal`.
     pub signal: CancellationToken,
@@ -166,7 +226,8 @@ pub enum HttpError {
     /// The request's cancellation token aborted before or during the request,
     /// upstream's `AbortError`.
     Aborted,
-    /// The total request timeout expired, upstream's SDK timeout rejection.
+    /// The total request deadline ([`HttpRequest::timeout_ms`]) or read-idle
+    /// inactivity limit ([`HttpRequest::read_idle_timeout`]) expired.
     Timeout,
     /// Connection, DNS, TLS, or other transport failure; the message mirrors
     /// what the underlying transport reported, the shape the retry
@@ -200,6 +261,29 @@ pub trait HttpClient: std::fmt::Debug + Send + Sync {
     /// the body streams afterwards. Cancellation and timeouts surface as
     /// [`HttpError`] variants, never as `Ok` error statuses.
     fn execute(&self, request: HttpRequest) -> BoxHttpFuture<Result<HttpResponse, HttpError>>;
+}
+
+/// Crate-private decorator attaching a default [`HttpReadIdleTimeout`] without
+/// replacing `TransportOptions::http_client`.
+#[derive(Debug)]
+pub(crate) struct ReadIdleHttpClient {
+    inner: Arc<dyn HttpClient>,
+    policy: HttpReadIdleTimeout,
+}
+
+impl ReadIdleHttpClient {
+    pub(crate) fn new(inner: Arc<dyn HttpClient>, policy: HttpReadIdleTimeout) -> Self {
+        Self { inner, policy }
+    }
+}
+
+impl HttpClient for ReadIdleHttpClient {
+    fn execute(&self, mut request: HttpRequest) -> BoxHttpFuture<Result<HttpResponse, HttpError>> {
+        if request.read_idle_timeout == HttpReadIdleTimeout::Inherit {
+            request.read_idle_timeout = self.policy;
+        }
+        self.inner.execute(request)
+    }
 }
 
 /// Read a response (or error) body to text, the helper the adapters use

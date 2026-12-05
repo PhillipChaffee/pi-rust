@@ -115,6 +115,7 @@ async fn load_radius_oauth_discovery(
         headers: vec![("Accept".to_owned(), "application/json".to_owned())],
         body: None,
         timeout_ms: None,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: signal.clone(),
     };
     let mut response = execute(client, request).await?;

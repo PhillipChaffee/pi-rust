@@ -303,6 +303,7 @@ async fn the_probe_client_reads_redirects_without_following_them() {
             headers: vec![],
             body: None,
             timeout_ms: None,
+            read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
             signal: CancellationToken::new(),
         })
         .await
@@ -334,6 +335,7 @@ async fn a_pre_cancelled_signal_aborts_the_probe_before_the_request() {
             headers: vec![],
             body: None,
             timeout_ms: None,
+            read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
             signal,
         })
         .await

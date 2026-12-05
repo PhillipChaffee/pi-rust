@@ -279,6 +279,7 @@ fn create_request_options(
                 });
                 Box::pin(async {})
             })),
+            ..TransportOptions::default()
         },
         headers: options.headers.clone().map(|headers| {
             headers
