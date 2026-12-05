@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use pi_ai::types::UserContent;
 use pi_coding_agent::core::agent_session_runtime::{
-    AgentSessionRuntime, CreateAgentSessionRuntimeOptions, create_agent_session_runtime,
+    AgentSessionRuntime, CreateAgentSessionRuntimeOptions, NewSessionRequest,
+    create_agent_session_runtime,
 };
 use pi_coding_agent::core::output_guard::{
     RawStdoutWriter, set_raw_writer_for_test, take_over_stdout,
@@ -40,7 +41,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use common::agent_session::{RuntimeFactoryOptions, runtime_factory};
-use common::sdk_fixture::{Fixture, assistant_message, faux_model, registry_with_faux};
+use common::sdk_fixture::{
+    Fixture, assistant_message, faux_model, registry_with_faux, user_message,
+};
 
 struct CapturedStdout {
     buffer: Arc<Mutex<Vec<u8>>>,
@@ -352,7 +355,6 @@ async fn print_mode_exercises_all_six_actions_setup_persistence_nested_continuat
 async fn setup_and_teardown_failures_propagate_as_errors_and_never_publish_disposed_sessions() {
     let fixture = Fixture::new();
 
-    // 1. Setup error propagates and closes the controller without publishing a disposed session.
     let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
     let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
     let err = handle
@@ -372,7 +374,6 @@ async fn setup_and_teardown_failures_propagate_as_errors_and_never_publish_dispo
     ));
     assert!(handle.current_session().await.is_err());
 
-    // 2. Factory failure after teardown transitions to Closed and never publishes disposed session.
     let fail_next = Arc::new(AtomicBool::new(false));
     let fail_flag = Arc::clone(&fail_next);
     let registry = registry_with_faux().await;
@@ -412,7 +413,6 @@ async fn setup_and_teardown_failures_propagate_as_errors_and_never_publish_dispo
     let initial_session = Arc::clone(runtime.session());
     let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
 
-    // Pre-teardown failure (bad fork entry) keeps the active session intact and Ready.
     let fork_err = handle
         .fork("nonexistent-entry".to_owned(), None, None)
         .await
@@ -424,7 +424,6 @@ async fn setup_and_teardown_failures_propagate_as_errors_and_never_publish_dispo
         RuntimeSessionState::Ready(_)
     ));
 
-    // Post-teardown factory failure must NOT publish the disposed initial_session.
     fail_next.store(true, Ordering::SeqCst);
     let replace_err = handle
         .new_session(NewSessionOptions::default())
@@ -438,7 +437,6 @@ async fn setup_and_teardown_failures_propagate_as_errors_and_never_publish_dispo
     ));
     assert!(handle.current_session().await.is_err());
 
-    // Repeated dispose is idempotent.
     handle.dispose().await;
     handle.dispose().await;
 }
@@ -452,7 +450,6 @@ async fn queued_mutation_from_pre_reload_runner_is_rejected_as_stale_at_dequeue(
     let runner_active = initial_session.extension_runner().assert_active_fn();
     let actions = handle.command_context_factory(&initial_session)(runner_active);
 
-    // Queue reload and a second reload from the SAME runner concurrently before dequeue.
     let first = (actions.reload)();
     let second = (actions.reload)();
     let (res1, res2) = tokio::join!(first, second);
@@ -646,7 +643,6 @@ async fn rpc_ui_cancel_pending_unwinds_waiters_and_sync_jsonl_reader_frames_lf_o
     ui.cancel_pending();
     assert!(!waiter.await.expect("waiter resolves cleanly"));
 
-    // Process-owned sync JSONL reader preserves U+2028/U+2029 inside lines and strips trailing \r.
     let payload = "{\"a\":\"x\u{2028}y\"}\r\n{\"b\":2}\n{\"tail\":3}";
     let mut rx = spawn_sync_jsonl_reader(std::io::Cursor::new(payload.as_bytes().to_vec()));
     let mut decoded = Vec::new();
@@ -706,7 +702,6 @@ async fn session_command_handle_direct_actions_debug_and_closed_after_dispose() 
     assert!(!forked.cancelled);
 
     handle.dispose().await;
-    // Second dispose is a safe no-op.
     handle.dispose().await;
     assert!(matches!(
         handle.state_snapshot(),
@@ -899,4 +894,136 @@ async fn session_config_and_services_debug_and_default_shapes() {
     let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
     let services_dbg = format!("{:?}", runtime.services());
     assert!(services_dbg.contains("AgentSessionServices"));
+}
+
+#[tokio::test]
+async fn new_session_setup_failure_disposes_uninstalled_replacement_and_retains_disposed_old_session()
+ {
+    let fixture = Fixture::new();
+    let registry = registry_with_faux().await;
+    let base_factory = runtime_factory(RuntimeFactoryOptions {
+        runtime: registry.runtime().clone(),
+        model: faux_model(),
+        extensions: Arc::new(Vec::new),
+        no_extensions: true,
+        tools: None,
+    });
+    let created_sessions: Arc<
+        Mutex<
+            Vec<Arc<pi_coding_agent::core::agent_session::AgentSession<InMemorySettingsStorage>>>,
+        >,
+    > = Arc::new(Mutex::new(Vec::new()));
+    let recorded_sessions = Arc::clone(&created_sessions);
+    let observing_factory: pi_coding_agent::core::agent_session_runtime::CreateAgentSessionRuntimeFactory<
+        InMemorySettingsStorage,
+    > = Arc::new(move |opts| {
+        let recorded = Arc::clone(&recorded_sessions);
+        let fut = base_factory(opts);
+        Box::pin(async move {
+            let result = fut.await?;
+            recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::clone(&result.session));
+            Ok(result)
+        })
+    });
+    let mut runtime = create_agent_session_runtime(
+        observing_factory,
+        CreateAgentSessionRuntimeOptions {
+            cwd: fixture.cwd.clone(),
+            agent_dir: fixture.agent_dir.clone(),
+            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
+                .expect("manager"),
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("initial runtime");
+    let rebind_called = Arc::new(AtomicBool::new(false));
+    let rebind_flag = Arc::clone(&rebind_called);
+    runtime.set_rebind_session(Some(Arc::new(move |_| {
+        rebind_flag.store(true, Ordering::SeqCst);
+        Box::pin(async {})
+    })));
+    let with_session_called = Arc::new(AtomicBool::new(false));
+    let with_session_flag = Arc::clone(&with_session_called);
+
+    let initial_session = Arc::clone(runtime.session());
+    let err = runtime
+        .new_session(NewSessionRequest {
+            parent_session: None,
+            setup: Some(Box::new(|_manager| {
+                Box::pin(async { Err("setup failed before install".to_owned()) })
+            })),
+            with_session: Some(Box::new(move |_| {
+                with_session_flag.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            })),
+        })
+        .await
+        .expect_err("setup error must fail new_session");
+    assert!(
+        err.to_string().contains("setup failed before install"),
+        "{err}"
+    );
+
+    let sessions = created_sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(sessions.len(), 2);
+    let uninstalled_replacement = &sessions[1];
+    assert!(Arc::ptr_eq(runtime.session(), &initial_session));
+    assert!(!Arc::ptr_eq(runtime.session(), uninstalled_replacement));
+    assert!(initial_session.is_disposed());
+    assert!(uninstalled_replacement.is_disposed());
+    assert!(!rebind_called.load(Ordering::SeqCst));
+    assert!(!with_session_called.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn new_session_setup_restores_messages_on_replacement_before_rebind() {
+    let fixture = Fixture::new();
+    let mut runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
+    let initial_session = Arc::clone(runtime.session());
+    let rebind_saw_seeded_state = Arc::new(AtomicBool::new(false));
+    let rebind_flag = Arc::clone(&rebind_saw_seeded_state);
+    runtime.set_rebind_session(Some(Arc::new(move |session| {
+        let seeded = session.session_name().as_deref() == Some("seeded-before-apply")
+            && session.agent().state().messages.len() == 1;
+        rebind_flag.store(seeded, Ordering::SeqCst);
+        Box::pin(async {})
+    })));
+
+    let outcome = runtime
+        .new_session(NewSessionRequest {
+            parent_session: None,
+            setup: Some(Box::new(|mut manager| {
+                Box::pin(async move {
+                    manager
+                        .append_session_info("seeded-before-apply")
+                        .map_err(|error| error.to_string())?;
+                    manager
+                        .append_message(user_message("seeded message"))
+                        .map_err(|error| error.to_string())?;
+                    Ok(manager)
+                })
+            })),
+            with_session: None,
+        })
+        .await
+        .expect("new_session setup succeeds");
+    assert!(!outcome.cancelled);
+    assert!(!Arc::ptr_eq(runtime.session(), &initial_session));
+    assert!(initial_session.is_disposed());
+    assert!(!runtime.session().is_disposed());
+    assert!(rebind_saw_seeded_state.load(Ordering::SeqCst));
+    assert_eq!(
+        runtime.session().session_name().as_deref(),
+        Some("seeded-before-apply")
+    );
+    assert_eq!(runtime.session().agent().state().messages.len(), 1);
+    runtime.dispose().await;
 }

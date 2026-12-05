@@ -459,7 +459,6 @@ where
     Ok(())
 }
 
-/// One non-UI item queued from the input demux onto the ordered command worker.
 enum WorkerItem {
     Command(RpcCommand),
     ImmediateResponse(Value),
@@ -647,8 +646,6 @@ fn spawn_signal_tasks(sender: &mpsc::UnboundedSender<(i32, bool)>) -> Vec<JoinHa
     }
 }
 
-/// Route one stdin line: UI replies resolve immediately in the demux loop;
-/// commands and parse failures queue onto the ordered worker.
 fn demux_input_line(
     line: &str,
     cmd_tx: Option<&mpsc::UnboundedSender<WorkerItem>>,

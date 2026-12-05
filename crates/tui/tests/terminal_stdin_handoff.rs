@@ -27,19 +27,16 @@ fn stopping_fd_reader_hands_open_stream_to_next_reader_without_stealing_bytes() 
         read_fd_input_chunks(&mut reader1, &tx1, &stop1_thread);
     });
 
-    // Deliver one initial keystroke to the first reader (startup prompt).
     writer.write_all(b"\r").expect("write enter");
     let first = rx1
         .recv_timeout(Duration::from_secs(2))
         .expect("reader 1 receives initial byte");
     assert_eq!(first, b"\r");
 
-    // Stop reader 1 while the write end remains open, simulating startup TUI teardown.
     stop1.store(true, Ordering::Relaxed);
     handle1.join().expect("reader 1 exits cleanly after stop");
     drop(rx1);
 
-    // Write the next user keystroke AFTER reader 1 stopped; reader 2 must receive every byte.
     let stop2 = Arc::new(AtomicBool::new(false));
     let (tx2, rx2) = std::sync::mpsc::channel();
     let stop2_thread = Arc::clone(&stop2);

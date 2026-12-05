@@ -131,8 +131,6 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     }
 }
 
-/// Detect `pi_agent_core::Agent`'s default placeholder model inserted when
-/// `AgentInitialState::model` is `None`.
 fn is_unset_placeholder_model(model: &Model) -> bool {
     model.id == "unknown"
         && model.name == "unknown"

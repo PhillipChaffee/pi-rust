@@ -339,8 +339,6 @@ fn remember_project_trust(rig: &CliRig, trusted: bool) {
         .expect("trust set");
 }
 
-/// The config-command runner: [`handle_config_command`] with the rig's
-/// injected environment, captured stdout/stderr, and a recording selector hook.
 async fn run_config(
     rig: &CliRig,
     args: &[&str],

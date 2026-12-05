@@ -1,6 +1,3 @@
-//! Session flag validation, path/local/global resolution, picker handoff, and
-//! CLI session-option projection for the entry coordinator.
-
 use std::io::Write;
 use std::rc::Rc;
 

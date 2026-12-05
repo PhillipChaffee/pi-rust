@@ -494,24 +494,22 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
             project_trust_context: None,
         })
         .await?;
-        self.apply(result);
         if let Some(setup) = options.setup {
-            match setup(self.session_manager()).await {
+            let initial_manager =
+                super::agent_session::lock(&result.session.session_manager).clone();
+            match setup(initial_manager).await {
                 Ok(session_manager) => {
-                    *super::agent_session::lock(&self.session.session_manager) = session_manager;
-                    let context = super::agent_session::lock(&self.session.session_manager)
-                        .build_session_context();
-                    self.session.agent.set_messages(&context.messages);
+                    let context = session_manager.build_session_context();
+                    *super::agent_session::lock(&result.session.session_manager) = session_manager;
+                    result.session.agent.set_messages(&context.messages);
                 }
                 Err(error) => {
-                    // Teardown already disposed the outgoing session; dispose
-                    // the half-initialized replacement too so no caller ever
-                    // observes an unbound session as active.
-                    self.session.dispose();
+                    result.session.dispose();
                     return Err(AgentSessionRuntimeError::Message(error));
                 }
             }
         }
+        self.apply(result);
         self.finish_session_replacement(options.with_session)
             .await?;
         Ok(SwitchOutcome { cancelled: false })

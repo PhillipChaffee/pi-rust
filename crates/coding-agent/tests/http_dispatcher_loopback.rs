@@ -25,8 +25,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-/// Guard restoring the process-default HTTP config after tests touching global
-/// facade state, serialized behind one async mutex.
 static DEFAULT_CLIENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct RestoreDefaultHttp {
@@ -125,7 +123,6 @@ async fn settings_proxy_delivers_plain_http_in_absolute_form_and_honors_lowercas
     let (proxy_a, req_a) = spawn_proxy_server("HTTP/1.1 200 OK", "from-proxy-a").await;
     let (proxy_b, req_b) = spawn_proxy_server("HTTP/1.1 200 OK", "from-proxy-b").await;
 
-    // Settings fallback routes when env vars are unset.
     let client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
         settings_proxy: Some(proxy_a.clone()),
         idle_timeout_ms: None,
@@ -152,7 +149,6 @@ async fn settings_proxy_delivers_plain_http_in_absolute_form_and_honors_lowercas
         "unexpected proxy request line: {raw_request}"
     );
 
-    // Lowercase http_proxy beats uppercase HTTP_PROXY and settings proxy.
     let env = BTreeMap::from([
         ("http_proxy".to_owned(), proxy_b),
         ("HTTP_PROXY".to_owned(), proxy_a),
@@ -184,7 +180,6 @@ async fn settings_proxy_delivers_plain_http_in_absolute_form_and_honors_lowercas
 async fn explicit_empty_proxy_env_disables_fallback_and_no_proxy_bypasses_matching_host() {
     let (origin_url, origin_hits) = spawn_origin_server("direct-origin").await;
 
-    // Explicit empty lowercase http_proxy disables proxying despite HTTP_PROXY and settings.
     let client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
         settings_proxy: Some("http://127.0.0.1:1".to_owned()),
         idle_timeout_ms: None,
@@ -206,7 +201,6 @@ async fn explicit_empty_proxy_env_disables_fallback_and_no_proxy_bypasses_matchi
     );
     assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
 
-    // Explicit empty uppercase HTTP_PROXY prevents settings httpProxy fallback.
     let client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
         settings_proxy: Some("http://127.0.0.1:1".to_owned()),
         idle_timeout_ms: None,
@@ -225,7 +219,6 @@ async fn explicit_empty_proxy_env_disables_fallback_and_no_proxy_bypasses_matchi
     );
     assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
 
-    // NO_PROXY bypasses 127.0.0.1 even with an unreachable proxy configured.
     let client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
         settings_proxy: Some("http://127.0.0.1:1".to_owned()),
         idle_timeout_ms: None,
@@ -250,7 +243,6 @@ async fn explicit_empty_proxy_env_disables_fallback_and_no_proxy_bypasses_matchi
 
 #[tokio::test]
 async fn https_fallback_sends_connect_to_http_proxy_unless_https_proxy_is_explicitly_empty() {
-    // When HTTPS_PROXY is unset, https:// falls back to HTTP_PROXY and sends CONNECT.
     let (proxy_url, captured) =
         spawn_proxy_server("HTTP/1.1 502 Bad Gateway", "connect-observed").await;
     let client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
@@ -271,7 +263,6 @@ async fn https_fallback_sends_connect_to_http_proxy_unless_https_proxy_is_explic
         "expected CONNECT tunnel request, got: {raw}"
     );
 
-    // When HTTPS_PROXY="" is explicitly empty, https:// does NOT fall back to HTTP_PROXY.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let unused_proxy = format!("http://{}", listener.local_addr().expect("addr"));
     let proxy_hits = Arc::new(AtomicUsize::new(0));
@@ -302,7 +293,6 @@ async fn https_fallback_sends_connect_to_http_proxy_unless_https_proxy_is_explic
 
 #[tokio::test]
 async fn inactivity_read_timeout_is_distinct_from_total_deadline_and_zero_disables_it() {
-    // 1. Stalled server triggers inactivity timeout.
     let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let stall_addr = stall_listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -324,8 +314,6 @@ async fn inactivity_read_timeout_is_distinct_from_total_deadline_and_zero_disabl
         .expect_err("stalled response must time out");
     assert_eq!(error, HttpError::Timeout);
 
-    // 2. Chunked server dripping every 50ms for 250ms total succeeds under 160ms inactivity timeout,
-    // proving inactivity timeout is NOT a total-duration deadline.
     let drip_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let drip_addr = drip_listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -361,7 +349,6 @@ async fn inactivity_read_timeout_is_distinct_from_total_deadline_and_zero_disabl
         .expect("dripping stream completes");
     assert_eq!(body, "okokokokok");
 
-    // 3. Zero disables inactivity timeout even across a 220ms pause.
     let pause_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let pause_addr = pause_listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -398,7 +385,6 @@ async fn late_reconfiguration_updates_previously_captured_default_and_probe_clie
     let _lock = DEFAULT_CLIENT_LOCK.lock().await;
     let _restore = RestoreDefaultHttp::capture();
 
-    // Capture handles BEFORE configuring the proxy or dispatcher.
     let captured_default = default_http_client();
     let captured_probe = default_no_redirect_http_client();
 
@@ -430,7 +416,6 @@ async fn late_reconfiguration_updates_previously_captured_default_and_probe_clie
     let raw = proxy_req.await.expect("captured request");
     assert!(raw.starts_with("GET http://example.invalid/late-default HTTP/1.1"));
 
-    // Reconfigure again and verify the previously captured no-redirect probe client sees it too.
     apply_http_proxy_settings(Some(&probe_proxy_url)).expect("apply probe proxy");
     let response = captured_probe
         .execute(get_request(
@@ -463,7 +448,6 @@ async fn offline_model_runtime_suppresses_initial_and_later_default_catalog_refr
     .await
     .expect("offline model runtime");
 
-    // Later bare refresh (allow_network: None) must ALSO remain offline.
     let _ = runtime.refresh(ModelsRefreshOptions::default()).await;
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -479,7 +463,6 @@ async fn schemeless_proxy_and_no_proxy_wildcard_ipv6_and_port_rules() {
     let (origin_url, origin_hits) = spawn_origin_server("direct-origin").await;
     let origin_host_port = origin_url.trim_start_matches("http://").to_owned();
 
-    // 1. Schemeless proxy URL defaults to http:// and routes through the proxy.
     let mut env_schemeless = BTreeMap::new();
     env_schemeless.insert("http_proxy".to_owned(), schemeless_proxy.clone());
     env_schemeless.insert(
@@ -512,7 +495,6 @@ async fn schemeless_proxy_and_no_proxy_wildcard_ipv6_and_port_rules() {
             .starts_with("GET http://example.invalid/schemeless HTTP/1.1")
     );
 
-    // 2. Wildcard `*` and explicit host:port in no_proxy bypass proxy to reach origin directly.
     for bypass in ["*", &format!(" , [::1]:8080 , {origin_host_port} , . ")] {
         let mut env_bypass = BTreeMap::new();
         env_bypass.insert("http_proxy".to_owned(), schemeless_proxy.clone());

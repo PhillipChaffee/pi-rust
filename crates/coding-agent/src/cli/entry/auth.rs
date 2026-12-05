@@ -1,5 +1,3 @@
-//! `pi auth` subcommand dispatch for the CLI entry coordinator.
-
 use std::io::Write;
 use std::sync::Arc;
 

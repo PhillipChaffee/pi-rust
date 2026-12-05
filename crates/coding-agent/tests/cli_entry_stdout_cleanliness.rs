@@ -180,7 +180,6 @@ fn stdout_cleanliness_routes_plain_help_to_stdout_and_json_help_plus_git_chatter
         std::env::var("PATH").unwrap_or_default()
     );
 
-    // 1. Redirected ordinary --help prints Usage on stdout and never installs untrusted packages.
     let plain = run_pi(
         &project_dir,
         &agent_dir,
@@ -196,7 +195,6 @@ fn stdout_cleanliness_routes_plain_help_to_stdout_and_json_help_plus_git_chatter
         plain.stderr
     );
 
-    // 2. Approved --mode json --help keeps stdout empty and routes git chatter + Usage to stderr.
     let json_help = run_pi(
         &project_dir,
         &agent_dir,
