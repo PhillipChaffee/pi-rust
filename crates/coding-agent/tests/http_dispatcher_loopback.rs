@@ -471,3 +471,68 @@ async fn offline_model_runtime_suppresses_initial_and_later_default_catalog_refr
         "offline runtime must never fetch remote catalogs automatically"
     );
 }
+
+#[tokio::test]
+async fn schemeless_proxy_and_no_proxy_wildcard_ipv6_and_port_rules() {
+    let (proxy_url, proxy_req) = spawn_proxy_server("HTTP/1.1 200 OK", "via-schemeless").await;
+    let schemeless_proxy = proxy_url.trim_start_matches("http://").to_owned();
+    let (origin_url, origin_hits) = spawn_origin_server("direct-origin").await;
+    let origin_host_port = origin_url.trim_start_matches("http://").to_owned();
+
+    // 1. Schemeless proxy URL defaults to http:// and routes through the proxy.
+    let mut env_schemeless = BTreeMap::new();
+    env_schemeless.insert("http_proxy".to_owned(), schemeless_proxy.clone());
+    env_schemeless.insert(
+        "no_proxy".to_owned(),
+        " , [::1]:8080 , . , 127.0.0.1:1 ".to_owned(),
+    );
+    let client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
+        settings_proxy: None,
+        idle_timeout_ms: None,
+        proxy_env: Some(env_schemeless),
+    })
+    .expect("client");
+    let resp = client
+        .execute(get_request(
+            "http://example.invalid/schemeless".to_owned(),
+            None,
+        ))
+        .await
+        .expect("schemeless proxy ok");
+    assert_eq!(
+        pi_ai::http::client::read_body_text(resp.body)
+            .await
+            .expect("body"),
+        "via-schemeless"
+    );
+    assert!(
+        proxy_req
+            .await
+            .expect("req")
+            .starts_with("GET http://example.invalid/schemeless HTTP/1.1")
+    );
+
+    // 2. Wildcard `*` and explicit host:port in no_proxy bypass proxy to reach origin directly.
+    for bypass in ["*", &format!(" , [::1]:8080 , {origin_host_port} , . ")] {
+        let mut env_bypass = BTreeMap::new();
+        env_bypass.insert("http_proxy".to_owned(), schemeless_proxy.clone());
+        env_bypass.insert("no_proxy".to_owned(), bypass.to_owned());
+        let direct_client = ReqwestHttpClient::with_config(&HttpDispatcherConfig {
+            settings_proxy: None,
+            idle_timeout_ms: None,
+            proxy_env: Some(env_bypass),
+        })
+        .expect("direct client");
+        let resp = direct_client
+            .execute(get_request(format!("{origin_url}/bypass"), None))
+            .await
+            .expect("direct origin ok");
+        assert_eq!(
+            pi_ai::http::client::read_body_text(resp.body)
+                .await
+                .expect("body"),
+            "direct-origin"
+        );
+    }
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+}

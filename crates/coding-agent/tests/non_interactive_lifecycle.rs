@@ -878,3 +878,25 @@ async fn print_mode_reports_prompt_errors_and_exits_nonzero() {
     .await;
     assert_eq!(code_msg, 1);
 }
+
+#[tokio::test]
+async fn session_config_and_services_debug_and_default_shapes() {
+    use pi_coding_agent::core::agent_session::{
+        BashExecutionOptions, ExtensionBindings, PromptOptions,
+    };
+    use pi_coding_agent::core::agent_session_services::CreateAgentSessionServicesOptions;
+
+    let prompt_opts = PromptOptions::default();
+    assert!(format!("{prompt_opts:?}").contains("PromptOptions"));
+    let bindings = ExtensionBindings::default();
+    assert!(format!("{bindings:?}").contains("ExtensionBindings"));
+    let bash_opts = BashExecutionOptions::default();
+    assert!(format!("{bash_opts:?}").contains("BashExecutionOptions"));
+    let svc_opts = CreateAgentSessionServicesOptions::<InMemorySettingsStorage>::default();
+    assert!(format!("{svc_opts:?}").contains("CreateAgentSessionServicesOptions"));
+
+    let fixture = Fixture::new();
+    let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
+    let services_dbg = format!("{:?}", runtime.services());
+    assert!(services_dbg.contains("AgentSessionServices"));
+}

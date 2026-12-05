@@ -977,6 +977,19 @@ fn real_binary_covers_proxy_timeout_session_dir_env_and_online_rpc_refresh() {
     );
     assert_eq!(named_help.code, 0, "stderr: {}", named_help.stderr);
 
+    std::fs::create_dir_all(agent_dir.join("prompts")).unwrap();
+    std::fs::write(
+        agent_dir.join("prompts/demo.md"),
+        "---\ndescription: Demo prompt\n---\nHello prompt",
+    )
+    .unwrap();
+    std::fs::create_dir_all(agent_dir.join("skills/demo-skill")).unwrap();
+    std::fs::write(
+        agent_dir.join("skills/demo-skill/SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill\n---\nBody",
+    )
+    .unwrap();
+
     let online_rpc = run_pi_with_stdin(
         &project_dir,
         &agent_dir,
@@ -984,11 +997,15 @@ fn real_binary_covers_proxy_timeout_session_dir_env_and_online_rpc_refresh() {
             "--no-session",
             "--model",
             "loopback/loopback-1",
+            "--thinking",
+            "high",
             "--mode",
             "rpc",
         ],
         &[],
-        "{\"id\":\"r-online\",\"type\":\"get_state\"}\n",
+        "{\"id\":\"r-online\",\"type\":\"get_state\"}\n{\"id\":\"r-cmds\",\"type\":\"get_commands\"}\n",
     );
     assert_eq!(online_rpc.code, 0, "stderr: {}", online_rpc.stderr);
+    assert!(online_rpc.stdout.contains("demo-skill"));
+    assert!(online_rpc.stdout.contains("\"name\":\"demo\""));
 }
