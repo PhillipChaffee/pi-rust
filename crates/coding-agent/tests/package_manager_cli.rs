@@ -1197,7 +1197,7 @@ async fn reads_saved_trust_only_for_update_commands() {
 
 #[tokio::test]
 async fn lists_user_and_project_packages_with_filters_and_install_paths() {
-    let mut rig = CliRig::new();
+    let mut rig = CliRig::new().with_env(&[("PI_OFFLINE", "1")]);
     let local_dir = rig.temp_dir.join("local-listed");
     std::fs::create_dir_all(&local_dir).expect("local dir");
     rig.write(
@@ -1805,4 +1805,128 @@ async fn percent_encodes_the_release_url_version() {
     assert_eq!(exit, CommandExit::OK, "stderr: {}", rig.stderr_text());
     let current = managed_current_version(&managed_root);
     assert_eq!(current, format!("{version}\n"));
+}
+
+#[tokio::test]
+async fn package_list_honors_inline_project_trust_extension() {
+    use pi_coding_agent::extensions::api::{ExtensionApi, InlineExtension};
+    use pi_coding_agent::extensions::results::{
+        HandlerResult, ProjectTrustDecision, ProjectTrustResult,
+    };
+
+    let mut rig = CliRig::new().with_env(&[("PI_OFFLINE", "1")]);
+    write_project_packages(&rig, &json!(["crate:@project/ext-trusted"]));
+
+    let approver_extension = InlineExtension {
+        name: Some("trust-approver".to_owned()),
+        hidden: false,
+        factory: Arc::new(|api: Arc<ExtensionApi>| {
+            Box::pin(async move {
+                api.on(
+                    "project_trust",
+                    Arc::new(|_event, _ctx| {
+                        Box::pin(async {
+                            HandlerResult::ProjectTrust(ProjectTrustResult {
+                                trusted: Some(ProjectTrustDecision::Yes),
+                                remember: Some(false),
+                            })
+                        })
+                    }),
+                )?;
+                Ok(())
+            })
+        }),
+    };
+    let settings = rig.settings(Some(false));
+    let mut rt = rig.runtime(settings);
+    rt.extension_factories = vec![approver_extension];
+    assert!(format!("{rt:?}").contains("PackageCommandRuntime"));
+    let client: Arc<dyn pi_ai::http::HttpClient> = Arc::new(pi_ai::http::MockHttpClient::new());
+    let (consumed, exit) = handle_package_command(
+        &CliRig::args(&["list"]),
+        rt,
+        &client,
+        &mut rig.stdout,
+        &mut rig.stderr,
+    )
+    .await
+    .expect("list ok");
+    assert!(consumed);
+    assert_eq!(exit, CommandExit::OK);
+    assert!(rig.stdout_text().contains("crate:@project/ext-trusted"));
+}
+
+#[tokio::test]
+async fn config_command_surfaces_trust_extension_warnings_and_invokes_selector_when_approved() {
+    use pi_coding_agent::extensions::api::{ExtensionApi, InlineExtension};
+
+    let mut rig = CliRig::new().with_env(&[("PI_OFFLINE", "1")]);
+    write_project_packages(&rig, &json!(["crate:@project/blocked"]));
+    let failing_extension = InlineExtension {
+        name: Some("trust-boom".to_owned()),
+        hidden: false,
+        factory: Arc::new(|_api: Arc<ExtensionApi>| {
+            Box::pin(async { Err("trust-check-boom".to_owned()) })
+        }),
+    };
+    let agent_dir_str = rig.agent_dir.display().to_string();
+    let env: pi_coding_agent::package_manager_cli::EnvLookupProvider = Arc::new(move || {
+        let entries = vec![
+            ("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str.clone()),
+            ("PI_OFFLINE".to_owned(), "1".to_owned()),
+        ];
+        env_with_entries(entries)
+    });
+    let cfg_opts = pi_coding_agent::package_manager_cli::ConfigCommandOptions {
+        cwd: Some(rig.project_dir.clone()),
+        env: Arc::clone(&env),
+        extension_factories: vec![failing_extension],
+        http_client: None,
+        command_runner: None,
+        selector: None,
+    };
+    assert!(format!("{cfg_opts:?}").contains("ConfigCommandOptions"));
+    let (consumed, exit) = handle_config_command(
+        &CliRig::args(&["config", "-l"]),
+        cfg_opts,
+        &mut rig.stdout,
+        &mut rig.stderr,
+    )
+    .await
+    .expect("config ok");
+    assert!(consumed);
+    assert_eq!(exit, CommandExit::FAIL);
+    let stderr = rig.stderr_text();
+    assert!(stderr.contains("trust-check-boom"));
+    assert!(stderr.contains("Project is not trusted"));
+
+    let captured_scope = Arc::new(Mutex::new(None));
+    let scope_sink = Arc::clone(&captured_scope);
+    let (consumed_ok, exit_ok) = handle_config_command(
+        &CliRig::args(&["config", "-l", "--approve"]),
+        pi_coding_agent::package_manager_cli::ConfigCommandOptions {
+            cwd: Some(rig.project_dir.clone()),
+            env,
+            extension_factories: Vec::new(),
+            http_client: None,
+            command_runner: None,
+            selector: Some(Box::new(move |opts| {
+                *scope_sink.lock().expect("lock") =
+                    Some((opts.write_scope, opts.project_mode_available));
+            })),
+        },
+        &mut rig.stdout,
+        &mut rig.stderr,
+    )
+    .await
+    .expect("config approved ok");
+    assert!(consumed_ok);
+    assert_eq!(exit_ok, CommandExit::OK);
+    assert_eq!(
+        *captured_scope.lock().expect("lock"),
+        Some((
+            pi_coding_agent::modes::interactive::components::config_selector::ConfigWriteScope::Project,
+            true
+        ))
+    );
 }

@@ -157,18 +157,22 @@ pub(super) async fn resolve_session_path(
     ResolvedSession::NotFound(session_arg.to_owned())
 }
 
+pub(super) fn read_confirm_answer(reader: &mut dyn std::io::BufRead) -> bool {
+    let mut line = String::new();
+    reader.read_line(&mut line).is_ok_and(|_| {
+        let trimmed = line.trim();
+        trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+    })
+}
+
 async fn prompt_confirm(message: &str) -> bool {
     let mut out = RoutedStdout;
     let _ = write!(out, "{message} [y/N] ");
     let _ = out.flush();
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let mut line = String::new();
-        let answer = std::io::stdin().read_line(&mut line).is_ok_and(|_| {
-            let trimmed = line.trim();
-            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
-        });
-        let _ = tx.send(answer);
+        let mut stdin = std::io::stdin().lock();
+        let _ = tx.send(read_confirm_answer(&mut stdin));
     });
     rx.await.unwrap_or(false)
 }

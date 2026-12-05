@@ -306,18 +306,9 @@ impl ExtensionTrustGate for LoadedExtensionTrustGate {
                 };
                 runtime
             };
-            let session_manager = SessionManager::in_memory(Some(&self.cwd), None, None)
-                .unwrap_or_else(|_| {
-                    SessionManager::in_memory(None, None, None).unwrap_or_else(|_| {
-                        #[expect(
-                            clippy::panic,
-                            reason = "in-memory SessionManager without an explicit id is infallible"
-                        )]
-                        {
-                            panic!("in-memory session manager construction cannot fail")
-                        }
-                    })
-                });
+            let Ok(session_manager) = SessionManager::in_memory(Some(&self.cwd), None, None) else {
+                return (None, Vec::new());
+            };
             let context = HandlerContext::new(
                 self.cwd.clone(),
                 self.mode,

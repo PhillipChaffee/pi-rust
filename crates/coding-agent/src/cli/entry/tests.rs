@@ -13,15 +13,19 @@ use pi_ai::auth::types::AuthType;
 use pi_ai::types::{Api, Model, ModelCost, ProviderId};
 use serde_json::json;
 
-use super::auth::{args_to_auth_command_args, format_auth_check_output};
-use super::runtime_factory::{ordered_extension_flag_values, validated_theme_load_fn};
+use super::auth::{args_to_auth_command_args, format_auth_check_output, run_auth_command};
+use super::runtime_factory::{
+    RuntimeFactoryConfig, build_runtime_factory, ordered_extension_flag_values,
+    validated_theme_load_fn,
+};
 use super::session::{
-    ResolvedSession, build_session_options, resolve_session_path, validate_fork_flags,
-    validate_session_id_flags,
+    ResolvedSession, SessionSelection, build_session_options, create_session_manager,
+    read_confirm_answer, resolve_session_path, validate_fork_flags, validate_session_id_flags,
 };
 use super::{
-    deduplicate_runtime_diagnostics, is_plain_runtime_metadata_command, is_truthy_env_flag,
-    map_settings_diagnostics, resolve_app_mode, to_print_output_mode,
+    collect_extension_flags, deduplicate_runtime_diagnostics, is_plain_runtime_metadata_command,
+    is_truthy_env_flag, load_registered_themes, map_settings_diagnostics, resolve_app_mode,
+    resolve_cli_paths, show_deprecation_warnings, to_print_output_mode,
 };
 use crate::cli::args::{Args, Mode, parse_args};
 use crate::cli::auth_check::{AuthCheckReason, AuthCheckResult, AuthCheckStatus};
@@ -226,6 +230,48 @@ fn validated_theme_loader_rejects_name_only_invalid_theme_and_accepts_complete_t
     );
 }
 
+fn flush_assistant_message() -> pi_agent_core::types::AgentMessage {
+    pi_agent_core::types::AgentMessage::Standard(pi_ai::types::Message::Assistant(
+        pi_ai::types::AssistantMessage {
+            content: vec![pi_ai::types::AssistantBlock::Text(
+                pi_ai::types::TextContent {
+                    text: "seeded".to_owned(),
+                    text_signature: None,
+                },
+            )],
+            api: Api::from("openai-completions"),
+            provider: ProviderId::from("openai"),
+            model: "test-model".to_owned(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            diagnostics: None,
+            usage: pi_ai::types::Usage::default(),
+            stop_reason: pi_ai::types::StopReason::Stop,
+            deferred: None,
+            error_message: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp: 1,
+        },
+    ))
+}
+
+fn seed_flushed_session(cwd: &str, session_dir: &str, id: &str, name: &str) -> String {
+    let mut manager = SessionManager::create(
+        cwd,
+        Some(session_dir),
+        Some(SessionNewOptions {
+            id: Some(id.to_owned()),
+            parent_session: None,
+        }),
+    )
+    .unwrap();
+    manager.append_session_info(name).unwrap();
+    manager.append_message(flush_assistant_message()).unwrap();
+    manager.session_file().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn resolve_session_path_prefers_exact_over_prefix_and_local_over_global() {
     let dir = tempfile::tempdir().unwrap();
@@ -240,41 +286,9 @@ async fn resolve_session_path_prefers_exact_over_prefix_and_local_over_global() 
     let cwd_b = project_b.display().to_string();
     let sdir = session_dir.display().to_string();
 
-    let mut exact = SessionManager::create(
-        &cwd_a,
-        Some(&sdir),
-        Some(SessionNewOptions {
-            id: Some("abc".to_owned()),
-            parent_session: None,
-        }),
-    )
-    .unwrap();
-    exact.append_session_info("exact").unwrap();
-    let exact_path = exact.session_file().unwrap().to_owned();
-
-    let mut prefixed = SessionManager::create(
-        &cwd_a,
-        Some(&sdir),
-        Some(SessionNewOptions {
-            id: Some("abcdef".to_owned()),
-            parent_session: None,
-        }),
-    )
-    .unwrap();
-    prefixed.append_session_info("prefixed").unwrap();
-    let prefixed_path = prefixed.session_file().unwrap().to_owned();
-
-    let mut remote = SessionManager::create(
-        &cwd_b,
-        Some(&sdir),
-        Some(SessionNewOptions {
-            id: Some("remote-99".to_owned()),
-            parent_session: None,
-        }),
-    )
-    .unwrap();
-    remote.append_session_info("remote").unwrap();
-    let remote_path = remote.session_file().unwrap().to_owned();
+    let exact_path = seed_flushed_session(&cwd_a, &sdir, "abc", "exact");
+    let prefixed_path = seed_flushed_session(&cwd_a, &sdir, "abcdef", "prefixed");
+    let remote_path = seed_flushed_session(&cwd_b, &sdir, "remote-99", "remote");
 
     assert_eq!(
         resolve_session_path("abc", &cwd_a, Some(&sdir)).await,
@@ -448,4 +462,507 @@ fn inline_extension_and_mode_shapes_cover_entry_options() {
     };
     assert!(format!("{options:?}").contains("extension_factories: 1"));
     assert_eq!(Mode::Rpc, Mode::Rpc);
+}
+
+#[test]
+fn confirm_answer_and_cli_path_helpers_cover_every_branch() {
+    assert!(read_confirm_answer(&mut std::io::Cursor::new("y\n")));
+    assert!(read_confirm_answer(&mut std::io::Cursor::new("YES\n")));
+    assert!(!read_confirm_answer(&mut std::io::Cursor::new("no\n")));
+    assert!(!read_confirm_answer(&mut std::io::Cursor::new("")));
+
+    let resolved = resolve_cli_paths(
+        "/tmp/work",
+        Some(&[
+            "./local-ext.rs".to_owned(),
+            "git:github.com/org/repo".to_owned(),
+        ]),
+    );
+    assert_eq!(resolved[0], "/tmp/work/local-ext.rs");
+    assert_eq!(resolved[1], "git:github.com/org/repo");
+    assert!(resolve_cli_paths("/tmp/work", None).is_empty());
+
+    assert!(validate_fork_flags(&parse_args(&["--fork", "a", "--session", "b"])).is_err());
+    assert!(validate_fork_flags(&parse_args(&["--fork", "a", "--continue"])).is_err());
+    assert!(validate_fork_flags(&parse_args(&["--fork", "a", "--resume"])).is_err());
+    assert!(validate_fork_flags(&parse_args(&["--fork", "a", "--no-session"])).is_err());
+    assert!(
+        validate_session_id_flags(&parse_args(&["--session-id", "a", "--session", "b"])).is_err()
+    );
+    assert!(validate_session_id_flags(&parse_args(&["--session-id", "a", "--continue"])).is_err());
+    assert!(validate_session_id_flags(&parse_args(&["--session-id", "a", "--resume"])).is_err());
+}
+
+#[tokio::test]
+async fn create_session_manager_covers_no_session_and_fork_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_a = dir.path().join("proj-a");
+    let proj_b = dir.path().join("proj-b");
+    let sdir = dir.path().join("sessions");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    std::fs::create_dir_all(&sdir).unwrap();
+    let cwd_a = proj_a.display().to_string();
+    let cwd_b = proj_b.display().to_string();
+    let sdir_str = sdir.display().to_string();
+    let settings =
+        SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
+
+    let _local = seed_flushed_session(&cwd_a, &sdir_str, "local-1", "Local");
+    let _global = seed_flushed_session(&cwd_b, &sdir_str, "global-1", "Global");
+
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--no-session", "--session-id", "mem-1"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Selected(m) if m.session_id() == "mem-1"
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--fork", "local-1", "--session-id", "local-1"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(1)
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--fork", "local-1", "--session-id", "forked-2"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Selected(m) if m.session_id() == "forked-2"
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--fork", "global-1"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Selected(_)
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--fork", "missing-id"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(1)
+    ));
+}
+
+#[tokio::test]
+async fn create_session_manager_covers_session_continue_and_session_id_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_a = dir.path().join("proj-a");
+    let sdir = dir.path().join("sessions");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&sdir).unwrap();
+    let cwd_a = proj_a.display().to_string();
+    let sdir_str = sdir.display().to_string();
+    let settings =
+        SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
+    let local_path = seed_flushed_session(&cwd_a, &sdir_str, "local-1", "Local");
+
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--session", "local-1"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Selected(m) if m.session_file() == Some(local_path.as_str())
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--session", "missing-id"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Exit(1)
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--continue"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Selected(_)
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--session-id", "local-1"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Selected(m) if m.session_id() == "local-1"
+    ));
+    assert!(matches!(
+        create_session_manager(
+            &parse_args(&["--session-id", "fresh-9"]),
+            &cwd_a,
+            Some(&sdir_str),
+            &settings,
+        )
+        .await,
+        SessionSelection::Selected(m) if m.session_id() == "fresh-9"
+    ));
+}
+
+fn provider_model_input(id: &str) -> crate::provider_composer::ProviderModelInput {
+    crate::provider_composer::ProviderModelInput {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        api: Some(Api::from("openai-completions")),
+        base_url: None,
+        reasoning: true,
+        thinking_level_map: None,
+        input: vec![pi_ai::types::Modality::Text],
+        cost: ModelCost::default(),
+        context_window: 128_000,
+        max_tokens: 4096,
+        sampling_params: None,
+        headers: None,
+        compat: None,
+    }
+}
+
+#[tokio::test]
+async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_selection() {
+    let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+        credentials: Some(Arc::new(crate::auth_storage::AuthStorage::<
+            crate::auth_storage::InMemoryAuthStorageBackend,
+        >::in_memory(&serde_json::Map::new()))),
+        models_path: Some(None),
+        models_store: Some(Arc::new(InMemoryCodingAgentModelsStore::default())),
+        allow_model_network: false,
+        refresh_on_create: Some(false),
+        offline: true,
+        ..CreateModelRuntimeOptions::default()
+    })
+    .await
+    .unwrap();
+    runtime
+        .register_provider(
+            "openai",
+            crate::provider_composer::ProviderConfigInput {
+                base_url: Some("http://127.0.0.1:9/v1".to_owned()),
+                api: Some(Api::from("openai-completions")),
+                api_key: Some("k".to_owned()),
+                models: Some(vec![provider_model_input("m1"), provider_model_input("m2")]),
+                ..crate::provider_composer::ProviderConfigInput::default()
+            },
+        )
+        .unwrap();
+
+    let settings_empty =
+        SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
+    let built_cli = build_session_options(
+        &parse_args(&["--model", "openai/m1:high"]),
+        &[],
+        false,
+        &runtime,
+        &settings_empty,
+    );
+    assert_eq!(
+        built_cli.options.model.as_ref().map(|m| m.id.as_str()),
+        Some("m1")
+    );
+    assert_eq!(built_cli.options.thinking_level, Some(ThinkingLevel::High));
+    assert!(built_cli.cli_thinking_from_model);
+
+    let built_err = build_session_options(
+        &parse_args(&["--model", "openai/does-not-exist"]),
+        &[],
+        false,
+        &runtime,
+        &settings_empty,
+    );
+    assert!(
+        built_err
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == AgentSessionRuntimeDiagnosticKind::Error)
+    );
+
+    let mut saved_global = Settings::new();
+    saved_global.insert(
+        "defaultProvider".to_owned(),
+        serde_json::Value::String("openai".to_owned()),
+    );
+    saved_global.insert(
+        "defaultModel".to_owned(),
+        serde_json::Value::String("m2".to_owned()),
+    );
+    let settings_saved =
+        SettingsManager::in_memory(&saved_global, SettingsManagerCreateOptions::default());
+    let scoped = vec![
+        ScopedModel {
+            model: sample_model("openai", "m1", true),
+            thinking_level: Some(ThinkingLevel::Low),
+        },
+        ScopedModel {
+            model: sample_model("openai", "m2", true),
+            thinking_level: Some(ThinkingLevel::Medium),
+        },
+    ];
+    let built_saved = build_session_options(
+        &parse_args::<&str>(&[]),
+        &scoped,
+        false,
+        &runtime,
+        &settings_saved,
+    );
+    assert_eq!(
+        built_saved.options.model.as_ref().map(|m| m.id.as_str()),
+        Some("m2")
+    );
+    assert_eq!(
+        built_saved.options.thinking_level,
+        Some(ThinkingLevel::Medium)
+    );
+}
+
+#[tokio::test]
+async fn auth_command_dispatch_covers_help_errors_print_and_check_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let agent_dir_str = agent_dir.display().to_string();
+
+    let env_for = |pairs: Vec<(String, String)>| -> crate::package_manager_cli::EnvLookupProvider {
+        Arc::new(move || {
+            let pairs = pairs.clone();
+            Box::new(move |key| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.clone())
+            })
+        })
+    };
+    let env = env_for(vec![
+        ("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str.clone()),
+        ("OPENAI_API_KEY".to_owned(), "sk-unit-check".to_owned()),
+    ]);
+    let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+    assert_eq!(
+        run_auth_command(&to_args(&["auth", "--help"]), &env).await,
+        Some(0)
+    );
+    assert_eq!(run_auth_command(&to_args(&["--version"]), &env).await, None);
+    assert_eq!(
+        run_auth_command(&to_args(&["auth", "unknown-sub"]), &env).await,
+        Some(1)
+    );
+    assert_eq!(
+        run_auth_command(&to_args(&["auth", "check", "--bogus-flag"]), &env).await,
+        Some(1)
+    );
+    assert_eq!(
+        run_auth_command(&to_args(&["auth", "check", "-z"]), &env).await,
+        Some(2)
+    );
+    assert_eq!(
+        run_auth_command(&to_args(&["auth", "api-key", "-z"]), &env).await,
+        Some(1)
+    );
+    assert_eq!(
+        run_auth_command(&to_args(&["auth", "check"]), &env).await,
+        Some(2)
+    );
+    assert_eq!(
+        run_auth_command(
+            &to_args(&[
+                "auth",
+                "check",
+                "--provider",
+                "openai",
+                "--no-refresh",
+                "--credentials",
+                "--json"
+            ]),
+            &env
+        )
+        .await,
+        Some(0)
+    );
+    assert_eq!(
+        run_auth_command(
+            &to_args(&["auth", "check", "--provider", "anthropic", "--no-refresh"]),
+            &env
+        )
+        .await,
+        Some(1)
+    );
+    assert_eq!(
+        run_auth_command(&to_args(&["auth", "api-key", "--provider", "openai"]), &env).await,
+        Some(0)
+    );
+    assert_eq!(
+        run_auth_command(
+            &to_args(&["auth", "bearer-token", "--provider", "anthropic"]),
+            &env
+        )
+        .await,
+        Some(1)
+    );
+
+    // Corrupt auth.json triggers Invalid exit 2 in auth check.
+    std::fs::write(agent_dir.join("auth.json"), "{broken-json").unwrap();
+    assert_eq!(
+        run_auth_command(
+            &to_args(&["auth", "check", "--provider", "openai", "--no-refresh"]),
+            &env
+        )
+        .await,
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn entry_deprecation_extension_flags_themes_and_runtime_factory_work() {
+    show_deprecation_warnings(&[]).await;
+    show_deprecation_warnings(&["legacy hook dir".to_owned()]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(project_dir.join(".pi")).unwrap();
+    std::fs::write(project_dir.join(".pi/settings.json"), "{}").unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+
+    let theme_path = dir.path().join("demo.json");
+    std::fs::write(
+        &theme_path,
+        include_str!("../../modes/interactive/theme/dark.json"),
+    )
+    .unwrap();
+
+    let env_pairs = vec![
+        (
+            "PI_CODING_AGENT_DIR".to_owned(),
+            agent_dir.display().to_string(),
+        ),
+        ("PI_OFFLINE".to_owned(), "1".to_owned()),
+    ];
+    let effective_env: crate::package_manager_cli::EnvLookupProvider = Arc::new(move || {
+        let pairs = env_pairs.clone();
+        Box::new(move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        })
+    });
+
+    let flag_ext = InlineExtension {
+        name: Some("flag-and-trust".to_owned()),
+        hidden: false,
+        factory: Arc::new(|api: Arc<ExtensionApi>| {
+            Box::pin(async move {
+                api.register_flag(
+                    "custom-cli-flag".to_owned(),
+                    Some("custom flag".to_owned()),
+                    crate::extensions::runtime::FlagType::Boolean,
+                    None,
+                )?;
+                api.on(
+                    "project_trust",
+                    Arc::new(|_ev, _ctx| {
+                        Box::pin(async {
+                            HandlerResult::ProjectTrust(ProjectTrustResult {
+                                trusted: Some(ProjectTrustDecision::Yes),
+                                remember: Some(false),
+                            })
+                        })
+                    }),
+                )?;
+                Ok(())
+            })
+        }),
+    };
+    let failing_ext = InlineExtension {
+        name: Some("failing-ext".to_owned()),
+        hidden: false,
+        factory: Arc::new(|_api: Arc<ExtensionApi>| {
+            Box::pin(async { Err("factory-load-boom".to_owned()) })
+        }),
+    };
+
+    let startup_settings = Arc::new(SettingsManager::<
+        crate::settings_manager::FileSettingsStorage,
+    >::create(
+        &project_dir.display().to_string(),
+        &agent_dir.display().to_string(),
+        SettingsManagerCreateOptions::default(),
+    ));
+    let factory = build_runtime_factory(RuntimeFactoryConfig {
+        parsed: Arc::new(parse_args(&[
+            "--no-session",
+            "--offline",
+            "--models",
+            "openai/*",
+            "--theme",
+            &theme_path.display().to_string(),
+        ])),
+        startup_settings_manager: startup_settings,
+        trust_store: Arc::new(ProjectTrustStore::new(&agent_dir.display().to_string())),
+        project_trust_by_cwd: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        extension_factories: vec![flag_ext, failing_ext],
+        effective_env,
+        offline_mode: true,
+        trust_prompt_mode: AppMode::Print,
+        app_mode: AppMode::Print,
+        resolved_extension_paths: Vec::new(),
+        resolved_skill_paths: Vec::new(),
+        resolved_prompt_template_paths: Vec::new(),
+        resolved_theme_paths: vec![theme_path.display().to_string()],
+    });
+
+    let sm =
+        SessionManager::in_memory(Some(&project_dir.display().to_string()), None, None).unwrap();
+    let runtime = crate::core::agent_session_runtime::create_agent_session_runtime(
+        factory,
+        crate::core::agent_session_runtime::CreateAgentSessionRuntimeOptions {
+            cwd: project_dir.display().to_string(),
+            agent_dir: agent_dir.display().to_string(),
+            session_manager: sm,
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let flags = collect_extension_flags(&runtime.services().resource_loader);
+    assert!(flags.iter().any(|f| f.name == "custom-cli-flag"));
+    let themes = load_registered_themes(&runtime.services().resource_loader);
+    assert!(!themes.is_empty());
+    assert!(
+        runtime
+            .diagnostics()
+            .iter()
+            .any(|d| d.message.contains("factory-load-boom"))
+    );
 }

@@ -347,18 +347,14 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
             setup,
             with_session,
         } = options;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ControllerCommand::NewSession {
+        let (outcome, replaced_ctx) = self
+            .send_owner_request(|reply| ControllerCommand::NewSession {
                 origin,
                 parent_session,
                 setup,
-                reply: reply_tx,
+                reply,
             })
-            .map_err(|_| "Session runtime is closed".to_owned())?;
-        let (outcome, replaced_ctx) = reply_rx
-            .await
-            .map_err(|_| "Session runtime is closed".to_owned())??;
+            .await?;
         if let (Some(with_session), Some(ctx)) = (with_session, replaced_ctx) {
             with_session(ctx).await?;
         }
@@ -372,18 +368,14 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         position: Option<CoreForkPosition>,
         with_session: Option<WithSessionFn>,
     ) -> Result<ForkOutcome, String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ControllerCommand::Fork {
+        let (outcome, replaced_ctx) = self
+            .send_owner_request(|reply| ControllerCommand::Fork {
                 origin,
                 entry_id,
                 position,
-                reply: reply_tx,
+                reply,
             })
-            .map_err(|_| "Session runtime is closed".to_owned())?;
-        let (outcome, replaced_ctx) = reply_rx
-            .await
-            .map_err(|_| "Session runtime is closed".to_owned())??;
+            .await?;
         if let (Some(with_session), Some(ctx)) = (with_session, replaced_ctx) {
             with_session(ctx).await?;
         }
@@ -397,17 +389,13 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         options: SwitchSessionOptions,
     ) -> Result<SwitchOutcome, String> {
         let SwitchSessionOptions { with_session } = options;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ControllerCommand::SwitchSession {
+        let (outcome, replaced_ctx) = self
+            .send_owner_request(|reply| ControllerCommand::SwitchSession {
                 origin,
                 session_path,
-                reply: reply_tx,
+                reply,
             })
-            .map_err(|_| "Session runtime is closed".to_owned())?;
-        let (outcome, replaced_ctx) = reply_rx
-            .await
-            .map_err(|_| "Session runtime is closed".to_owned())??;
+            .await?;
         if let (Some(with_session), Some(ctx)) = (with_session, replaced_ctx) {
             with_session(ctx).await?;
         }
@@ -420,32 +408,32 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         target_id: String,
         options: NavigateTreeOptions,
     ) -> Result<SessionReplaceOutcome, String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ControllerCommand::NavigateTree {
-                origin,
-                target_id,
-                options,
-                reply: reply_tx,
-            })
-            .map_err(|_| "Session runtime is closed".to_owned())?;
-        reply_rx
-            .await
-            .map_err(|_| "Session runtime is closed".to_owned())?
+        self.send_owner_request(|reply| ControllerCommand::NavigateTree {
+            origin,
+            target_id,
+            options,
+            reply,
+        })
+        .await
     }
 
     async fn reload_from(&self, origin: Option<AssertActiveFn>) -> Result<(), String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ControllerCommand::Reload {
-                origin,
-                reply: reply_tx,
-            })
-            .map_err(|_| "Session runtime is closed".to_owned())?;
-        reply_rx
+        self.send_owner_request(|reply| ControllerCommand::Reload { origin, reply })
             .await
-            .map_err(|_| "Session runtime is closed".to_owned())?
     }
+
+    async fn send_owner_request<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, String>>) -> ControllerCommand<S>,
+    ) -> Result<T, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx.send(build(reply_tx)).map_err(closed_error)?;
+        reply_rx.await.map_err(closed_error)?
+    }
+}
+
+fn closed_error<E>(_: E) -> String {
+    "Session runtime is closed".to_owned()
 }
 
 const fn to_core_fork_position(position: RunnerForkPosition) -> CoreForkPosition {

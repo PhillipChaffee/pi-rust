@@ -17,7 +17,7 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use pi_tui::terminal::ProcessTerminal;
+use pi_tui::terminal::{ProcessTerminal, Terminal};
 use pi_tui::tui::{Component, Tui, TuiConfig, TuiStopOptions};
 use pi_tui::tui_main_screen::{TuiMainScreen, TuiMainScreenConfig};
 
@@ -60,6 +60,13 @@ impl<S: SettingsStorage> std::fmt::Debug for ConfigSelectorOptions<S> {
 /// Show the config selector and return when it closes, upstream's
 /// `selectConfig`.
 pub fn select_config<S: SettingsStorage + 'static>(options: ConfigSelectorOptions<S>) {
+    select_config_with_terminal(options, Box::new(ProcessTerminal::new()));
+}
+
+fn select_config_with_terminal<S: SettingsStorage + 'static>(
+    options: ConfigSelectorOptions<S>,
+    terminal: Box<dyn Terminal>,
+) {
     let (theme_name, show_hardware_cursor, clear_on_shrink) = {
         let manager = options
             .settings_manager
@@ -74,7 +81,7 @@ pub fn select_config<S: SettingsStorage + 'static>(options: ConfigSelectorOption
     init_theme(theme_name.as_deref(), true);
 
     let ui = Tui::new(TuiConfig {
-        terminal: Some(Box::new(ProcessTerminal::new())),
+        terminal: Some(terminal),
         renderer: Some(Box::new(TuiMainScreen::new(TuiMainScreenConfig::default()))),
         show_hardware_cursor: Some(show_hardware_cursor),
         log_directory: Some(PathBuf::from(&options.agent_dir)),
@@ -85,19 +92,8 @@ pub fn select_config<S: SettingsStorage + 'static>(options: ConfigSelectorOption
     let closed = Rc::new(Cell::new(false));
     let weak: Weak<Tui> = Rc::downgrade(&ui);
     let close = Rc::clone(&closed);
-    let on_close: Rc<dyn Fn()> = Rc::new(move || {
+    let close_selector: Rc<dyn Fn()> = Rc::new(move || {
         if close.replace(true) {
-            return;
-        }
-        if let Some(ui) = weak.upgrade() {
-            ui.stop(TuiStopOptions::default());
-        }
-        stop_theme_watcher();
-    });
-    let weak = Rc::downgrade(&ui);
-    let close_on_exit = Rc::clone(&closed);
-    let on_exit: Rc<dyn Fn()> = Rc::new(move || {
-        if close_on_exit.replace(true) {
             return;
         }
         if let Some(ui) = weak.upgrade() {
@@ -117,8 +113,8 @@ pub fn select_config<S: SettingsStorage + 'static>(options: ConfigSelectorOption
         Arc::clone(&options.settings_manager),
         options.cwd,
         options.agent_dir,
-        on_close,
-        on_exit,
+        Rc::clone(&close_selector),
+        close_selector,
         request_render,
         ComponentOptions {
             terminal_height: Some(usize::from(ui.terminal_rows())),
@@ -140,3 +136,6 @@ pub fn select_config<S: SettingsStorage + 'static>(options: ConfigSelectorOption
         ui.poll(Duration::from_millis(16));
     }
 }
+
+#[cfg(test)]
+mod tests;
