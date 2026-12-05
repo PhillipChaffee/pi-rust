@@ -55,6 +55,11 @@ pub mod rpc;
     reason = "each test binary recompiles the fixture module and consumes only the helpers its suite drives"
 )]
 pub mod sdk_fixture;
+#[allow(
+    unused,
+    reason = "each test binary recompiles the fixture module and consumes only the helpers its suite drives"
+)]
+pub mod sse_loopback;
 
 /// A map-backed [`EnvLookup`], the injected environment the `_with`
 /// variants read in place of `process.env`.

@@ -50,7 +50,7 @@ use pi_coding_agent::settings_manager::SettingsManager;
 use pi_coding_agent::settings_manager::SettingsManagerCreateOptions;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 fn capture_model() -> Model {
@@ -796,44 +796,6 @@ fn codex_hello_events(text: &str) -> Vec<Value> {
     events
 }
 
-async fn consume_http_request(socket: &mut tokio::net::TcpStream) {
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0_u8; 1024];
-    let header_end = loop {
-        let Ok(read) = socket.read(&mut chunk).await else {
-            return;
-        };
-        if read == 0 {
-            return;
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let header_text = String::from_utf8_lossy(&buf[..header_end]);
-    let content_length = header_text
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    let mut remaining = content_length.saturating_sub(buf.len() - header_end);
-    while remaining > 0 {
-        let to_read = remaining.min(chunk.len());
-        let Ok(read) = socket.read(&mut chunk[..to_read]).await else {
-            return;
-        };
-        if read == 0 {
-            break;
-        }
-        remaining = remaining.saturating_sub(read);
-    }
-}
-
 async fn spawn_codex_sse_drip_server(
     text: &'static str,
     step_delay: std::time::Duration,
@@ -849,7 +811,7 @@ async fn spawn_codex_sse_drip_server(
             hits_for_task.fetch_add(1, Ordering::SeqCst);
             let events = codex_hello_events(text);
             tokio::spawn(async move {
-                consume_http_request(&mut socket).await;
+                common::sse_loopback::consume_http_request(&mut socket).await;
                 let head = concat!(
                     "HTTP/1.1 200 OK\r\n",
                     "Content-Type: text/event-stream\r\n",
@@ -1163,4 +1125,306 @@ async fn sdk_codex_sse_explicit_retry_timeout_enforces_deadline_with_long_http_i
     assert_eq!(result.stop_reason, StopReason::Error);
     assert_eq!(sse_hits.load(Ordering::SeqCst), 1);
     session.dispose();
+}
+
+struct RestoreHttpDispatcherGuard {
+    previous: HttpDispatcherConfig,
+}
+
+impl RestoreHttpDispatcherGuard {
+    fn install(idle_timeout_ms: Option<u64>) -> Self {
+        let previous = default_http_config();
+        configure_default_http_client(HttpDispatcherConfig {
+            settings_proxy: None,
+            idle_timeout_ms,
+            proxy_env: Some(std::collections::BTreeMap::new()),
+        })
+        .expect("configure loopback default HTTP client");
+        Self { previous }
+    }
+}
+
+impl Drop for RestoreHttpDispatcherGuard {
+    fn drop(&mut self) {
+        let _ = configure_default_http_client(self.previous.clone());
+    }
+}
+
+async fn create_openai_sdk_session(
+    base_url: &str,
+    settings: Settings,
+) -> (Arc<AgentSession<InMemorySettingsStorage>>, Model, TempDir) {
+    let temp = TempDir::new().expect("tempdir");
+    let cwd = temp.path().join("project");
+    let agent_dir = temp.path().join("agent");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+
+    let registry = common::model_layer::create_in_memory_model_registry(
+        common::model_layer::empty_auth_storage(),
+    )
+    .await;
+    let runtime = registry.runtime().clone();
+    let model = common::sse_loopback::register_loopback_openai_model(
+        &runtime,
+        "openai-sdk-loopback",
+        base_url,
+    );
+    let session = build_session(
+        &cwd,
+        &agent_dir,
+        runtime,
+        model.clone(),
+        &settings,
+        Vec::new(),
+    )
+    .await;
+    (session, model, temp)
+}
+
+#[tokio::test]
+async fn sdk_standalone_http_sse_drip_succeeds_and_mid_stream_stall_times_out_without_dispatcher_setup()
+ {
+    let _lock = CODEX_SDK_LOCK.lock().await;
+    assert_eq!(
+        default_http_config().idle_timeout_ms,
+        None,
+        "standalone SDK test must run without preconfigured process-default HTTP idle timeout"
+    );
+
+    let (drip_url, drip_hits) = common::sse_loopback::spawn_openai_sse_server(
+        common::sse_loopback::OpenAiSseScript::Drip {
+            step_delay: std::time::Duration::from_millis(70),
+        },
+    )
+    .await;
+    let (stall_url, stall_hits) = common::sse_loopback::spawn_openai_sse_server(
+        common::sse_loopback::OpenAiSseScript::StallThenResume {
+            pause: std::time::Duration::from_millis(1_200),
+        },
+    )
+    .await;
+    let settings = Settings::from_iter([
+        ("httpIdleTimeoutMs".to_owned(), json!(220)),
+        (
+            "retry".to_owned(),
+            json!({ "enabled": false, "provider": { "maxRetries": 0 } }),
+        ),
+    ]);
+
+    let (drip_session, drip_model, _drip_temp) =
+        create_openai_sdk_session(&drip_url, settings.clone()).await;
+    let drip_stream = drip_session.agent().stream_function().expect("stream fn")(
+        &drip_model,
+        &codex_user_context(),
+        None,
+    );
+    let drip_result = tokio::time::timeout(std::time::Duration::from_secs(4), drip_stream.result())
+        .await
+        .expect("healthy SSE drip longer than httpIdleTimeoutMs settles");
+    assert_eq!(drip_result.stop_reason, StopReason::Stop, "{drip_result:?}");
+    assert_eq!(assistant_text(&drip_result), "abcdefghij");
+    assert_eq!(drip_hits.load(Ordering::SeqCst), 1);
+    drip_session.dispose();
+
+    let (stall_session, stall_model, _stall_temp) =
+        create_openai_sdk_session(&stall_url, settings).await;
+    let stall_stream = stall_session.agent().stream_function().expect("stream fn")(
+        &stall_model,
+        &codex_user_context(),
+        None,
+    );
+    let stall_result =
+        tokio::time::timeout(std::time::Duration::from_secs(4), stall_stream.result())
+            .await
+            .expect("stalled SSE stream settles within watchdog");
+    assert_eq!(stall_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stall_result.stop_reason,
+        StopReason::Error,
+        "standalone SDK SSE stall must time out on httpIdleTimeoutMs without caller dispatcher setup; got text={:?} result={stall_result:?}",
+        assistant_text(&stall_result)
+    );
+    stall_session.dispose();
+}
+
+#[tokio::test]
+async fn sdk_two_live_sessions_enforce_distinct_http_idle_timeouts_without_cross_contamination() {
+    let _lock = CODEX_SDK_LOCK.lock().await;
+    assert_eq!(
+        default_http_config().idle_timeout_ms,
+        None,
+        "multi-session isolation test must start with unconfigured ambient idle timeout"
+    );
+
+    let (stall_url, hits) = common::sse_loopback::spawn_openai_sse_server(
+        common::sse_loopback::OpenAiSseScript::StallThenResume {
+            pause: std::time::Duration::from_millis(1_000),
+        },
+    )
+    .await;
+
+    let (short_session, short_model, _short_temp) = create_openai_sdk_session(
+        &stall_url,
+        Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(200)),
+            (
+                "retry".to_owned(),
+                json!({ "enabled": false, "provider": { "maxRetries": 0 } }),
+            ),
+        ]),
+    )
+    .await;
+    let (disabled_session, disabled_model, _disabled_temp) = create_openai_sdk_session(
+        &stall_url,
+        Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(0)),
+            (
+                "retry".to_owned(),
+                json!({ "enabled": false, "provider": { "maxRetries": 0 } }),
+            ),
+        ]),
+    )
+    .await;
+
+    let short_fn = short_session.agent().stream_function().expect("short fn");
+    let disabled_fn = disabled_session
+        .agent()
+        .stream_function()
+        .expect("disabled fn");
+
+    let first_short_stream = short_fn(&short_model, &codex_user_context(), None);
+    let first_disabled_stream = disabled_fn(&disabled_model, &codex_user_context(), None);
+    let (first_short, first_disabled) = tokio::join!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            first_short_stream.result(),
+        ),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            first_disabled_stream.result(),
+        ),
+    );
+    let first_short = first_short.expect("first short settles");
+    let first_disabled = first_disabled.expect("first disabled settles");
+    assert_eq!(
+        first_short.stop_reason,
+        StopReason::Error,
+        "session with httpIdleTimeoutMs=200 must time out while sibling session has 0; got {first_short:?}"
+    );
+    assert_eq!(
+        first_disabled.stop_reason,
+        StopReason::Stop,
+        "session with httpIdleTimeoutMs=0 must complete past pause; got {first_disabled:?}"
+    );
+    assert_eq!(assistant_text(&first_disabled), "partial-resumed");
+
+    let second_short = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        short_fn(&short_model, &codex_user_context(), None).result(),
+    )
+    .await
+    .expect("second short settles");
+    let second_disabled = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        disabled_fn(&disabled_model, &codex_user_context(), None).result(),
+    )
+    .await
+    .expect("second disabled settles");
+    assert_eq!(
+        second_short.stop_reason,
+        StopReason::Error,
+        "sibling disabled session must not clear short session's next-request idle timeout; got {second_short:?}"
+    );
+    assert_eq!(
+        second_disabled.stop_reason,
+        StopReason::Stop,
+        "sibling short session must not impose idle timeout on disabled session; got {second_disabled:?}"
+    );
+    assert_eq!(assistant_text(&second_disabled), "partial-resumed");
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        default_http_config().idle_timeout_ms,
+        None,
+        "session requests must not mutate process-default HTTP dispatcher config"
+    );
+    short_session.dispose();
+    disabled_session.dispose();
+}
+
+#[tokio::test]
+async fn sdk_explicit_zero_http_idle_timeout_overrides_positive_ambient_dispatcher_while_explicit_deadline_stays_separate()
+ {
+    let _lock = CODEX_SDK_LOCK.lock().await;
+    let _guard = RestoreHttpDispatcherGuard::install(Some(150));
+
+    let (stall_url, _) = common::sse_loopback::spawn_openai_sse_server(
+        common::sse_loopback::OpenAiSseScript::StallThenResume {
+            pause: std::time::Duration::from_millis(600),
+        },
+    )
+    .await;
+    let (drip_url, _) = common::sse_loopback::spawn_openai_sse_server(
+        common::sse_loopback::OpenAiSseScript::Drip {
+            step_delay: std::time::Duration::from_millis(70),
+        },
+    )
+    .await;
+
+    let (disabled_session, disabled_model, _disabled_temp) = create_openai_sdk_session(
+        &stall_url,
+        Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(0)),
+            (
+                "retry".to_owned(),
+                json!({ "enabled": false, "provider": { "maxRetries": 0 } }),
+            ),
+        ]),
+    )
+    .await;
+    let disabled_result = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        disabled_session
+            .agent()
+            .stream_function()
+            .expect("disabled fn")(&disabled_model, &codex_user_context(), None)
+        .result(),
+    )
+    .await
+    .expect("explicit zero session settles");
+    assert_eq!(
+        disabled_result.stop_reason,
+        StopReason::Stop,
+        "session with httpIdleTimeoutMs=0 must disable read-idle even when ambient dispatcher has 150ms; got {disabled_result:?}"
+    );
+    assert_eq!(assistant_text(&disabled_result), "partial-resumed");
+    disabled_session.dispose();
+
+    let (deadline_session, deadline_model, _deadline_temp) = create_openai_sdk_session(
+        &drip_url,
+        Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(5_000)),
+            (
+                "retry".to_owned(),
+                json!({ "enabled": false, "provider": { "timeoutMs": 220, "maxRetries": 0 } }),
+            ),
+        ]),
+    )
+    .await;
+    let deadline_result = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        deadline_session
+            .agent()
+            .stream_function()
+            .expect("deadline fn")(&deadline_model, &codex_user_context(), None)
+        .result(),
+    )
+    .await
+    .expect("explicit total deadline settles");
+    assert_eq!(
+        deadline_result.stop_reason,
+        StopReason::Error,
+        "explicit retry.provider.timeoutMs total deadline must remain enforced separately from httpIdleTimeoutMs; got {deadline_result:?}"
+    );
+    deadline_session.dispose();
 }

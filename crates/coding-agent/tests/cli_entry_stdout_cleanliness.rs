@@ -9,6 +9,8 @@
     reason = "subprocess acceptance tests assert exact CLI contracts and fail fast on fixture errors"
 )]
 
+mod common;
+
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -1368,5 +1370,207 @@ async fn real_binary_resume_picker_under_reserved_stdout_keeps_stdout_clean_on_c
                 && line["message"]["content"][0]["text"] == "resumed-ok"
         }),
         "expected resumed assistant reply in JSON stdout: {json_lines:?}"
+    );
+}
+
+async fn read_rpc_lines_until(
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    timeout: std::time::Duration,
+    predicate: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for RPC output; seen={seen:?}"
+        );
+        let next = tokio::time::timeout(remaining, lines.next_line())
+            .await
+            .expect("timed out waiting for RPC line")
+            .expect("read RPC stdout line");
+        let raw = next.expect("RPC stdout closed before predicate matched");
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(&raw).expect("valid RPC JSON line");
+        let matched = predicate(&parsed);
+        seen.push(parsed);
+        if matched {
+            return seen;
+        }
+    }
+}
+
+fn seed_loopback_session(project_dir: &Path, session_dir: &Path, id: &str) -> String {
+    std::fs::create_dir_all(session_dir).unwrap();
+    let mut sm = SessionManager::create(
+        &project_dir.display().to_string(),
+        Some(&session_dir.display().to_string()),
+        Some(NewSessionOptions {
+            id: Some(id.to_owned()),
+            parent_session: None,
+        }),
+    )
+    .unwrap();
+    sm.append_model_change("loopback", "loopback-1").unwrap();
+    let mut seeded = flush_assistant_message();
+    if let pi_agent_core::types::AgentMessage::Standard(pi_ai::types::Message::Assistant(
+        ref mut assistant,
+    )) = seeded
+    {
+        assistant.provider = pi_ai::types::ProviderId::from("loopback");
+        "loopback-1".clone_into(&mut assistant.model);
+    }
+    sm.append_message(seeded).unwrap();
+    sm.session_file().unwrap().to_owned()
+}
+
+fn spawn_rpc_loopback_child(cwd: &Path, agent_dir: &Path) -> tokio::process::Child {
+    let mut cmd = tokio::process::Command::new(PI_BIN);
+    cmd.current_dir(cwd)
+        .args([
+            "--offline",
+            "--no-session",
+            "--model",
+            "loopback/loopback-1",
+            "--mode",
+            "rpc",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for var in STRIPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env(ENV_AGENT_DIR, agent_dir);
+    cmd.spawn().expect("spawn pi rpc binary")
+}
+
+async fn send_rpc_json(stdin: &mut tokio::process::ChildStdin, payload: &Value) {
+    let line = format!("{payload}\n");
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .expect("write RPC command");
+    stdin.flush().await.expect("flush RPC command");
+}
+
+async fn run_rpc_prompt_and_get_assistant(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    id: &str,
+    message: &str,
+) -> Value {
+    send_rpc_json(
+        stdin,
+        &json!({ "id": id, "type": "prompt", "message": message }),
+    )
+    .await;
+    let events = read_rpc_lines_until(lines, std::time::Duration::from_secs(6), |l| {
+        l["type"] == "agent_settled"
+    })
+    .await;
+    events
+        .into_iter()
+        .find(|line| line["type"] == "message_end" && line["message"]["role"] == "assistant")
+        .expect("assistant message_end")
+}
+
+#[tokio::test]
+async fn real_binary_rpc_switch_session_applies_target_cwd_http_idle_timeout_without_restart() {
+    use tokio::io::AsyncBufReadExt as _;
+
+    let (stall_url, _) = common::sse_loopback::spawn_openai_sse_server(
+        common::sse_loopback::OpenAiSseScript::StallThenResume {
+            pause: std::time::Duration::from_millis(1_200),
+        },
+    )
+    .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd_a = temp.path().join("cwd-disabled");
+    let cwd_b = temp.path().join("cwd-positive");
+    let session_dir_b = temp.path().join("sessions-b");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&cwd_a).unwrap();
+    std::fs::create_dir_all(cwd_b.join(".pi")).unwrap();
+
+    write_loopback_models_json(&agent_dir, &stall_url);
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "httpIdleTimeoutMs": 0,
+            "retry": { "enabled": false, "provider": { "maxRetries": 0 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cwd_b.join(".pi").join("settings.json"),
+        json!({
+            "httpIdleTimeoutMs": 200,
+            "retry": { "enabled": false, "provider": { "maxRetries": 0 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    pi_coding_agent::trust_manager::ProjectTrustStore::new(&agent_dir.display().to_string())
+        .set(&cwd_b.display().to_string(), Some(true))
+        .expect("trust target project cwd");
+    let session_b_path = seed_loopback_session(&cwd_b, &session_dir_b, "rpc-switch-target");
+    assert!(Path::new(&session_b_path).exists());
+
+    let mut child = spawn_rpc_loopback_child(&cwd_a, &agent_dir);
+    let mut stdin = child.stdin.take().expect("rpc stdin");
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("rpc stdout")).lines();
+
+    let baseline_assistant =
+        run_rpc_prompt_and_get_assistant(&mut stdin, &mut lines, "p1", "baseline").await;
+    assert_eq!(
+        baseline_assistant["message"]["stopReason"], "stop",
+        "initial cwd with httpIdleTimeoutMs=0 must complete past pause; got {baseline_assistant}"
+    );
+    assert_eq!(
+        baseline_assistant["message"]["content"][0]["text"],
+        "partial-resumed"
+    );
+
+    send_rpc_json(
+        &mut stdin,
+        &json!({ "id": "sw1", "type": "switch_session", "sessionPath": session_b_path }),
+    )
+    .await;
+    let switch_events = read_rpc_lines_until(&mut lines, std::time::Duration::from_secs(5), |l| {
+        l["type"] == "response" && l["id"] == "sw1"
+    })
+    .await;
+    let switch_response = switch_events.last().expect("switch_session response");
+    assert_eq!(switch_response["success"], true, "{switch_response}");
+    assert_eq!(
+        switch_response["data"]["cancelled"], false,
+        "{switch_response}"
+    );
+
+    let post_switch_assistant =
+        run_rpc_prompt_and_get_assistant(&mut stdin, &mut lines, "p2", "after-switch").await;
+    assert_eq!(
+        post_switch_assistant["message"]["stopReason"], "error",
+        "RPC switch_session into a trusted cwd with httpIdleTimeoutMs=200 must time out stalled HTTP stream without CLI restart; got {post_switch_assistant}"
+    );
+
+    drop(stdin);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("rpc binary exits promptly after stdin EOF")
+        .expect("wait rpc binary");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

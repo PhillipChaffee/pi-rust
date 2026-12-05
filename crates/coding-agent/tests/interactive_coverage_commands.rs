@@ -1192,3 +1192,211 @@ async fn settings_http_idle_timeout_callback_reconfigures_live_default_http_clie
         Some(150)
     );
 }
+
+struct ResetCodexWebsocketGuard;
+
+impl ResetCodexWebsocketGuard {
+    fn install(transport: std::sync::Arc<pi_ai::http::MockWebSocketTransport>) -> Self {
+        pi_ai::api::openai_codex_responses::close_openai_codex_websocket_sessions(None);
+        pi_ai::api::openai_codex_responses::reset_openai_codex_websocket_debug_stats(None);
+        pi_ai::api::openai_codex_responses::set_websocket_transport(Some(transport));
+        Self
+    }
+}
+
+impl Drop for ResetCodexWebsocketGuard {
+    fn drop(&mut self) {
+        pi_ai::api::openai_codex_responses::set_websocket_transport(None);
+        pi_ai::api::openai_codex_responses::close_openai_codex_websocket_sessions(None);
+        pi_ai::api::openai_codex_responses::reset_openai_codex_websocket_debug_stats(None);
+    }
+}
+
+fn register_project_override_loopback_models(
+    runtime: &pi_coding_agent::model_runtime::ModelRuntime,
+    stall_sse_url: &str,
+) -> (pi_ai::types::Model, pi_ai::types::Model) {
+    let http_model = common::sse_loopback::register_loopback_openai_model(
+        runtime,
+        "interactive-loopback-http",
+        stall_sse_url,
+    );
+    let ws_model = common::sse_loopback::register_loopback_codex_model(
+        runtime,
+        "interactive-loopback-ws",
+        "codex-ws-1",
+        "http://127.0.0.1:9/backend-api",
+        "acc_project_override",
+    );
+    (http_model, ws_model)
+}
+
+async fn assert_codex_ws_idle_timeout(
+    stream_fn: &pi_agent_core::types::StreamFn,
+    ws_model: &pi_ai::types::Model,
+    user_context: &pi_ai::types::Context,
+    ws_transport: &pi_ai::http::MockWebSocketTransport,
+    expected_ms: u64,
+) {
+    use pi_ai::types::{AssistantMessageEvent, SimpleStreamOptions, StopReason};
+    use serde_json::json;
+
+    let ws_stream = stream_fn(
+        ws_model,
+        user_context,
+        Some(&SimpleStreamOptions {
+            session_id: Some("interactive-project-override-ws".to_owned()),
+            ..SimpleStreamOptions::default()
+        }),
+    );
+    let peer_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut ws_peer = loop {
+        if let Some(peer) = ws_transport.next_peer() {
+            break peer;
+        }
+        assert!(
+            tokio::time::Instant::now() < peer_deadline,
+            "timed out waiting for Codex WebSocket connection"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let _outbound = tokio::time::timeout(Duration::from_secs(2), ws_peer.next_sent())
+        .await
+        .expect("response.create sent")
+        .expect("WebSocket outbound frame");
+    ws_peer
+        .send_text(
+            json!({
+                "type": "response.output_item.added",
+                "item": {
+                    "type": "message",
+                    "id": "msg_proj_override",
+                    "role": "assistant",
+                    "status": "in_progress",
+                    "content": [],
+                },
+            })
+            .to_string(),
+        )
+        .expect("send initial WS event");
+    let first_ws_event = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("receive start WS event");
+    assert!(matches!(
+        first_ws_event,
+        Some(AssistantMessageEvent::Start { .. })
+    ));
+    let ws_result = tokio::time::timeout(Duration::from_secs(3), ws_stream.result())
+        .await
+        .expect("WebSocket idle timeout fires under trusted project override");
+    drop(ws_peer);
+    assert_eq!(ws_result.stop_reason, StopReason::Error);
+    assert_eq!(
+        ws_result.error_message.as_deref(),
+        Some(format!("WebSocket idle timeout after {expected_ms}ms").as_str())
+    );
+}
+
+#[tokio::test]
+async fn settings_http_idle_timeout_preserves_trusted_project_override_for_http_and_websocket() {
+    use pi_ai::types::{Context, Message, StopReason, UserContent, UserMessage};
+    use serde_json::json;
+
+    let _lock = LIVE_HTTP_SETTINGS_LOCK.lock().await;
+    let _restore = RestoreDefaultHttpConfig::install(Some(150));
+    let ws_transport = std::sync::Arc::new(pi_ai::http::MockWebSocketTransport::new());
+    let _ws_guard = ResetCodexWebsocketGuard::install(std::sync::Arc::clone(&ws_transport));
+
+    let existing_client = pi_ai::http::default_http_client();
+    let paused_origin_url = spawn_paused_http_origin(Duration::from_millis(600)).await;
+    let (stall_sse_url, _) = common::sse_loopback::spawn_openai_sse_server(
+        common::sse_loopback::OpenAiSseScript::StallThenResume {
+            pause: Duration::from_millis(600),
+        },
+    )
+    .await;
+
+    let harness = common::interactive::harness_with(HarnessOptions {
+        settings: Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(5_000))]),
+        project_settings: Some(Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(150)),
+            (
+                "retry".to_owned(),
+                json!({ "enabled": false, "provider": { "maxRetries": 0 } }),
+            ),
+        ])),
+        ..HarnessOptions::default()
+    })
+    .await;
+
+    let session = harness.frame.session();
+    let (http_model, ws_model) =
+        register_project_override_loopback_models(session.model_runtime(), &stall_sse_url);
+
+    let callbacks = harness.frame.settings_callbacks();
+    (callbacks.on_http_idle_timeout_ms_change)(0);
+    harness.frame.drain_commands().await;
+
+    {
+        let settings = harness.frame.session().settings_manager();
+        let guard = settings.lock().expect("settings");
+        assert_eq!(
+            guard.get_global_settings().get("httpIdleTimeoutMs"),
+            Some(&json!(0)),
+            "global setting must persist the requested disabled value"
+        );
+        assert_eq!(
+            guard.get_http_idle_timeout_ms(),
+            Ok(150),
+            "trusted project httpIdleTimeoutMs override must remain effective"
+        );
+    }
+
+    let user_context = Context {
+        system_prompt: None,
+        messages: vec![Message::User(UserMessage {
+            content: UserContent::Text("ping".to_owned()),
+            timestamp: 1,
+        })],
+        tools: None,
+    };
+    let stream_fn = session.agent().stream_function().expect("stream fn");
+    let http_result = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream_fn(&http_model, &user_context, None).result(),
+    )
+    .await
+    .expect("session HTTP request settles");
+    assert_eq!(
+        http_result.stop_reason,
+        StopReason::Error,
+        "HTTP provider must keep enforcing trusted project 150ms idle timeout after /settings sets global disabled (default_config={:?}, chat={:?}, result={http_result:?})",
+        pi_ai::http::default_http_config().idle_timeout_ms,
+        harness.chat_text()
+    );
+
+    let ambient_http = tokio::time::timeout(
+        Duration::from_secs(3),
+        existing_client.execute(loopback_get(&paused_origin_url)),
+    )
+    .await
+    .expect("ambient HTTP request settles");
+    assert_eq!(
+        ambient_http.expect_err(
+            "process-default HTTP client must follow effective merged 150ms override, not raw global disabled"
+        ),
+        pi_ai::http::HttpError::Timeout
+    );
+
+    assert_codex_ws_idle_timeout(&stream_fn, &ws_model, &user_context, &ws_transport, 150).await;
+
+    let chat = harness.chat_text();
+    assert!(
+        chat.contains("HTTP idle timeout: 0.15 sec"),
+        "expected effective project timeout notice in chat, got: {chat}"
+    );
+    assert!(
+        !chat.contains("HTTP idle timeout: disabled"),
+        "chat notice must report effective merged timeout, not raw global disabled; got: {chat}"
+    );
+}
