@@ -457,7 +457,12 @@ async fn queued_mutation_from_pre_reload_runner_is_rejected_as_stale_at_dequeue(
     let stale_err = res2.expect_err("queued second reload must fail stale check at dequeue");
     assert!(stale_err.contains("stale"), "{stale_err}");
 
+    drop(initial_session);
     handle.dispose().await;
+    assert!(
+        (actions.wait_for_idle)().await.is_ok(),
+        "wait_for_idle with expired weak session resolves cleanly"
+    );
 }
 
 #[tokio::test]
