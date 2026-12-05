@@ -63,6 +63,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::extensions::reasons::ExtensionMode;
 use crate::extensions::runner::CommandContextActions;
+use crate::extensions::runner::CommandContextActionsFactory;
 use crate::extensions::runner::ExtensionErrorListener;
 use crate::extensions::runner::ExtensionRunner;
 use crate::extensions::types::ToolDefinition;
@@ -132,10 +133,12 @@ pub struct AgentSession<S: SettingsStorage + 'static> {
     pub(crate) extension_mode: Mutex<ExtensionMode>,
     pub(crate) extension_ui: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     pub(crate) extension_command_context_actions: Mutex<Option<CommandContextActions>>,
+    pub(crate) extension_command_context_factory: Mutex<Option<CommandContextActionsFactory>>,
     pub(crate) extension_abort_handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) extension_shutdown_handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) extension_error_listener: Mutex<Option<ExtensionErrorListener>>,
     pub(crate) extension_error_unsubscriber: Mutex<Option<Box<dyn Fn() + Send>>>,
+    pub(crate) disposed: std::sync::atomic::AtomicBool,
     pub(crate) turn_index: std::sync::atomic::AtomicUsize,
     pub(crate) base_tool_definitions: Mutex<BTreeMap<String, ToolDefinition>>,
     pub(crate) tool_registry: Mutex<BTreeMap<String, AgentTool>>,

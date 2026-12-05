@@ -22,7 +22,7 @@ use crate::extensions::events::ExtensionEvent;
 use crate::extensions::reasons::ForkPosition;
 use crate::extensions::reasons::SessionShutdownReason;
 use crate::extensions::results::SessionBeforeResult;
-use crate::extensions::runner::ExtensionCommandContext;
+use crate::extensions::runner::ReplacedSessionContext;
 use crate::extensions::runner::emit_session_shutdown_event;
 use crate::project_trust::ProjectTrustSelector;
 use crate::session_cwd::MissingSessionCwdError;
@@ -106,14 +106,14 @@ pub type ProjectTrustContextFactory =
 
 /// The replaced-session callback, upstream's `withSession`.
 pub type WithSessionCallback =
-    Box<dyn FnOnce(ExtensionCommandContext) -> BoxedFuture<'static, ()> + Send>;
+    Box<dyn FnOnce(ReplacedSessionContext) -> BoxedFuture<'static, Result<(), String>> + Send>;
 
 /// The setup callback a new session runs before its messages load.
 ///
 /// Restatement: upstream's callback mutates the manager in place; the port
 /// hands the manager over and takes it back so the future stays `'static`.
 pub type NewSessionSetup =
-    Box<dyn FnOnce(SessionManager) -> BoxedFuture<'static, SessionManager> + Send>;
+    Box<dyn FnOnce(SessionManager) -> BoxedFuture<'static, Result<SessionManager, String>> + Send>;
 
 /// The rebind callback a replacement runs before `withSession`.
 pub type RebindSession<S> =
@@ -390,13 +390,19 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         self.model_fallback_message = result.model_fallback_message;
     }
 
-    async fn finish_session_replacement(&self, with_session: Option<WithSessionCallback>) {
+    async fn finish_session_replacement(
+        &self,
+        with_session: Option<WithSessionCallback>,
+    ) -> Result<(), AgentSessionRuntimeError> {
         if let Some(rebind_session) = &self.rebind_session {
             rebind_session(&self.session).await;
         }
         if let Some(with_session) = with_session {
-            with_session(self.session.create_replaced_session_context()).await;
+            with_session(self.session.create_replaced_session_context())
+                .await
+                .map_err(AgentSessionRuntimeError::Message)?;
         }
+        Ok(())
     }
 
     /// Replace the current runtime with the session file at `session_path`,
@@ -439,7 +445,8 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         })
         .await?;
         self.apply(result);
-        self.finish_session_replacement(options.with_session).await;
+        self.finish_session_replacement(options.with_session)
+            .await?;
         Ok(SwitchOutcome { cancelled: false })
     }
 
@@ -489,13 +496,24 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         .await?;
         self.apply(result);
         if let Some(setup) = options.setup {
-            let session_manager = setup(self.session_manager()).await;
-            *super::agent_session::lock(&self.session.session_manager) = session_manager;
-            let context =
-                super::agent_session::lock(&self.session.session_manager).build_session_context();
-            self.session.agent.set_messages(&context.messages);
+            match setup(self.session_manager()).await {
+                Ok(session_manager) => {
+                    *super::agent_session::lock(&self.session.session_manager) = session_manager;
+                    let context = super::agent_session::lock(&self.session.session_manager)
+                        .build_session_context();
+                    self.session.agent.set_messages(&context.messages);
+                }
+                Err(error) => {
+                    // Teardown already disposed the outgoing session; dispose
+                    // the half-initialized replacement too so no caller ever
+                    // observes an unbound session as active.
+                    self.session.dispose();
+                    return Err(AgentSessionRuntimeError::Message(error));
+                }
+            }
         }
-        self.finish_session_replacement(options.with_session).await;
+        self.finish_session_replacement(options.with_session)
+            .await?;
         Ok(SwitchOutcome { cancelled: false })
     }
 }
@@ -612,7 +630,8 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
             })
             .await?;
             self.apply(result);
-            self.finish_session_replacement(options.with_session).await;
+            self.finish_session_replacement(options.with_session)
+                .await?;
             return Ok(ForkOutcome {
                 cancelled: false,
                 selected_text,
@@ -646,7 +665,8 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         })
         .await?;
         self.apply(result);
-        self.finish_session_replacement(options.with_session).await;
+        self.finish_session_replacement(options.with_session)
+            .await?;
         Ok(ForkOutcome {
             cancelled: false,
             selected_text,
@@ -725,7 +745,7 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         })
         .await?;
         self.apply(result);
-        self.finish_session_replacement(None).await;
+        self.finish_session_replacement(None).await?;
         Ok(SwitchOutcome { cancelled: false })
     }
 

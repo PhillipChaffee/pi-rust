@@ -745,6 +745,7 @@ async fn emit_project_trust_first_decision_wins_undecided_falls_through() {
         "project_trust",
         always_handler(HandlerResult::ProjectTrust(ProjectTrustResult {
             trusted: Some(ProjectTrustDecision::No),
+            remember: None,
         })),
     )]);
     let context = HandlerContext::new(
@@ -1277,6 +1278,7 @@ async fn command_context_defaults_and_bound_handlers_route() {
                 log.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("idle".to_string());
+                Ok(())
             })
         }),
         new_session: Arc::new(move |_options: NewSessionOptions| {
@@ -1285,7 +1287,7 @@ async fn command_context_defaults_and_bound_handlers_route() {
                 log.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("new-session".to_string());
-                SessionReplaceOutcome::proceeded()
+                Ok(SessionReplaceOutcome::proceeded())
             })
         }),
         fork: Arc::new(move |entry_id: String, options: ForkOptions| {
@@ -1300,7 +1302,7 @@ async fn command_context_defaults_and_bound_handlers_route() {
                 log.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("fork".to_string());
-                SessionReplaceOutcome { cancelled: true }
+                Ok(SessionReplaceOutcome { cancelled: true })
             })
         }),
         navigate_tree: Arc::new(move |_target_id: String, _options: NavigateTreeOptions| {
@@ -1309,7 +1311,7 @@ async fn command_context_defaults_and_bound_handlers_route() {
                 log.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("navigate".to_string());
-                SessionReplaceOutcome::proceeded()
+                Ok(SessionReplaceOutcome::proceeded())
             })
         }),
         switch_session: Arc::new(
@@ -1319,7 +1321,7 @@ async fn command_context_defaults_and_bound_handlers_route() {
                     log.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push("switch".to_string());
-                    SessionReplaceOutcome::proceeded()
+                    Ok(SessionReplaceOutcome::proceeded())
                 })
             },
         ),
@@ -1329,6 +1331,7 @@ async fn command_context_defaults_and_bound_handlers_route() {
                 log.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("reload".to_string());
+                Ok(())
             })
         }),
     }));
@@ -1489,26 +1492,30 @@ async fn session_rebindings_land_on_the_next_context() {
 #[tokio::test]
 async fn no_op_command_actions_decline_every_replacement() {
     let actions = CommandContextActions::no_ops();
-    (actions.wait_for_idle)().await;
+    (actions.wait_for_idle)().await.expect("wait_for_idle");
     assert!(
         !(actions.new_session)(NewSessionOptions::default())
             .await
+            .expect("new_session")
             .cancelled
     );
     assert!(
         !(actions.fork)("entry".to_string(), ForkOptions::default())
             .await
+            .expect("fork")
             .cancelled
     );
     assert!(
         !(actions.navigate_tree)("entry".to_string(), NavigateTreeOptions::default())
             .await
+            .expect("navigate_tree")
             .cancelled
     );
     assert!(
         !(actions.switch_session)("path".to_string(), SwitchSessionOptions::default())
             .await
+            .expect("switch_session")
             .cancelled
     );
-    (actions.reload)().await;
+    (actions.reload)().await.expect("reload");
 }

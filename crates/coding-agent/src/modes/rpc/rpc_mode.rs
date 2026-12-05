@@ -6,19 +6,17 @@
 //! running until stdin closes, a `SIGTERM`/`SIGHUP` arrives, or an extension
 //! asks for shutdown after the agent settles.
 //!
+//! Input lines demux immediately so `extension_ui_response` replies resolve
+//! pending extension dialogs even while the ordered command worker awaits a
+//! lifecycle mutation or `get_state`. All six extension command-context
+//! lifecycle actions bind through [`SessionCommandHandle`].
+//!
 //! Restatements recorded here:
 //! - Upstream's `process.exit` and `Promise<never>` become the returned exit
 //!   code; the entry dispatch calls the process exit (#185).
-//! - The six command-context replacement actions bind with the entry host
-//!   (#185), the same restatement print mode carries: the handlers need the
-//!   owned runtime, which the rebind callback cannot borrow.
 //! - The runtime's replacement path already runs the rebind callback, so the
 //!   mode skips upstream's redundant explicit rebind after `new_session`,
 //!   `switch_session`, and `fork`.
-//! - Input lines are handled one at a time. Upstream fires them concurrently,
-//!   so a long `compact` blocks the next command here; prompt, steer, and
-//!   follow-up already return before their run settles, which is what the
-//!   protocol's callers wait on.
 //! - `user_bash` carries only `handled` (#148), so the handler-supplied result
 //!   arm has no counterpart and the command always executes.
 
@@ -47,9 +45,6 @@ use crate::core::agent_session::ModelMutationOptions;
 use crate::core::agent_session::PromptOptions;
 use crate::core::agent_session::lock;
 use crate::core::agent_session_runtime::AgentSessionRuntime;
-use crate::core::agent_session_runtime::ForkOptions;
-use crate::core::agent_session_runtime::NewSessionRequest;
-use crate::core::agent_session_runtime::SwitchSessionOptions;
 use crate::core::output_guard::flush_raw_stdout;
 use crate::core::output_guard::take_over_stdout;
 use crate::core::output_guard::wait_for_raw_stdout_backpressure;
@@ -58,6 +53,8 @@ use crate::export_html::NoThemeSource;
 use crate::extensions::reasons::ExtensionMode;
 use crate::extensions::reasons::ForkPosition;
 use crate::extensions::reasons::InputSource;
+use crate::extensions::runner::NewSessionOptions as RunnerNewSessionOptions;
+use crate::extensions::runner::SwitchSessionOptions as RunnerSwitchSessionOptions;
 use crate::modes::json_event::to_json_event;
 use crate::modes::rpc::jsonl::serialize_json_line;
 use crate::modes::rpc::rpc_types::COMMAND_TYPES;
@@ -70,6 +67,7 @@ use crate::modes::rpc::rpc_types::RpcSessionState;
 use crate::modes::rpc::rpc_types::RpcSlashCommand;
 use crate::modes::rpc::rpc_types::RpcUiMethod;
 use crate::modes::rpc::rpc_types::RpcWidgetPlacement;
+use crate::modes::session_commands::SessionCommandHandle;
 use crate::settings_manager::SettingsStorageKind;
 use crate::utils::shell::kill_tracked_detached_children;
 
@@ -151,6 +149,13 @@ impl RpcUiContext {
         if let Some(sender) = sender {
             let _ = sender.send(response);
         }
+    }
+
+    /// Cancel every pending extension UI dialog so waiters unwind with their
+    /// default values during shutdown instead of hanging.
+    pub fn cancel_pending(&self) {
+        let drained: Vec<_> = lock_map(&self.pending).drain().collect();
+        drop(drained);
     }
 
     /// Emit one dialog request and wait for its reply, upstream's
@@ -387,6 +392,7 @@ fn report_error(message: &str) {
 /// `session`, upstream's `rebindSession`.
 async fn rebind<S>(
     session: &Arc<AgentSession<S>>,
+    handle: &SessionCommandHandle<S>,
     ui: &Arc<RpcUiContext>,
     state: &Arc<Mutex<Subscriptions>>,
     shutdown_requested: &Arc<AtomicBool>,
@@ -400,6 +406,7 @@ where
         .bind_extensions(ExtensionBindings {
             mode: Some(ExtensionMode::Rpc),
             ui_context: Some(ui_handle),
+            command_context_actions_factory: Some(handle.command_context_factory(session)),
             shutdown_handler: Some(Arc::new(move || {
                 shutdown.store(true, Ordering::Relaxed);
             })),
@@ -452,12 +459,25 @@ where
     Ok(())
 }
 
+/// One non-UI item queued from the input demux onto the ordered command worker.
+enum WorkerItem {
+    Command(RpcCommand),
+    ImmediateResponse(Value),
+}
+
 /// Run RPC mode over the command lines a reader feeds.
 ///
-/// Returns the process exit code: `0` on stdin EOF or an extension shutdown,
-/// `143`/`129` on `SIGTERM`/`SIGHUP`.
+/// Takes ownership of `runtime` so lifecycle actions serialize through
+/// [`SessionCommandHandle`] while the input demux routes
+/// `extension_ui_response` lines immediately without blocking on pending
+/// commands or replacements. Returns the process exit code: `0` on stdin EOF
+/// or an extension shutdown, `143`/`129` on `SIGTERM`/`SIGHUP`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the demux loop, command worker wiring, signal handling, and teardown stay together so shutdown invariants stay visible"
+)]
 pub async fn run_rpc_mode<S>(
-    runtime: &mut AgentSessionRuntime<S>,
+    runtime: AgentSessionRuntime<S>,
     mut lines: mpsc::UnboundedReceiver<String>,
 ) -> i32
 where
@@ -475,25 +495,71 @@ where
     let rebind_state = Arc::clone(&state);
     let rebind_ui = Arc::clone(&ui);
     let rebind_shutdown = Arc::clone(&shutdown_requested);
-    runtime.set_rebind_session(Some(Arc::new(move |session| {
-        let state = Arc::clone(&rebind_state);
-        let ui = Arc::clone(&rebind_ui);
-        let shutdown_requested = Arc::clone(&rebind_shutdown);
-        let session = Arc::clone(session);
-        Box::pin(async move {
-            if let Err(error) = rebind(&session, &ui, &state, &shutdown_requested).await {
-                report_error(&error);
-            }
-        })
-    })));
+    let handle = SessionCommandHandle::spawn(
+        runtime,
+        Arc::new(move |session, handle| {
+            let state = Arc::clone(&rebind_state);
+            let ui = Arc::clone(&rebind_ui);
+            let shutdown_requested = Arc::clone(&rebind_shutdown);
+            let session = Arc::clone(session);
+            let handle = handle.clone();
+            Box::pin(
+                async move { rebind(&session, &handle, &ui, &state, &shutdown_requested).await },
+            )
+        }),
+    );
 
-    if let Err(error) = rebind(runtime.session(), &ui, &state, &shutdown_requested).await {
+    if let Ok(session) = handle.current_session().await
+        && let Err(error) = rebind(&session, &handle, &ui, &state, &shutdown_requested).await
+    {
         report_error(&error);
     }
 
     let (signal_sender, mut signal_receiver) = mpsc::unbounded_channel::<(i32, bool)>();
     let signal_tasks = spawn_signal_tasks(&signal_sender);
 
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerItem>();
+    let (worker_shutdown_tx, mut worker_shutdown_rx) = mpsc::unbounded_channel::<()>();
+    let (worker_done_tx, mut worker_done_rx) = oneshot::channel::<()>();
+    let worker_handle = handle.clone();
+    let worker_shutdown = Arc::clone(&shutdown_requested);
+    let worker_task = tokio::spawn(async move {
+        while let Some(item) = cmd_rx.recv().await {
+            match item {
+                WorkerItem::ImmediateResponse(response) => {
+                    output(&response);
+                    wait_for_raw_stdout_backpressure().await;
+                }
+                WorkerItem::Command(command) => {
+                    let command_id = command.id().map(str::to_owned);
+                    let command_type = command.type_name();
+                    match handle_command(command, &worker_handle).await {
+                        Ok(Some(response)) => {
+                            output(&response);
+                            wait_for_raw_stdout_backpressure().await;
+                        }
+                        Ok(None) => {}
+                        Err(message) => {
+                            output(&error_response(
+                                command_id.as_deref(),
+                                command_type,
+                                &message,
+                            ));
+                            wait_for_raw_stdout_backpressure().await;
+                        }
+                    }
+                }
+            }
+            if worker_shutdown.load(Ordering::Relaxed) {
+                let _ = worker_shutdown_tx.send(());
+                break;
+            }
+        }
+        let _ = worker_done_tx.send(());
+    });
+
+    let mut cmd_sender = Some(cmd_tx);
+    let mut input_closed = false;
     let mut exit_code = 0;
     let mut flush = true;
     loop {
@@ -504,26 +570,36 @@ where
                 flush = !skip_flush;
                 break;
             }
+            Some(()) = worker_shutdown_rx.recv() => {
+                if shutdown_requested.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
             Some(()) = settled_receiver.recv() => {
                 if shutdown_requested.load(Ordering::Relaxed) {
                     break;
                 }
             }
-            line = lines.recv() => {
-                let Some(line) = line else {
-                    break;
-                };
-                handle_input_line(&line, runtime, &ui).await;
-                if shutdown_requested.load(Ordering::Relaxed) {
-                    break;
+            _ = &mut worker_done_rx => {
+                break;
+            }
+            line = lines.recv(), if !input_closed => {
+                if let Some(line) = line {
+                    demux_input_line(&line, cmd_sender.as_ref(), &ui);
+                } else {
+                    input_closed = true;
+                    cmd_sender = None;
                 }
             }
         }
     }
 
+    drop(cmd_sender);
     for task in signal_tasks {
         task.abort();
     }
+    ui.cancel_pending();
+    worker_task.abort();
     {
         let mut subscriptions = lock_map(&state);
         if let Some(unsubscribe) = subscriptions.unsubscribe.take() {
@@ -533,7 +609,7 @@ where
             unsubscribe();
         }
     }
-    runtime.dispose().await;
+    handle.dispose().await;
     if flush {
         flush_raw_stdout().await;
     }
@@ -571,24 +647,23 @@ fn spawn_signal_tasks(sender: &mpsc::UnboundedSender<(i32, bool)>) -> Vec<JoinHa
     }
 }
 
-/// Handle one stdin line: a UI reply, a command, or a parse failure,
-/// upstream's `handleInputLine`.
-async fn handle_input_line<S>(
+/// Route one stdin line: UI replies resolve immediately in the demux loop;
+/// commands and parse failures queue onto the ordered worker.
+fn demux_input_line(
     line: &str,
-    runtime: &mut AgentSessionRuntime<S>,
+    cmd_tx: Option<&mpsc::UnboundedSender<WorkerItem>>,
     ui: &Arc<RpcUiContext>,
-) where
-    S: SettingsStorageKind,
-{
+) {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(parsed) => parsed,
         Err(error) => {
-            output(&error_response(
-                None,
-                "parse",
-                &format!("Failed to parse command: {error}"),
-            ));
-            wait_for_raw_stdout_backpressure().await;
+            if let Some(tx) = cmd_tx {
+                let _ = tx.send(WorkerItem::ImmediateResponse(error_response(
+                    None,
+                    "parse",
+                    &format!("Failed to parse command: {error}"),
+                )));
+            }
             return;
         }
     };
@@ -614,32 +689,19 @@ async fn handle_input_line<S>(
                 }
                 _ => error.to_string(),
             };
-            output(&error_response(
-                id.as_deref(),
-                raw_type.as_deref().unwrap_or_default(),
-                &message,
-            ));
-            wait_for_raw_stdout_backpressure().await;
+            if let Some(tx) = cmd_tx {
+                let _ = tx.send(WorkerItem::ImmediateResponse(error_response(
+                    id.as_deref(),
+                    raw_type.as_deref().unwrap_or_default(),
+                    &message,
+                )));
+            }
             return;
         }
     };
 
-    let command_id = command.id().map(str::to_owned);
-    let command_type = command.type_name();
-    match handle_command(command, runtime).await {
-        Ok(Some(response)) => {
-            output(&response);
-            wait_for_raw_stdout_backpressure().await;
-        }
-        Ok(None) => {}
-        Err(message) => {
-            output(&error_response(
-                command_id.as_deref(),
-                command_type,
-                &message,
-            ));
-            wait_for_raw_stdout_backpressure().await;
-        }
+    if let Some(tx) = cmd_tx {
+        let _ = tx.send(WorkerItem::Command(command));
     }
 }
 
@@ -655,7 +717,7 @@ async fn handle_input_line<S>(
 )]
 async fn handle_command<S>(
     command: RpcCommand,
-    runtime: &mut AgentSessionRuntime<S>,
+    handle: &SessionCommandHandle<S>,
 ) -> Result<Option<Value>, String>
 where
     S: SettingsStorageKind,
@@ -669,7 +731,7 @@ where
             streaming_behavior,
             ..
         } => {
-            let session = Arc::clone(runtime.session());
+            let session = handle.current_session().await?;
             let preflight_succeeded = Arc::new(AtomicBool::new(false));
             let preflight_flag = Arc::clone(&preflight_succeeded);
             let preflight_id = id.map(str::to_owned);
@@ -700,8 +762,9 @@ where
             message,
             images,
         } => {
-            runtime
-                .session()
+            handle
+                .current_session()
+                .await?
                 .steer(message, images, Some(InputSource::Rpc))
                 .await?;
             success_response(id, "steer", None)
@@ -711,18 +774,19 @@ where
             message,
             images,
         } => {
-            runtime
-                .session()
+            handle
+                .current_session()
+                .await?
                 .follow_up(message, images, Some(InputSource::Rpc))
                 .await?;
             success_response(id, "follow_up", None)
         }
         RpcCommand::Abort { id: _ } => {
-            runtime.session().abort().await;
+            handle.current_session().await?.abort().await;
             success_response(id, "abort", None)
         }
         RpcCommand::ClearQueue { id: _ } => {
-            let (steering, follow_up) = runtime.session().clear_queue();
+            let (steering, follow_up) = handle.current_session().await?.clear_queue();
             success_response(
                 id,
                 "clear_queue",
@@ -733,13 +797,12 @@ where
             id: _,
             parent_session,
         } => {
-            let result = runtime
-                .new_session(NewSessionRequest {
+            let result = handle
+                .new_session(RunnerNewSessionOptions {
                     parent_session,
-                    ..NewSessionRequest::default()
+                    ..RunnerNewSessionOptions::default()
                 })
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             success_response(
                 id,
                 "new_session",
@@ -747,7 +810,7 @@ where
             )
         }
         RpcCommand::GetState { id: _ } => {
-            let session = runtime.session();
+            let session = handle.current_session().await?;
             let state = RpcSessionState {
                 model: session.model(),
                 thinking_level: session.thinking_level(),
@@ -769,7 +832,7 @@ where
             provider,
             model_id,
         } => {
-            let session = runtime.session();
+            let session = handle.current_session().await?;
             let Some(model) = session
                 .model_runtime()
                 .get_available_snapshot()
@@ -784,8 +847,9 @@ where
             success_response(id, "set_model", Some(to_json(&model)?))
         }
         RpcCommand::CycleModel { id: _ } => {
-            let result = runtime
-                .session()
+            let result = handle
+                .current_session()
+                .await?
                 .cycle_model(CycleDirection::Forward, ModelMutationOptions::default());
             let data = match result {
                 Some(result) => to_json(&result)?,
@@ -797,18 +861,24 @@ where
             id,
             "get_available_models",
             Some(json!({
-                "models": runtime.session().model_runtime().get_available_snapshot()
+                "models": handle
+                    .current_session()
+                    .await?
+                    .model_runtime()
+                    .get_available_snapshot()
             })),
         ),
         RpcCommand::SetThinkingLevel { id: _, level } => {
-            runtime
-                .session()
+            handle
+                .current_session()
+                .await?
                 .set_thinking_level(level, ModelMutationOptions::default());
             success_response(id, "set_thinking_level", None)
         }
         RpcCommand::CycleThinkingLevel { id: _ } => {
-            let level = runtime
-                .session()
+            let level = handle
+                .current_session()
+                .await?
                 .cycle_thinking_level(ModelMutationOptions::default());
             let data = level.map_or(Value::Null, |level| json!({ "level": level }));
             success_response(id, "cycle_thinking_level", Some(data))
@@ -816,33 +886,45 @@ where
         RpcCommand::GetAvailableThinkingLevels { id: _ } => success_response(
             id,
             "get_available_thinking_levels",
-            Some(json!({ "levels": runtime.session().available_thinking_levels() })),
+            Some(json!({
+                "levels": handle.current_session().await?.available_thinking_levels()
+            })),
         ),
         RpcCommand::SetSteeringMode { id: _, mode } => {
-            runtime.session().set_steering_mode(mode);
+            handle.current_session().await?.set_steering_mode(mode);
             success_response(id, "set_steering_mode", None)
         }
         RpcCommand::SetFollowUpMode { id: _, mode } => {
-            runtime.session().set_follow_up_mode(mode);
+            handle.current_session().await?.set_follow_up_mode(mode);
             success_response(id, "set_follow_up_mode", None)
         }
         RpcCommand::Compact {
             id: _,
             custom_instructions,
         } => {
-            let result = runtime.session().compact(custom_instructions).await?;
+            let result = handle
+                .current_session()
+                .await?
+                .compact(custom_instructions)
+                .await?;
             success_response(id, "compact", Some(to_json(&result)?))
         }
         RpcCommand::SetAutoCompaction { id: _, enabled } => {
-            runtime.session().set_auto_compaction_enabled(enabled);
+            handle
+                .current_session()
+                .await?
+                .set_auto_compaction_enabled(enabled);
             success_response(id, "set_auto_compaction", None)
         }
         RpcCommand::SetAutoRetry { id: _, enabled } => {
-            runtime.session().set_auto_retry_enabled(enabled);
+            handle
+                .current_session()
+                .await?
+                .set_auto_retry_enabled(enabled);
             success_response(id, "set_auto_retry", None)
         }
         RpcCommand::AbortRetry { id: _ } => {
-            runtime.session().abort_retry();
+            handle.current_session().await?.abort_retry();
             success_response(id, "abort_retry", None)
         }
         RpcCommand::Bash {
@@ -850,7 +932,7 @@ where
             command,
             exclude_from_context,
         } => {
-            let session = runtime.session();
+            let session = handle.current_session().await?;
             let _ = session
                 .extension_runner()
                 .emit_user_bash(command.clone())
@@ -869,17 +951,18 @@ where
             success_response(id, "bash", Some(to_json(&result)?))
         }
         RpcCommand::AbortBash { id: _ } => {
-            runtime.session().abort_bash();
+            handle.current_session().await?.abort_bash();
             success_response(id, "abort_bash", None)
         }
         RpcCommand::GetSessionStats { id: _ } => success_response(
             id,
             "get_session_stats",
-            Some(to_json(&runtime.session().session_stats())?),
+            Some(to_json(&handle.current_session().await?.session_stats())?),
         ),
         RpcCommand::ExportHtml { id: _, output_path } => {
-            let path = runtime
-                .session()
+            let path = handle
+                .current_session()
+                .await?
                 .export_to_html(output_path, None, &NoThemeSource)
                 .map_err(|error| error.to_string())?;
             success_response(id, "export_html", Some(json!({ "path": path })))
@@ -888,10 +971,9 @@ where
             id: _,
             session_path,
         } => {
-            let result = runtime
-                .switch_session(&session_path, SwitchSessionOptions::default())
-                .await
-                .map_err(|error| error.to_string())?;
+            let result = handle
+                .switch_session(session_path, RunnerSwitchSessionOptions::default())
+                .await?;
             success_response(
                 id,
                 "switch_session",
@@ -899,10 +981,7 @@ where
             )
         }
         RpcCommand::Fork { id: _, entry_id } => {
-            let result = runtime
-                .fork(&entry_id, ForkOptions::default())
-                .await
-                .map_err(|error| error.to_string())?;
+            let result = handle.fork(entry_id, None, None).await?;
             success_response(
                 id,
                 "fork",
@@ -913,25 +992,17 @@ where
             )
         }
         RpcCommand::Clone { id: _ } => {
-            let session = runtime.session();
+            let session = handle.current_session().await?;
             let Some(leaf_id) = session.leaf_id() else {
                 return Err("Cannot clone session: no current entry selected".to_owned());
             };
-            let result = runtime
-                .fork(
-                    &leaf_id,
-                    ForkOptions {
-                        position: Some(ForkPosition::At),
-                        ..ForkOptions::default()
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
+            let result = handle.fork(leaf_id, Some(ForkPosition::At), None).await?;
             success_response(id, "clone", Some(json!({ "cancelled": result.cancelled })))
         }
         RpcCommand::GetForkMessages { id: _ } => {
-            let messages: Vec<Value> = runtime
-                .session()
+            let messages: Vec<Value> = handle
+                .current_session()
+                .await?
                 .user_messages_for_forking()
                 .into_iter()
                 .map(|(entry_id, text)| json!({ "entryId": entry_id, "text": text }))
@@ -943,7 +1014,7 @@ where
             )
         }
         RpcCommand::GetEntries { id: _, since } => {
-            let session = runtime.session();
+            let session = handle.current_session().await?;
             let manager = lock(&session.session_manager);
             let mut entries = manager.entries();
             if let Some(since) = since {
@@ -964,7 +1035,8 @@ where
             )
         }
         RpcCommand::GetTree { id: _ } => {
-            let manager = lock(&runtime.session().session_manager);
+            let session = handle.current_session().await?;
+            let manager = lock(&session.session_manager);
             let tree = to_json(&manager.get_tree())?;
             let leaf_id = manager.get_leaf_id().map(str::to_owned);
             success_response(
@@ -976,23 +1048,28 @@ where
         RpcCommand::GetLastAssistantText { id: _ } => success_response(
             id,
             "get_last_assistant_text",
-            Some(json!({ "text": runtime.session().last_assistant_text() })),
+            Some(json!({
+                "text": handle.current_session().await?.last_assistant_text()
+            })),
         ),
         RpcCommand::SetSessionName { id: _, name } => {
             let name = name.trim();
             if name.is_empty() {
                 return Err("Session name cannot be empty".to_owned());
             }
-            runtime.session().set_session_name(name);
+            handle.current_session().await?.set_session_name(name);
             success_response(id, "set_session_name", None)
         }
         RpcCommand::GetMessages { id: _ } => success_response(
             id,
             "get_messages",
-            Some(json!({ "messages": runtime.session().agent().state().messages })),
+            Some(json!({
+                "messages": handle.current_session().await?.agent().state().messages
+            })),
         ),
         RpcCommand::GetCommands { id: _ } => {
-            let commands = slash_commands(runtime.session());
+            let session = handle.current_session().await?;
+            let commands = slash_commands(&session);
             success_response(id, "get_commands", Some(json!({ "commands": commands })))
         }
     }))

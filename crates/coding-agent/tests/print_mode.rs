@@ -177,7 +177,7 @@ async fn registry_with_error_reply() -> pi_coding_agent::model_registry::ModelRe
 async fn text_mode_prompts_with_images_and_emits_shutdown() {
     let fixture = Fixture::new();
     let log: Arc<Mutex<Vec<SessionShutdownReason>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = build_runtime(
+    let runtime = build_runtime(
         &fixture,
         shutdown_extension(Arc::clone(&log)),
         registry_with_faux().await,
@@ -191,7 +191,7 @@ async fn text_mode_prompts_with_images_and_emits_shutdown() {
     }];
 
     let code = Box::pin(run_print_mode(
-        &mut runtime,
+        runtime,
         PrintModeOptions {
             mode: PrintModeKind::Text,
             initial_message: Some("Say done".to_owned()),
@@ -233,7 +233,7 @@ async fn text_mode_prompts_with_images_and_emits_shutdown() {
 async fn json_mode_streams_events_and_emits_shutdown() {
     let fixture = Fixture::new();
     let log: Arc<Mutex<Vec<SessionShutdownReason>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = build_runtime(
+    let runtime = build_runtime(
         &fixture,
         shutdown_extension(Arc::clone(&log)),
         registry_with_faux().await,
@@ -242,7 +242,7 @@ async fn json_mode_streams_events_and_emits_shutdown() {
     let captured = CapturedStdout::new();
 
     let code = Box::pin(run_print_mode(
-        &mut runtime,
+        runtime,
         PrintModeOptions {
             mode: PrintModeKind::Json,
             messages: vec!["hello".to_owned()],
@@ -273,11 +273,11 @@ async fn text_mode_reports_an_assistant_error_and_emits_shutdown() {
     let fixture = Fixture::new();
     let log: Arc<Mutex<Vec<SessionShutdownReason>>> = Arc::new(Mutex::new(Vec::new()));
     let registry = registry_with_error_reply().await;
-    let mut runtime = build_runtime(&fixture, shutdown_extension(Arc::clone(&log)), registry).await;
+    let runtime = build_runtime(&fixture, shutdown_extension(Arc::clone(&log)), registry).await;
     let captured = CapturedStdout::new();
 
     let code = Box::pin(run_print_mode(
-        &mut runtime,
+        runtime,
         PrintModeOptions {
             mode: PrintModeKind::Text,
             initial_message: Some("fail".to_owned()),

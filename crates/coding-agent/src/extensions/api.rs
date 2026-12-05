@@ -64,6 +64,7 @@ enum PendingRuntimeChange {
 /// One inline-factory input, upstream's `InlineExtension` union: a bare
 /// factory labels as `<inline:N>`, a named one as `<inline:name>` and may
 /// hide itself from user-facing lists.
+#[derive(Clone)]
 pub struct InlineExtension {
     /// The display name, `None` for the positional `<inline:N>` label.
     pub name: Option<String>,

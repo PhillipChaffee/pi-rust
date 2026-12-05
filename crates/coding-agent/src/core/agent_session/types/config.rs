@@ -11,6 +11,7 @@ use crate::extensions::reasons::InputSource;
 use crate::extensions::reasons::SessionStartReason;
 use crate::extensions::reasons::StreamingBehavior;
 use crate::extensions::runner::CommandContextActions;
+use crate::extensions::runner::CommandContextActionsFactory;
 use crate::extensions::runner::ExtensionErrorListener;
 use crate::model_resolver::ScopedModel;
 use crate::session_manager::BranchSummaryEntry;
@@ -176,6 +177,10 @@ pub struct ExtensionBindings {
     pub ui_context: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The command-context replace/reload handlers.
     pub command_context_actions: Option<CommandContextActions>,
+    /// Per-runner factory building command-context handlers bound to each
+    /// [`ExtensionRunner`](crate::extensions::runner::ExtensionRunner)'s exact
+    /// staleness guard across reloads.
+    pub command_context_actions_factory: Option<CommandContextActionsFactory>,
     /// The abort handler override.
     pub abort_handler: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The shutdown handler.
@@ -192,6 +197,10 @@ impl std::fmt::Debug for ExtensionBindings {
             .field(
                 "command_context_actions",
                 &self.command_context_actions.is_some(),
+            )
+            .field(
+                "command_context_actions_factory",
+                &self.command_context_actions_factory.is_some(),
             )
             .field("abort_handler", &self.abort_handler.is_some())
             .field("shutdown_handler", &self.shutdown_handler.is_some())

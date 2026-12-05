@@ -2,14 +2,10 @@
 //! `60e7e76bd7ea25cad1dd6f3f1ce0d18814a42759`.
 //!
 //! `pi -p "prompt"` writes the final assistant text; `pi --mode json
-//! "prompt"` writes one JSON event per session event. Both modes dispose the
-//! runtime and emit `session_shutdown` before returning.
-//!
-//! Restatement: upstream binds the six command-context replacement actions
-//! by capturing `runtimeHost`; the handlers need the owned host, so they bind
-//! with the entry dispatch (#185) where the host handle exists. A bind
-//! failure during a replacement reports to stderr and the replacement
-//! continues, because the runtime's rebind callback has no error channel.
+//! "prompt"` writes one JSON event per session event. Both modes bind all six
+//! extension command-context lifecycle actions through the single-owner
+//! [`SessionCommandHandle`], dispose the runtime, and emit `session_shutdown`
+//! before returning the exit code.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -33,6 +29,7 @@ use crate::core::output_guard::wait_for_raw_stdout_backpressure;
 use crate::core::output_guard::write_raw_stdout;
 use crate::extensions::reasons::ExtensionMode;
 use crate::modes::json_event::to_json_event;
+use crate::modes::session_commands::SessionCommandHandle;
 use crate::settings_manager::SettingsStorageKind;
 use crate::utils::shell::kill_tracked_detached_children;
 
@@ -59,9 +56,9 @@ pub struct PrintModeOptions {
     pub initial_images: Vec<ImageContent>,
 }
 
-/// The live subscriptions and current session a replacement rebinds.
-struct Subscriptions<S: SettingsStorageKind> {
-    session: Arc<AgentSession<S>>,
+/// The live subscriptions a replacement rebinds.
+#[derive(Default)]
+struct Subscriptions {
     unsubscribe: Option<Box<dyn FnOnce() + Send>>,
     unsubscribe_backpressure: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -81,16 +78,15 @@ fn report_error(message: &str) {
 
 /// Run the single-shot mode, upstream's `runPrintMode`.
 ///
-/// Returns the process exit code: `1` when the final assistant message
-/// failed or a prompt rejected, `0` otherwise.
+/// Takes ownership of `runtime` so extension command-context actions serialize
+/// through one controller. Returns the process exit code: `143`/`129` on
+/// `SIGTERM`/`SIGHUP`, `1` when the final assistant message failed or a prompt
+/// rejected, and `0` otherwise.
 #[expect(
     clippy::too_many_lines,
     reason = "the 1:1 port keeps the signal/prompt/cleanup sequence inline like upstream's try/finally"
 )]
-pub async fn run_print_mode<S>(
-    runtime: &mut AgentSessionRuntime<S>,
-    options: PrintModeOptions,
-) -> i32
+pub async fn run_print_mode<S>(runtime: AgentSessionRuntime<S>, options: PrintModeOptions) -> i32
 where
     S: SettingsStorageKind,
 {
@@ -100,22 +96,17 @@ where
         initial_message,
         initial_images,
     } = options;
-    let state = Arc::new(Mutex::new(Subscriptions {
-        session: Arc::clone(runtime.session()),
-        unsubscribe: None,
-        unsubscribe_backpressure: None,
-    }));
-
+    let state = Arc::new(Mutex::new(Subscriptions::default()));
     let rebind_state = Arc::clone(&state);
-    runtime.set_rebind_session(Some(Arc::new(move |session| {
-        let state = Arc::clone(&rebind_state);
-        let session = Arc::clone(session);
-        Box::pin(async move {
-            if let Err(error) = rebind(&session, mode, &state).await {
-                report_error(&error);
-            }
-        })
-    })));
+    let handle = SessionCommandHandle::spawn(
+        runtime,
+        Arc::new(move |session, handle| {
+            let state = Arc::clone(&rebind_state);
+            let session = Arc::clone(session);
+            let handle = handle.clone();
+            Box::pin(async move { rebind(&session, &handle, mode, &state).await })
+        }),
+    );
 
     let (signal_sender, mut signal_receiver) = mpsc::unbounded_channel::<i32>();
     let signal_tasks = spawn_signal_tasks(&signal_sender);
@@ -124,45 +115,65 @@ where
     let mut signal_code: Option<i32> = None;
 
     if mode == PrintModeKind::Json {
-        let session = lock(&state).session.clone();
-        if let Some(header) = session.session_header() {
-            match serde_json::to_value(&header) {
-                Ok(header) => write_raw_stdout(&format!("{header}\n")),
-                Err(error) => run_error = Some(error.to_string()),
+        match handle.current_session().await {
+            Ok(session) => {
+                if let Some(header) = session.session_header() {
+                    match serde_json::to_value(&header) {
+                        Ok(header) => write_raw_stdout(&format!("{header}\n")),
+                        Err(error) => run_error = Some(error.to_string()),
+                    }
+                }
             }
+            Err(error) => run_error = Some(error),
         }
     }
 
-    if run_error.is_none()
-        && let Err(error) = rebind(runtime.session(), mode, &state).await
-    {
-        run_error = Some(error);
+    if run_error.is_none() {
+        match handle.current_session().await {
+            Ok(session) => {
+                if let Err(error) = rebind(&session, &handle, mode, &state).await {
+                    run_error = Some(error);
+                }
+            }
+            Err(error) => run_error = Some(error),
+        }
     }
 
     if run_error.is_none() {
-        let session = lock(&state).session.clone();
         if let Some(initial_message) = initial_message {
-            let prompt_options = PromptOptions {
-                images: Some(initial_images),
-                ..PromptOptions::default()
-            };
-            match prompt_or_signal(
-                &mut signal_receiver,
-                Box::pin(session.prompt(initial_message, Some(prompt_options))),
-            )
-            .await
-            {
-                PromptOutcome::Done(result) => {
-                    if let Err(error) = result {
-                        run_error = Some(error);
+            match handle.current_session().await {
+                Ok(session) => {
+                    let prompt_options = PromptOptions {
+                        images: Some(initial_images),
+                        ..PromptOptions::default()
+                    };
+                    match prompt_or_signal(
+                        &mut signal_receiver,
+                        Box::pin(session.prompt(initial_message, Some(prompt_options))),
+                    )
+                    .await
+                    {
+                        PromptOutcome::Done(result) => {
+                            if let Err(error) = result {
+                                run_error = Some(error);
+                            }
+                        }
+                        PromptOutcome::Signal(code) => signal_code = Some(code),
                     }
                 }
-                PromptOutcome::Signal(code) => signal_code = Some(code),
+                Err(error) => run_error = Some(error),
             }
         }
 
         if run_error.is_none() && signal_code.is_none() {
             for message in messages {
+                let session = match handle.current_session().await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        run_error = Some(error);
+                        break;
+                    }
+                };
                 match prompt_or_signal(
                     &mut signal_receiver,
                     Box::pin(session.prompt(message, None)),
@@ -172,6 +183,7 @@ where
                     PromptOutcome::Done(result) => {
                         if let Err(error) = result {
                             run_error = Some(error);
+                            break;
                         }
                     }
                     PromptOutcome::Signal(code) => {
@@ -184,19 +196,23 @@ where
     }
 
     if run_error.is_none() && signal_code.is_none() && mode == PrintModeKind::Text {
-        let session = lock(&state).session.clone();
-        let messages = session.agent().state().messages.clone();
-        if let Some(last) = messages.last()
-            && let Some(output) = text_mode_output(last)
-        {
-            match output {
-                Ok(lines) => {
-                    for line in lines {
-                        write_raw_stdout(&format!("{line}\n"));
+        match handle.current_session().await {
+            Ok(session) => {
+                let messages = session.agent().state().messages.clone();
+                if let Some(last) = messages.last()
+                    && let Some(output) = text_mode_output(last)
+                {
+                    match output {
+                        Ok(lines) => {
+                            for line in lines {
+                                write_raw_stdout(&format!("{line}\n"));
+                            }
+                        }
+                        Err(error) => run_error = Some(error),
                     }
                 }
-                Err(error) => run_error = Some(error),
             }
+            Err(error) => run_error = Some(error),
         }
     }
 
@@ -216,11 +232,11 @@ where
             unsubscribe();
         }
     }
-    runtime.dispose().await;
+    handle.dispose().await;
     flush_raw_stdout().await;
 
     if let Some(code) = signal_code {
-        std::process::exit(code);
+        return code;
     }
     run_error.map_or(0, |error| {
         report_error(&error);
@@ -252,8 +268,9 @@ where
 /// `session`.
 async fn rebind<S>(
     session: &Arc<AgentSession<S>>,
+    handle: &SessionCommandHandle<S>,
     mode: PrintModeKind,
-    state: &Arc<Mutex<Subscriptions<S>>>,
+    state: &Arc<Mutex<Subscriptions>>,
 ) -> Result<(), String>
 where
     S: SettingsStorageKind,
@@ -266,6 +283,7 @@ where
     session
         .bind_extensions(ExtensionBindings {
             mode: Some(extension_mode),
+            command_context_actions_factory: Some(handle.command_context_factory(session)),
             on_error: Some(Arc::new(|error| {
                 report_error(&format!(
                     "Extension error ({}): {}",
@@ -278,7 +296,6 @@ where
 
     let (unsubscribe, unsubscribe_backpressure) = {
         let mut subscriptions = lock(state);
-        subscriptions.session = Arc::clone(session);
         (
             subscriptions.unsubscribe.take(),
             subscriptions.unsubscribe_backpressure.take(),

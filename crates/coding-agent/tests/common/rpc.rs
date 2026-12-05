@@ -133,26 +133,25 @@ impl RpcHarness {
         } else {
             SessionManager::in_memory(Some(&fixture.cwd), None, None).expect("session manager")
         };
-        let mut runtime: AgentSessionRuntime<InMemorySettingsStorage> =
-            create_agent_session_runtime(
-                factory,
-                CreateAgentSessionRuntimeOptions {
-                    cwd: fixture.cwd.clone(),
-                    agent_dir: fixture.agent_dir.clone(),
-                    session_manager,
-                    session_start_event: None,
-                    project_trust_context: None,
-                },
-            )
-            .await
-            .expect("runtime");
+        let runtime: AgentSessionRuntime<InMemorySettingsStorage> = create_agent_session_runtime(
+            factory,
+            CreateAgentSessionRuntimeOptions {
+                cwd: fixture.cwd.clone(),
+                agent_dir: fixture.agent_dir.clone(),
+                session_manager,
+                session_start_event: None,
+                project_trust_context: None,
+            },
+        )
+        .await
+        .expect("runtime");
 
         // The mode takes over stdout at entry; install the capture after the
         // takeover so the mode's own takeover is the idempotent no-op.
         take_over_stdout();
         let captured = CapturedStdout::new();
         let (lines, receiver) = mpsc::unbounded_channel();
-        let task = tokio::spawn(async move { run_rpc_mode(&mut runtime, receiver).await });
+        let task = tokio::spawn(async move { run_rpc_mode(runtime, receiver).await });
         Self {
             lines,
             captured,
