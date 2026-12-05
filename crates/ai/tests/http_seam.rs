@@ -1065,3 +1065,384 @@ async fn reqwest_rejects_a_pre_cancelled_token_without_sending() {
         .expect_err("pre-cancelled request rejects");
     assert_eq!(error, HttpError::Aborted);
 }
+
+fn direct_reqwest_client(idle_timeout_ms: Option<u64>) -> pi_ai::http::ReqwestHttpClient {
+    pi_ai::http::ReqwestHttpClient::with_config(&pi_ai::http::HttpDispatcherConfig {
+        settings_proxy: None,
+        idle_timeout_ms,
+        proxy_env: Some(BTreeMap::new()),
+    })
+    .expect("direct reqwest client builds")
+}
+
+/// A loopback HTTP server whose response headers and second body chunk each
+/// sleep for configurable durations before flushing, then closes cleanly.
+async fn spawn_staged_http_server(
+    header_delay: std::time::Duration,
+    body_pause: std::time::Duration,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind staged server");
+    let address = listener.local_addr().expect("staged addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut scratch = [0_u8; 4096];
+                let _ = socket.read(&mut scratch).await;
+                if !header_delay.is_zero() {
+                    tokio::time::sleep(header_delay).await;
+                }
+                let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n";
+                if socket.write_all(head).await.is_err() || socket.flush().await.is_err() {
+                    return;
+                }
+                if !body_pause.is_zero() {
+                    tokio::time::sleep(body_pause).await;
+                }
+                let _ = socket.write_all(b"2\r\ncd\r\n0\r\n\r\n").await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{address}/staged")
+}
+
+/// A loopback HTTP server sending `chunks` chunks separated by `step_delay`.
+async fn spawn_drip_http_server(chunks: usize, step_delay: std::time::Duration) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind drip server");
+    let address = listener.local_addr().expect("drip addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut scratch = [0_u8; 4096];
+                let _ = socket.read(&mut scratch).await;
+                let head =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if socket.write_all(head).await.is_err() {
+                    return;
+                }
+                for index in 0..chunks {
+                    if index > 0 {
+                        tokio::time::sleep(step_delay).await;
+                    }
+                    if socket.write_all(b"2\r\nok\r\n").await.is_err()
+                        || socket.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{address}/drip")
+}
+
+#[tokio::test]
+async fn transport_options_read_idle_decorator_stamps_only_inherit_requests() {
+    let mock = MockHttpClient::new();
+    mock.on(|_| true).respond(MockResponse::status(200));
+
+    let scoped = TransportOptions {
+        http_client: Some(Arc::new(mock.clone())),
+        read_idle_timeout: HttpReadIdleTimeout::from_ms(300),
+        ..TransportOptions::default()
+    };
+    let client = scoped.client();
+
+    client
+        .execute(request("https://upstream.test/inherit"))
+        .await
+        .expect("inherit stamped");
+    let mut explicit_disabled = request("https://upstream.test/disabled");
+    explicit_disabled.read_idle_timeout = HttpReadIdleTimeout::Disabled;
+    client
+        .execute(explicit_disabled)
+        .await
+        .expect("disabled preserved");
+    let mut explicit_after = request("https://upstream.test/after");
+    explicit_after.read_idle_timeout = HttpReadIdleTimeout::from_ms(900);
+    client
+        .execute(explicit_after)
+        .await
+        .expect("after preserved");
+
+    let disabled_scope = TransportOptions {
+        http_client: Some(Arc::new(mock.clone())),
+        read_idle_timeout: HttpReadIdleTimeout::Disabled,
+        ..TransportOptions::default()
+    };
+    disabled_scope
+        .client()
+        .execute(request("https://upstream.test/scope-disabled"))
+        .await
+        .expect("scope disabled stamped");
+
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(
+        recorded[0].read_idle_timeout,
+        HttpReadIdleTimeout::from_ms(300)
+    );
+    assert_eq!(recorded[1].read_idle_timeout, HttpReadIdleTimeout::Disabled);
+    assert_eq!(
+        recorded[2].read_idle_timeout,
+        HttpReadIdleTimeout::from_ms(900)
+    );
+    assert_eq!(recorded[3].read_idle_timeout, HttpReadIdleTimeout::Disabled);
+}
+
+async fn execute_body_text(
+    client: &pi_ai::http::ReqwestHttpClient,
+    url: &str,
+    policy: HttpReadIdleTimeout,
+) -> Result<String, HttpError> {
+    let mut req = request(url);
+    req.read_idle_timeout = policy;
+    let resp = client.execute(req).await?;
+    pi_ai::http::client::read_body_text(resp.body).await
+}
+
+#[tokio::test]
+async fn reqwest_read_idle_enforces_stalled_headers_and_body_and_honors_per_request_overrides() {
+    use std::time::Duration;
+
+    let slow_headers_url =
+        spawn_staged_http_server(Duration::from_millis(320), Duration::ZERO).await;
+    let slow_body_url = spawn_staged_http_server(Duration::ZERO, Duration::from_millis(320)).await;
+
+    let short_ambient = direct_reqwest_client(Some(120));
+    let no_ambient = direct_reqwest_client(None);
+
+    // Stalled headers & body fail under short ambient Inherit, but succeed under Disabled and longer After.
+    for url in [&slow_headers_url, &slow_body_url] {
+        assert_eq!(
+            execute_body_text(&short_ambient, url, HttpReadIdleTimeout::Inherit)
+                .await
+                .expect_err("short ambient read-idle must expire"),
+            HttpError::Timeout
+        );
+        for policy in [
+            HttpReadIdleTimeout::Disabled,
+            HttpReadIdleTimeout::from_ms(800),
+        ] {
+            assert_eq!(
+                execute_body_text(&short_ambient, url, policy)
+                    .await
+                    .expect("scoped override outlives shorter ambient"),
+                "abcd"
+            );
+        }
+        assert_eq!(
+            execute_body_text(&no_ambient, url, HttpReadIdleTimeout::from_ms(120))
+                .await
+                .expect_err("scoped read-idle expires when ambient is disabled"),
+            HttpError::Timeout
+        );
+    }
+
+    // Confirm stalled body actually delivered chunk 1 before expiring on chunk 2.
+    let mut body = short_ambient
+        .execute(request(&slow_body_url))
+        .await
+        .expect("headers arrive")
+        .body;
+    assert_eq!(
+        body.next_chunk().await.expect("first chunk"),
+        Some(Bytes::from_static(b"ab"))
+    );
+    assert_eq!(
+        body.next_chunk()
+            .await
+            .expect_err("chunk 2 read-idle expires"),
+        HttpError::Timeout
+    );
+}
+
+#[tokio::test]
+async fn reqwest_total_deadline_fires_during_healthy_drip_regardless_of_read_idle() {
+    use std::time::Duration;
+
+    let drip_url = spawn_drip_http_server(10, Duration::from_millis(55)).await;
+    let client = direct_reqwest_client(Some(250));
+
+    // Healthy drip outlives the read-idle threshold when no total deadline is set.
+    let mut idle_only = request(&drip_url);
+    idle_only.read_idle_timeout = HttpReadIdleTimeout::from_ms(250);
+    let ok_resp = client.execute(idle_only).await.expect("drip starts");
+    assert_eq!(
+        pi_ai::http::client::read_body_text(ok_resp.body)
+            .await
+            .expect("healthy drip completes"),
+        "ok".repeat(10)
+    );
+
+    // Explicit total deadline still fires during healthy drip with Disabled or longer read-idle.
+    for policy in [
+        HttpReadIdleTimeout::Disabled,
+        HttpReadIdleTimeout::from_ms(5_000),
+    ] {
+        let mut req = request(&drip_url);
+        req.timeout_ms = Some(180);
+        req.read_idle_timeout = policy;
+        let outcome = match client.execute(req).await {
+            Ok(resp) => pi_ai::http::client::read_body_text(resp.body).await,
+            Err(error) => Err(error),
+        };
+        assert_eq!(
+            outcome.expect_err("total deadline must expire during healthy drip"),
+            HttpError::Timeout
+        );
+    }
+}
+
+#[tokio::test]
+async fn reqwest_abort_has_priority_over_read_idle_and_body_stream_fuses_on_terminal_outcomes() {
+    use std::time::Duration;
+
+    let slow_headers_url = spawn_staged_http_server(Duration::from_secs(2), Duration::ZERO).await;
+    let slow_body_url = spawn_staged_http_server(Duration::ZERO, Duration::from_secs(2)).await;
+    let fast_url = spawn_staged_http_server(Duration::ZERO, Duration::ZERO).await;
+    let client = direct_reqwest_client(None);
+
+    // Pre-cancelled token beats a tiny read-idle limit.
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let mut pre_req = request(&slow_headers_url);
+    pre_req.read_idle_timeout =
+        HttpReadIdleTimeout::After(std::num::NonZeroU64::new(1).expect("non-zero"));
+    pre_req.signal = pre_cancelled;
+    assert_eq!(
+        client
+            .execute(pre_req)
+            .await
+            .expect_err("pre-cancelled aborts"),
+        HttpError::Aborted
+    );
+
+    // Mid-flight cancel during header wait returns Aborted.
+    let header_token = CancellationToken::new();
+    let mut header_req = request(&slow_headers_url);
+    header_req.read_idle_timeout = HttpReadIdleTimeout::from_ms(5_000);
+    header_req.signal = header_token.clone();
+    let header_task = tokio::spawn({
+        let client = client.clone();
+        async move { client.execute(header_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    header_token.cancel();
+    assert_eq!(
+        header_task
+            .await
+            .expect("join")
+            .expect_err("header cancel aborts"),
+        HttpError::Aborted
+    );
+
+    // Body abort fuses to Ok(None) on subsequent polls.
+    let body_token = CancellationToken::new();
+    let mut abort_body_req = request(&slow_body_url);
+    abort_body_req.read_idle_timeout = HttpReadIdleTimeout::from_ms(5_000);
+    abort_body_req.signal = body_token.clone();
+    let mut abort_body = client.execute(abort_body_req).await.expect("headers").body;
+    assert_eq!(
+        abort_body.next_chunk().await.expect("chunk 1"),
+        Some(Bytes::from_static(b"ab"))
+    );
+    body_token.cancel();
+    assert_eq!(
+        abort_body.next_chunk().await.expect_err("body aborts"),
+        HttpError::Aborted
+    );
+    assert_eq!(
+        abort_body.next_chunk().await.expect("fused after abort"),
+        None
+    );
+
+    // Body timeout fuses to Ok(None) on subsequent polls.
+    let mut timeout_body_req = request(&slow_body_url);
+    timeout_body_req.read_idle_timeout = HttpReadIdleTimeout::from_ms(100);
+    let mut timeout_body = client
+        .execute(timeout_body_req)
+        .await
+        .expect("headers")
+        .body;
+    assert_eq!(
+        timeout_body.next_chunk().await.expect("chunk 1"),
+        Some(Bytes::from_static(b"ab"))
+    );
+    assert_eq!(
+        timeout_body
+            .next_chunk()
+            .await
+            .expect_err("body read-idle expires"),
+        HttpError::Timeout
+    );
+    assert_eq!(
+        timeout_body
+            .next_chunk()
+            .await
+            .expect("fused after timeout"),
+        None
+    );
+
+    // Normal EOF fuses to Ok(None) even if the token cancels afterward.
+    let eof_token = CancellationToken::new();
+    let mut eof_req = request(&fast_url);
+    eof_req.signal = eof_token.clone();
+    let mut eof_body = client.execute(eof_req).await.expect("fast").body;
+    while eof_body.next_chunk().await.expect("chunk").is_some() {}
+    eof_token.cancel();
+    assert_eq!(eof_body.next_chunk().await.expect("fused after EOF"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reqwest_body_abort_wins_when_cancel_and_read_idle_expire_together() {
+    use std::time::Duration;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let _ = socket.read(&mut [0_u8; 4096]).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n")
+            .await;
+        let _ = socket.flush().await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+
+    let token = CancellationToken::new();
+    let mut req = request(&format!("http://{address}/stall"));
+    req.read_idle_timeout = HttpReadIdleTimeout::from_ms(100);
+    req.signal = token.clone();
+    let client = direct_reqwest_client(None);
+    let mut body = client.execute(req).await.expect("headers").body;
+    assert_eq!(
+        body.next_chunk().await.expect("chunk 1"),
+        Some(Bytes::from_static(b"ab"))
+    );
+
+    // Arm the body idle timer, advance past expiry, and cancel before polling again.
+    let mut next_fut = Box::pin(body.next_chunk());
+    tokio::select! {
+        biased;
+        result = &mut next_fut => panic!("expected pending body read, got {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+    }
+    tokio::time::advance(Duration::from_millis(200)).await;
+    token.cancel();
+    assert_eq!(
+        next_fut
+            .await
+            .expect_err("abort must win over co-expired read-idle timer"),
+        HttpError::Aborted
+    );
+    assert_eq!(body.next_chunk().await.expect("fused after abort"), None);
+}

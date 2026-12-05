@@ -594,3 +594,94 @@ async fn no_proxy_cidr_bypasses_proxy_for_ipv4_and_ipv6_with_separate_counters()
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
     assert_eq!(v4_origin_hits.load(Ordering::SeqCst), 1);
 }
+
+async fn spawn_keep_alive_server(pause: Duration) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind keep-alive server");
+    let addr = listener.local_addr().expect("keep-alive local addr");
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let http_requests = Arc::new(AtomicUsize::new(0));
+    let accepts = Arc::clone(&tcp_accepts);
+    let requests = Arc::clone(&http_requests);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            accepts.fetch_add(1, Ordering::SeqCst);
+            let requests = Arc::clone(&requests);
+            tokio::spawn(async move {
+                loop {
+                    let Some(headers) = read_http_headers(&mut socket).await else {
+                        return;
+                    };
+                    if headers.is_empty() {
+                        return;
+                    }
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    if headers.starts_with("GET /pause ") {
+                        tokio::time::sleep(pause).await;
+                    }
+                    let response =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                    if socket.write_all(response).await.is_err() || socket.flush().await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), tcp_accepts, http_requests)
+}
+
+#[tokio::test]
+async fn default_http_client_reuses_one_keep_alive_pool_across_read_idle_policies_and_ambient_updates()
+ {
+    use pi_ai::http::HttpReadIdleTimeout;
+
+    let _lock = DEFAULT_CLIENT_LOCK.lock().await;
+    let _restore = RestoreDefaultHttp::capture();
+
+    configure_default_http_client(HttpDispatcherConfig {
+        settings_proxy: None,
+        idle_timeout_ms: Some(150),
+        proxy_env: Some(BTreeMap::new()),
+    })
+    .expect("configure direct loopback default client");
+
+    let (base_url, tcp_accepts, http_requests) =
+        spawn_keep_alive_server(Duration::from_millis(220)).await;
+    let client = default_http_client();
+
+    let send = |path: &str, policy: HttpReadIdleTimeout| {
+        let client = Arc::clone(&client);
+        let mut req = get_request(format!("{base_url}{path}"), None);
+        req.read_idle_timeout = policy;
+        async move {
+            let response = client.execute(req).await.expect("keep-alive request");
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                pi_ai::http::client::read_body_text(response.body)
+                    .await
+                    .expect("keep-alive body"),
+                "ok"
+            );
+        }
+    };
+
+    // 1-3: Inherit (150ms ambient), Disabled override, and longer After(500) override share pool.
+    send("/fast", HttpReadIdleTimeout::Inherit).await;
+    send("/pause", HttpReadIdleTimeout::Disabled).await;
+    send("/pause", HttpReadIdleTimeout::from_ms(500)).await;
+
+    // 4-5: Idle-only ambient updates reuse the same reqwest connection pool without rebuilding.
+    configure_http_dispatcher(Some(600)).expect("raise ambient idle timeout");
+    send("/pause", HttpReadIdleTimeout::Inherit).await;
+    configure_http_dispatcher(Some(0)).expect("disable ambient idle timeout");
+    send("/pause", HttpReadIdleTimeout::Inherit).await;
+
+    assert_eq!(http_requests.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        1,
+        "one keep-alive connection pool must be reused across policies and idle-only ambient updates"
+    );
+}

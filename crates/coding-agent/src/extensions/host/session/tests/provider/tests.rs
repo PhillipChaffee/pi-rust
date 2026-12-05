@@ -68,9 +68,16 @@ async fn provider_failures_end_the_stream_with_an_error() {
     );
 }
 
-#[tokio::test]
-async fn provider_streams_forward_distinct_timeout_options_on_the_wire() {
-    let (mut session, mut child, _errors) = provider_session().await;
+async fn dispatch_wire_provider_options(
+    session: &mut HostSession<DuplexStream>,
+    child: &mut Link<DuplexStream>,
+    cases: &[(
+        pi_ai::http::HttpReadIdleTimeout,
+        Option<u64>,
+        Option<u64>,
+        serde_json::Value,
+    )],
+) {
     let registration = session
         .take_provider_registrations()
         .pop()
@@ -83,41 +90,86 @@ async fn provider_streams_forward_distinct_timeout_options_on_the_wire() {
             .expect("the proxy is bound"),
     );
     let model = support::demo_model();
-    let options = pi_ai::types::SimpleStreamOptions {
-        timeout_ms: Some(9_000),
-        websocket_connect_timeout_ms: Some(1_500),
-        websocket_idle_timeout_ms: Some(4_500),
-        ..pi_ai::types::SimpleStreamOptions::default()
-    };
-    let stream = stream_simple(&model, &pi_ai::types::Context::default(), Some(&options));
-    let Some(Frame::CallProvider { call, request, .. }) = child.read_frame().await.expect("call")
-    else {
-        panic!("the host sends a call provider");
-    };
-    assert_eq!(request["options"]["timeoutMs"], serde_json::json!(9_000));
-    assert_eq!(
-        request["options"]["websocketConnectTimeoutMs"],
-        serde_json::json!(1_500)
-    );
-    assert_eq!(
-        request["options"]["websocketIdleTimeoutMs"],
-        serde_json::json!(4_500)
-    );
-    let message = assistant_message(&model);
-    child
-        .write_frame(&Frame::StreamEvent {
-            call,
-            event: serde_json::to_value(AssistantMessageEvent::Done {
-                reason: StopReason::Stop,
-                message,
+    for &(policy, timeout_ms, ws_idle_ms, ref expected_wire) in cases {
+        let mut options = pi_ai::types::SimpleStreamOptions {
+            timeout_ms,
+            websocket_connect_timeout_ms: Some(1_500),
+            websocket_idle_timeout_ms: ws_idle_ms,
+            ..pi_ai::types::SimpleStreamOptions::default()
+        };
+        options.transport_options.read_idle_timeout = policy;
+        let stream = stream_simple(&model, &pi_ai::types::Context::default(), Some(&options));
+        let Some(Frame::CallProvider { call, request, .. }) =
+            child.read_frame().await.expect("call")
+        else {
+            panic!("the host sends a call provider");
+        };
+        assert_eq!(&request["options"]["httpIdleTimeoutMs"], expected_wire);
+        assert_eq!(
+            request["options"]["timeoutMs"],
+            serde_json::json!(timeout_ms)
+        );
+        assert_eq!(
+            request["options"]["websocketConnectTimeoutMs"],
+            serde_json::json!(1_500)
+        );
+        assert_eq!(
+            request["options"]["websocketIdleTimeoutMs"],
+            serde_json::json!(ws_idle_ms)
+        );
+        child
+            .write_frame(&Frame::StreamEvent {
+                call,
+                event: serde_json::to_value(AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: assistant_message(&model),
+                })
+                .expect("event"),
             })
-            .expect("event"),
-        })
-        .await
-        .expect("stream event");
-    child
-        .write_frame(&Frame::StreamEnd { call })
-        .await
-        .expect("stream end");
-    let _ = stream.result().await;
+            .await
+            .expect("stream event");
+        child
+            .write_frame(&Frame::StreamEnd { call })
+            .await
+            .expect("stream end");
+        let _ = stream.result().await;
+    }
+}
+
+#[tokio::test]
+async fn provider_streams_forward_distinct_timeout_options_on_the_wire() {
+    use pi_ai::http::HttpReadIdleTimeout;
+
+    let (mut session, mut child, _errors) = provider_session().await;
+    dispatch_wire_provider_options(
+        &mut session,
+        &mut child,
+        &[
+            (
+                HttpReadIdleTimeout::Inherit,
+                Some(9_000),
+                Some(4_500),
+                serde_json::Value::Null,
+            ),
+            (
+                HttpReadIdleTimeout::from_ms(2_250),
+                None,
+                Some(4_500),
+                serde_json::json!(2_250),
+            ),
+            (
+                HttpReadIdleTimeout::Disabled,
+                Some(9_000),
+                Some(4_500),
+                serde_json::json!(0),
+            ),
+            (
+                HttpReadIdleTimeout::Inherit,
+                Some(3_000),
+                None,
+                serde_json::Value::Null,
+            ),
+        ],
+    )
+    .await;
 }
