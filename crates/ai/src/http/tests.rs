@@ -161,3 +161,35 @@ fn lazy_http_state_installs_and_reconfigures_client_pair_atomically() {
         &updated_no_redirect
     ));
 }
+
+#[test]
+fn no_proxy_matcher_handles_ipv4_ipv6_cidrs_ports_and_malformed_entries() {
+    use super::reqwest_client::is_no_proxy_match;
+
+    assert!(is_no_proxy_match("127.0.0.1", 8080, "127.0.0.0/8"));
+    assert!(is_no_proxy_match("127.255.0.1", 80, "127.0.0.0/8"));
+    assert!(!is_no_proxy_match("10.0.0.1", 80, "127.0.0.0/8"));
+    assert!(is_no_proxy_match("192.168.1.42", 443, "0.0.0.0/0"));
+    assert!(!is_no_proxy_match("::1", 443, "0.0.0.0/0"));
+    assert!(is_no_proxy_match("127.0.0.1", 8080, "127.0.0.0/8:8080"));
+    assert!(!is_no_proxy_match("127.0.0.1", 9090, "127.0.0.0/8:8080"));
+
+    assert!(is_no_proxy_match("[::1]", 8080, "::1/128"));
+    assert!(is_no_proxy_match("[::1]", 8080, "[::1]/128"));
+    assert!(is_no_proxy_match("[::1]", 8080, "[::1]"));
+    assert!(is_no_proxy_match("[::1]", 8080, "0:0:0:0:0:0:0:1"));
+    assert!(is_no_proxy_match("[fe80::42]", 443, "fe80::/10"));
+    assert!(!is_no_proxy_match("[fe00::1]", 443, "fe80::/10"));
+    assert!(is_no_proxy_match("[fd00::1]", 443, "::/0"));
+    assert!(!is_no_proxy_match("127.0.0.1", 443, "::/0"));
+
+    assert!(!is_no_proxy_match("127.0.0.1", 80, "127.0.0.0/33"));
+    assert!(!is_no_proxy_match("[::1]", 80, "::1/129"));
+    assert!(!is_no_proxy_match("[::1]", 80, "[::1]bad"));
+    assert!(!is_no_proxy_match("[::1]", 80, "[::1]:badport"));
+    assert!(is_no_proxy_match(
+        "api.example.com",
+        443,
+        "*.example.com, 10.0.0.0/8"
+    ));
+}
