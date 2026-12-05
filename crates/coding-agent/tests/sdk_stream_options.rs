@@ -1551,55 +1551,66 @@ async fn sdk_anthropic_stream_keeps_missing_auth_guard_and_injected_client_auth_
     ]))
     .await;
     let stream_fn = session.agent().stream_function().expect("stream fn");
-    // Resolve built-in `anthropic` via ANTHROPIC_AUTH_TOKEN (api_key=None) and
-    // suppress Authorization so dispatch reaches anthropic_messages::assert_request_auth.
-    let base_options = || SimpleStreamOptions {
-        env: Some(std::collections::BTreeMap::from([(
-            "ANTHROPIC_AUTH_TOKEN".to_owned(),
-            "sdk-token".to_owned(),
-        )])),
-        headers: Some(std::collections::BTreeMap::from([(
-            "Authorization".to_owned(),
-            None,
-        )])),
-        ..SimpleStreamOptions::default()
-    };
+    let auth_env = Some(std::collections::BTreeMap::from([(
+        "ANTHROPIC_AUTH_TOKEN".to_owned(),
+        "sdk-token".to_owned(),
+    )]));
 
     // 1. Default client (http_client=None) with SDK-scoped read_idle_timeout still rejects missing auth.
-    let no_auth_result = stream_fn(&model, &codex_user_context(), Some(&base_options()))
-        .result()
-        .await;
+    let no_auth_result = stream_fn(
+        &model,
+        &codex_user_context(),
+        Some(&SimpleStreamOptions {
+            env: auth_env.clone(),
+            headers: Some(std::collections::BTreeMap::from([(
+                "Authorization".to_owned(),
+                None,
+            )])),
+            ..SimpleStreamOptions::default()
+        }),
+    )
+    .result()
+    .await;
     assert_eq!(no_auth_result.stop_reason, StopReason::Error);
     assert_eq!(
         no_auth_result.error_message.as_deref(),
         Some("No API key for provider: anthropic")
     );
 
-    // 2. Caller-injected custom client bypasses Anthropic auth guard and still receives SDK policy.
+    // 2. Caller-injected custom client through SDK stream_simple receives auth headers and SDK policy.
     let mock = MockHttpClient::new();
-    mock.on(|request| request.url.contains("/v1/messages"))
-        .respond(sse_response(
-            200,
-            &[
-                (
-                    "message_start",
-                    r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sdk-auth-check","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}"#,
-                ),
-                (
-                    "message_delta",
-                    r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#,
-                ),
-                ("message_stop", r#"{"type":"message_stop"}"#),
-            ],
-        ));
-    let mut injected_options = base_options();
-    injected_options.transport_options = TransportOptions {
-        http_client: Some(Arc::new(mock.clone())),
-        ..TransportOptions::default()
+    let mount_done = |mock: &MockHttpClient| {
+        mock.on(|request| request.url.contains("/v1/messages"))
+            .respond(sse_response(
+                200,
+                &[
+                    (
+                        "message_start",
+                        r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sdk-auth-check","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                    ),
+                    (
+                        "message_delta",
+                        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#,
+                    ),
+                    ("message_stop", r#"{"type":"message_stop"}"#),
+                ],
+            ));
     };
-    let injected_result = stream_fn(&model, &codex_user_context(), Some(&injected_options))
-        .result()
-        .await;
+    mount_done(&mock);
+    let injected_result = stream_fn(
+        &model,
+        &codex_user_context(),
+        Some(&SimpleStreamOptions {
+            env: auth_env,
+            transport_options: TransportOptions {
+                http_client: Some(Arc::new(mock.clone())),
+                ..TransportOptions::default()
+            },
+            ..SimpleStreamOptions::default()
+        }),
+    )
+    .result()
+    .await;
     assert_eq!(
         injected_result.stop_reason,
         StopReason::Stop,
@@ -1611,5 +1622,8 @@ async fn sdk_anthropic_stream_keeps_missing_auth_guard_and_injected_client_auth_
         recorded[0].read_idle_timeout,
         HttpReadIdleTimeout::from_ms(350)
     );
+    assert!(recorded[0].headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("authorization") && value == "Bearer sdk-token"
+    }));
     session.dispose();
 }
