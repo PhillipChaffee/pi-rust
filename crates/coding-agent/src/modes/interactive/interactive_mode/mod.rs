@@ -319,6 +319,8 @@ pub(crate) enum FrameCommand {
     SetTheme(String),
     PreviewTheme(String),
     SetTuiMode(TuiMode),
+    ShowStatus(String),
+    ShowError(String),
     RebuildChat,
     RefreshAutocomplete,
     SwitchSession(String),

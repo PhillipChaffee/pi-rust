@@ -427,7 +427,16 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Apply the settings that change while the frame runs.
     pub fn apply_runtime_settings(&self) {
-        let (padding, visible, hide_thinking, output_pad, cursor, clear, capability) = {
+        let (
+            padding,
+            visible,
+            hide_thinking,
+            output_pad,
+            cursor,
+            clear,
+            capability,
+            idle_timeout_ms,
+        ) = {
             let settings = self.settings();
             let settings = settings
                 .lock()
@@ -440,9 +449,15 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 settings.get_show_hardware_cursor(),
                 settings.get_clear_on_shrink(),
                 settings.get_terminal_capability_overrides(),
+                settings.get_http_idle_timeout_ms(),
             )
         };
         pi_tui::terminal_image::set_capability_overrides(capability);
+        if let Err(error) = idle_timeout_ms.and_then(|timeout_ms| {
+            crate::http_dispatcher::configure_http_dispatcher(Some(timeout_ms))
+        }) {
+            self.show_error(&error);
+        }
         self.default_editor.set_padding_x(padding);
         self.default_editor.set_autocomplete_max_visible(visible);
         self.editor().set_padding_x(padding);

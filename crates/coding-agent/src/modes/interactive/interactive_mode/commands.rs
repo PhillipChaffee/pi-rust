@@ -1664,7 +1664,10 @@ impl<S: SettingsStorageKind> Clone for SettingsBridge<S> {
 }
 
 impl<S: SettingsStorageKind> SettingsBridge<S> {
-    fn with(&self, update: impl FnOnce(&mut crate::settings_manager::SettingsManager<S>)) {
+    fn with<R>(
+        &self,
+        update: impl FnOnce(&mut crate::settings_manager::SettingsManager<S>) -> R,
+    ) -> R {
         let manager = self
             .slot
             .lock()
@@ -1673,8 +1676,25 @@ impl<S: SettingsStorageKind> SettingsBridge<S> {
         let mut manager = manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        update(&mut manager);
+        update(&mut manager)
     }
+}
+
+fn apply_http_idle_timeout_change<S: SettingsStorageKind>(
+    bridge: &SettingsBridge<S>,
+    timeout: i64,
+) -> Result<String, String> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "HTTP idle timeouts are millisecond durations well within f64's exact integer range"
+    )]
+    let timeout_f64 = timeout as f64;
+    bridge.with(|settings| settings.set_http_idle_timeout_ms(timeout_f64))?;
+    crate::http_dispatcher::configure_http_dispatcher(Some(timeout))?;
+    Ok(format!(
+        "HTTP idle timeout: {}",
+        crate::http_dispatcher::format_http_idle_timeout_ms(timeout)
+    ))
 }
 
 impl<S: SettingsStorageKind> InteractiveMode<S> {
@@ -1742,14 +1762,13 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             }),
             on_http_idle_timeout_ms_change: Rc::new({
                 let bridge = bridge.clone();
+                let commands = commands.clone();
                 move |timeout| {
-                    bridge.with(|settings| {
-                        settings
-                            .set_http_idle_timeout_ms(f64::from(
-                                i32::try_from(timeout).unwrap_or_default(),
-                            ))
-                            .ok();
-                    });
+                    let command = match apply_http_idle_timeout_change(&bridge, timeout) {
+                        Ok(status) => FrameCommand::ShowStatus(status),
+                        Err(error) => FrameCommand::ShowError(error),
+                    };
+                    let _ = commands.send(command);
                 }
             }),
             on_model_thinking_level_change: Rc::new({

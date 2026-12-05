@@ -175,6 +175,22 @@ async fn apply_runtime_settings_rebinds_every_surface() {
     guard(&settings).set_clear_on_shrink(true);
     harness.frame.apply_runtime_settings();
     assert!(harness.frame.tui().get_clear_on_shrink());
+
+    let previous_http = pi_ai::http::default_http_config();
+    let invalid_settings =
+        Settings::from_iter([("httpIdleTimeoutMs".to_owned(), serde_json::json!("bogus"))]);
+    let bad_harness = Harness::new(HarnessOptions {
+        settings: invalid_settings,
+        ..HarnessOptions::default()
+    })
+    .await;
+    bad_harness.frame.apply_runtime_settings();
+    assert!(
+        bad_harness
+            .chat_text()
+            .contains("Invalid httpIdleTimeoutMs")
+    );
+    let _ = pi_ai::http::configure_default_http_client(previous_http);
 }
 
 fn guard<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
