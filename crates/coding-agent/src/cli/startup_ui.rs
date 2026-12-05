@@ -322,6 +322,16 @@ fn pump_startup_result<T>(ui: &Tui, result: &RefCell<Option<T>>) -> T {
     }
 }
 
+pub(crate) struct StartupTerminalGuard<'a>(pub(crate) &'a Tui);
+
+impl Drop for StartupTerminalGuard<'_> {
+    fn drop(&mut self) {
+        if !self.0.is_stopped() {
+            self.0.stop(TuiStopOptions::default());
+        }
+    }
+}
+
 /// Show a string-option selector and return the chosen value, upstream's
 /// `showStartupSelector`.
 pub async fn show_startup_selector<S, T>(
@@ -348,6 +358,7 @@ where
     S: SettingsStorage,
     T: 'static,
 {
+    let _terminal = StartupTerminalGuard(ui);
     let (result, finish) = startup_finisher::<Option<T>>(ui);
     let labels = options.iter().map(|(label, _)| label.clone()).collect();
     let entries = Rc::new(RefCell::new(Some(options)));
@@ -461,6 +472,7 @@ pub fn show_startup_input_with<S: SettingsStorage>(
     title: &str,
     placeholder: Option<&str>,
 ) -> Option<String> {
+    let _terminal = StartupTerminalGuard(ui);
     let (result, finish) = startup_finisher::<Option<String>>(ui);
     let on_submit: ExtensionInputSubmit = Rc::new({
         let finish = Rc::clone(&finish);

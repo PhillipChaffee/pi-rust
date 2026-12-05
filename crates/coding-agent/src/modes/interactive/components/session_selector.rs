@@ -561,6 +561,8 @@ pub struct SessionList {
     pub on_select: RefCell<Option<SessionPathCallback>>,
     /// Escape or the cancel binding.
     pub on_cancel: RefCell<Option<SessionListAction>>,
+    /// Host exit callback. No key invokes it at upstream pin `60e7e76`.
+    pub on_exit: RefCell<Option<SessionListAction>>,
     /// Tab switches between the current folder and all sessions.
     pub on_toggle_scope: RefCell<Option<SessionListAction>>,
     /// Sort mode cycles threaded, recent, relevance.
@@ -612,6 +614,7 @@ impl SessionList {
             parser: KeyParser::new(),
             on_select: RefCell::new(None),
             on_cancel: RefCell::new(None),
+            on_exit: RefCell::new(None),
             on_toggle_scope: RefCell::new(None),
             on_toggle_sort: RefCell::new(None),
             on_toggle_name_filter: RefCell::new(None),
@@ -1039,6 +1042,7 @@ pub struct SessionSelectorComponent {
     scope: Cell<SessionScope>,
     sort_mode: Cell<SortMode>,
     name_filter: Cell<NameFilter>,
+    current_loading: Cell<bool>,
     all_loading: Cell<bool>,
     mode: Cell<Mode>,
     rename_target: RefCell<Option<String>>,
@@ -1096,6 +1100,7 @@ impl SessionSelectorComponent {
             scope: Cell::new(SessionScope::Current),
             sort_mode: Cell::new(sort_mode),
             name_filter: Cell::new(name_filter),
+            current_loading: Cell::new(false),
             all_loading: Cell::new(false),
             mode: Cell::new(Mode::List),
             rename_target: RefCell::new(None),
@@ -1199,10 +1204,27 @@ impl SessionSelectorComponent {
 }
 
 impl SessionSelectorComponent {
+    pub(crate) const fn scope(&self) -> SessionScope {
+        self.scope.get()
+    }
+
+    pub(crate) fn begin_load(&self, scope: SessionScope) {
+        match scope {
+            SessionScope::Current => self.current_loading.set(true),
+            SessionScope::All => self.all_loading.set(true),
+        }
+        if self.scope.get() == scope {
+            self.header.set_loading(true);
+            (self.request_render)();
+        }
+    }
+
     /// Replaces the current-folder snapshot, typically after a host refresh.
     pub fn set_current_sessions(&self, sessions: Vec<SessionInfo>) {
+        self.current_loading.set(false);
         self.current_sessions.replace(sessions.clone());
         if self.scope.get() == SessionScope::Current {
+            self.header.set_loading(false);
             self.session_list.set_sessions(sessions, false);
             (self.request_render)();
         }
@@ -1222,13 +1244,12 @@ impl SessionSelectorComponent {
         }
     }
 
-    /// Reports a failed load for `scope`; the status line names the failure
-    /// and a late answer for another scope is dropped. An initial
-    /// current-folder failure also clears the list through
-    /// [`SessionSelectorComponent::set_current_sessions`].
+    /// Ends loading for `scope` and retains its session list. The failure
+    /// appears in the status line only when that scope is visible.
     pub fn set_load_error(&self, scope: SessionScope, message: &str) {
-        if scope == SessionScope::All {
-            self.all_loading.set(false);
+        match scope {
+            SessionScope::Current => self.current_loading.set(false),
+            SessionScope::All => self.all_loading.set(false),
         }
         if self.scope.get() != scope {
             return;
@@ -1277,7 +1298,7 @@ impl SessionSelectorComponent {
             SessionScope::All => {
                 self.scope.set(SessionScope::Current);
                 self.header.scope.set(SessionScope::Current);
-                self.header.set_loading(false);
+                self.header.set_loading(self.current_loading.get());
                 self.session_list
                     .set_sessions(self.current_sessions.borrow().clone(), false);
                 (self.request_render)();
