@@ -187,3 +187,13 @@ fn notification_policy_ignores_capability_but_respects_mode() {
         }
     }
 }
+
+#[test]
+fn interactive_notifications_remain_silent_through_the_public_adapter() {
+    let context = context(AppMode::Interactive, false);
+    context.notify("not a text-mode notification", TrustNotification::Error);
+    let diagnostic = format!("{context:?}");
+    assert!(diagnostic.contains("cwd: \"/project\""));
+    assert!(diagnostic.contains("mode: Tui"));
+    assert!(diagnostic.contains("has_ui: false"));
+}

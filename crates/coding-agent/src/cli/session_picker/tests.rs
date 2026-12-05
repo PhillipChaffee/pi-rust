@@ -203,6 +203,67 @@ async fn returning_to_pending_current_discovery_keeps_loading_visible() {
 }
 
 #[tokio::test]
+async fn deleting_a_session_reloads_only_the_visible_scope() {
+    let _lock = LOCK.lock().await;
+    for all_scope in [false, true] {
+        let dir = tempfile::tempdir().expect("session directory");
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "").expect("session fixture");
+        let calls = Rc::new(Cell::new(0));
+        let discovery: SessionsLoader = Rc::new({
+            let calls = Rc::clone(&calls);
+            let path = path.clone();
+            move |progress| {
+                calls.set(calls.get() + 1);
+                let sessions = if path.exists() {
+                    vec![session(&path.to_string_lossy())]
+                } else {
+                    Vec::new()
+                };
+                Box::pin(async move {
+                    progress(1, 1);
+                    Ok(sessions)
+                })
+            }
+        });
+        let unused_calls = Rc::new(Cell::new(0));
+        let (current, all, keys) = if all_scope {
+            (
+                loader("/current", &unused_calls),
+                discovery,
+                vec!["\t", "\x04", "\r", "\x1b"],
+            )
+        } else {
+            (
+                discovery,
+                loader("/all", &unused_calls),
+                vec!["\x04", "\r", "\x1b"],
+            )
+        };
+        let (result, stops, _) = run(&keys, current, all).await;
+        assert_eq!(result, PickerOutcome::Cancelled);
+        assert!(!path.exists());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(unused_calls.get(), usize::from(all_scope));
+        assert_eq!(stops, 1);
+    }
+}
+
+#[tokio::test]
+async fn picker_diagnostics_report_the_visible_scope() {
+    let _lock = LOCK.lock().await;
+    let fixture = fixture(&[]);
+    let picker = Picker::new(&fixture.ui);
+    assert!(format!("{:?}", picker.selector).contains("scope: Current"));
+    let list = picker.selector.get_session_list();
+    let diagnostic = format!("{list:?}");
+    assert!(diagnostic.contains("all_sessions: 0"));
+    assert!(diagnostic.contains("sort_mode: Threaded"));
+    list.handle_input("\t");
+    assert!(format!("{:?}", picker.selector).contains("scope: All"));
+}
+
+#[tokio::test]
 async fn loader_errors_leave_picker_available_for_cancel() {
     let _lock = LOCK.lock().await;
     let failed: SessionsLoader =
