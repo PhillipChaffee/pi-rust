@@ -225,7 +225,8 @@ jobs:
         with:
           version: 2.0.0
           backend: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'github' || 'local' }}
-          cache-generation: pi-doc-v1
+          cache-key: mbx-doc-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: mbx-doc-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
           save-on-pull-request: "true"
           raise-dirty-page-limits: "false"
       # The doc-quality lints are rustdoc's and fire under no other step.
