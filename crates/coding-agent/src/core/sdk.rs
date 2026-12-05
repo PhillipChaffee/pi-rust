@@ -682,12 +682,9 @@ fn build_stream_fn<S: SettingsStorageKind>(
               -> AssistantMessageEventStream {
             let http_idle_timeout_ms =
                 crate::core::agent_session::lock(&settings).get_http_idle_timeout_ms();
-            let http_idle_timeout_ms = match http_idle_timeout_ms {
-                Ok(value) => value,
-                Err(message) => {
-                    return pi_ai::api::wire_common::setup_error_stream(model, &message);
-                }
-            };
+            if let Err(message) = http_idle_timeout_ms {
+                return pi_ai::api::wire_common::setup_error_stream(model, &message);
+            }
             let websocket_connect_timeout_ms =
                 crate::core::agent_session::lock(&settings).get_websocket_connect_timeout_ms();
             let websocket_connect_timeout_ms = match websocket_connect_timeout_ms {
@@ -698,27 +695,15 @@ fn build_stream_fn<S: SettingsStorageKind>(
             };
             let provider_retry =
                 crate::core::agent_session::lock(&settings).get_provider_retry_settings();
-            // SDKs treat timeout=0 as an immediate timeout, not "no timeout".
-            let effective_timeout_ms = if http_idle_timeout_ms == 0 {
-                2_147_483_647
-            } else {
-                http_idle_timeout_ms
-            };
 
+            // `httpIdleTimeoutMs` governs read inactivity on the reqwest HTTP
+            // dispatcher (`read_timeout`), whereas `owned.timeout_ms` maps to
+            // reqwest's whole-response total deadline; only explicit request or
+            // `retry.provider.timeoutMs` deadlines set `owned.timeout_ms`.
             let mut owned = options.cloned().unwrap_or_default();
-            owned.timeout_ms = Some(
-                options
-                    .and_then(|options| options.timeout_ms)
-                    .or_else(|| non_negative_u64(provider_retry.timeout_ms.unwrap_or(-1)))
-                    .unwrap_or_else(|| {
-                        #[expect(
-                            clippy::cast_sign_loss,
-                            reason = "effective_timeout_ms is non-negative by construction"
-                        )]
-                        let timeout = effective_timeout_ms.max(0) as u64;
-                        timeout
-                    }),
-            );
+            owned.timeout_ms = options
+                .and_then(|options| options.timeout_ms)
+                .or_else(|| non_negative_u64(provider_retry.timeout_ms.unwrap_or(-1)));
             owned.websocket_connect_timeout_ms = options
                 .and_then(|options| options.websocket_connect_timeout_ms)
                 .or_else(|| websocket_connect_timeout_ms.and_then(non_negative_u64))

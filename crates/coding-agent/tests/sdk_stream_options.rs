@@ -259,22 +259,39 @@ struct Capture {
 }
 
 #[tokio::test]
-async fn forwards_http_idle_timeout_as_timeout() {
-    let options = capture_stream_options(
+async fn http_idle_timeout_leaves_request_deadline_unset_while_provider_retry_timeout_forwards() {
+    let idle_only = capture_stream_options(
         Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(1234))]),
         None,
         Vec::new(),
     )
     .await;
-    let capture = options;
-    assert_eq!(capture.options.expect("captured").timeout_ms, Some(1234));
-    capture.session.dispose();
+    assert_eq!(idle_only.options.expect("captured").timeout_ms, None);
+    idle_only.session.dispose();
+
+    let explicit_deadline = capture_stream_options(
+        Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(1234)),
+            ("retry".to_owned(), json!({"provider": {"timeoutMs": 5678}})),
+        ]),
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        explicit_deadline.options.expect("captured").timeout_ms,
+        Some(5678)
+    );
+    explicit_deadline.session.dispose();
 }
 
 #[tokio::test]
 async fn request_timeout_overrides_the_setting() {
     let options = capture_stream_options(
-        Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(1234))]),
+        Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(1234)),
+            ("retry".to_owned(), json!({"provider": {"timeoutMs": 5678}})),
+        ]),
         Some(SimpleStreamOptions {
             timeout_ms: Some(0),
             ..SimpleStreamOptions::default()
