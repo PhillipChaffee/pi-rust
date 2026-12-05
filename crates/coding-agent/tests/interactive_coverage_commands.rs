@@ -36,6 +36,10 @@ use pi_tui::tui::TuiMode;
     reason = "the callback bag is driven as one scenario so the settings snapshot reads together"
 )]
 async fn settings_callbacks_write_every_setting_and_send_every_command() {
+    let _http_lock = LIVE_HTTP_SETTINGS_LOCK.lock().await;
+    let _restore_http = RestoreDefaultHttpConfig {
+        previous: pi_ai::http::default_http_config(),
+    };
     let harness = common::interactive::harness_with(HarnessOptions::default()).await;
     let callbacks = harness.frame.settings_callbacks();
     let settings = harness.frame.session().settings_manager();

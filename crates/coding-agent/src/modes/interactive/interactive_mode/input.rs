@@ -539,6 +539,8 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             FrameCommand::SetTheme(name) => self.apply_theme_setting(&name),
             FrameCommand::PreviewTheme(name) => self.theme_controller.preview(&name),
             FrameCommand::SetTuiMode(mode) => self.apply_tui_mode(mode),
+            FrameCommand::ShowStatus(message) => self.show_status(&message),
+            FrameCommand::ShowError(message) => self.show_error(&message),
             FrameCommand::RebuildChat => self.rebuild_chat_from_messages(),
             FrameCommand::RefreshAutocomplete => self.setup_autocomplete_provider(),
             FrameCommand::NotifyTrustSaved { trusted } => self.show_status(&format!(
