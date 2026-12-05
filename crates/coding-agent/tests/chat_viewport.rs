@@ -41,7 +41,10 @@ fn defaults_the_transcript_scrollbar_to_auto_and_accepts_overrides() {
 
 #[test]
 fn transcript_is_the_follow_end_scroll_view() {
-    let viewport = create_chat_viewport(options());
+    let options = options();
+    assert!(format!("{options:?}").contains("ChatViewportOptions"));
+    let viewport = create_chat_viewport(options);
+    assert!(format!("{viewport:?}").contains("ChatViewport"));
 
     assert!(viewport.transcript.is_following_end());
     assert_eq!(viewport.transcript.scrollbar(), ScrollViewScrollbar::Auto);

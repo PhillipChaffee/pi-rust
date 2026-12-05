@@ -34,7 +34,10 @@ fn options(mode: TuiMode, terminal: &RecordingTerminal) -> InteractiveTuiOptions
 fn both_renderer_branches_expose_their_handles() {
     pi_coding_agent::modes::interactive::theme::theme::init_theme(Some("dark"), false);
     let regular_terminal = RecordingTerminal::new(80, 24);
-    let regular = create_interactive_tui(options(TuiMode::Regular, &regular_terminal));
+    let regular_options = options(TuiMode::Regular, &regular_terminal);
+    assert!(format!("{regular_options:?}").contains("Regular"));
+    let regular = create_interactive_tui(regular_options);
+    assert!(format!("{regular:?}").contains("InteractiveTui"));
     assert!(regular.main_screen().is_some());
     assert!(regular.viewport().is_none());
     assert_eq!(regular.tui().mode(), TuiMode::Regular);
@@ -59,6 +62,7 @@ fn reference_delegates_every_method_across_a_repoint() {
         &RecordingTerminal::new(80, 24),
     ));
     let reference = create_interactive_tui_reference(first.tui());
+    assert!(format!("{reference:?}").contains("Regular"));
     assert_eq!(reference.mode(), TuiMode::Regular);
     assert!(!reference.is_viewport_tui());
 
@@ -78,6 +82,7 @@ fn reference_delegates_every_method_across_a_repoint() {
     reference.clear();
 
     reference.repoint(second.tui());
+    assert!(format!("{reference:?}").contains("Fullscreen"));
     assert_eq!(reference.mode(), TuiMode::Fullscreen);
     assert!(reference.is_viewport_tui());
     let replacement: Rc<dyn Component> = Rc::new(Text::with_padding("replacement", 0, 0));

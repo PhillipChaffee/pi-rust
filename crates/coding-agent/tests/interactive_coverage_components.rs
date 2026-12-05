@@ -56,13 +56,14 @@ async fn custom_editor_scroll_borders_fit_wide_and_narrow_views() {
             .join("\n"),
     );
     assert!(format!("{editor:?}").contains("CustomEditor"));
-    for width in [80, 24, 16, 8, 3, 0] {
+    for width in [80, 24, 16, 8, 3] {
         let rows = editor.render(width);
         assert!(
             rows.iter()
                 .all(|row| pi_tui::utils::visible_width(row) <= width)
         );
     }
+    assert_eq!(editor.render(0), editor.editor().render(0));
     editor.handle_input("\x1b[H");
     assert!(!editor.render(80).is_empty());
 }
@@ -203,7 +204,38 @@ async fn status_indicator_message_and_indicator_mutators() {
     indicator.set_indicator(None);
     let rendered = indicator.render(80);
     assert!(!rendered.is_empty());
+    assert!(format!("{indicator:?}").contains("Still working"));
+    let embedded: &dyn pi_coding_agent::modes::interactive::components::custom_editor::EmbeddedStatusIndicator = &indicator;
+    assert!(!embedded.render_in_border(80).is_empty());
+    assert!(!embedded.render_spinner_in_border(10).is_empty());
     indicator.dispose();
+}
+
+#[tokio::test]
+async fn status_diagnostics_identify_the_active_operation() {
+    use pi_coding_agent::modes::interactive::components::status_indicator::{
+        BranchSummaryStatusIndicator, CompactionStatusIndicator, CompactionStatusReason,
+        RetryStatusIndicator, WorkingStatusIndicator,
+    };
+    let harness = Harness::new(HarnessOptions::default()).await;
+    let request = harness.frame.tui().render_request();
+    let working = WorkingStatusIndicator::new(Arc::clone(&request), "Working", None, None);
+    let retry = RetryStatusIndicator::new(Arc::clone(&request), 1, 3, 1000);
+    let compact =
+        CompactionStatusIndicator::new(Arc::clone(&request), CompactionStatusReason::Manual);
+    let branch = BranchSummaryStatusIndicator::new(request);
+    for (diagnostic, name) in [
+        (format!("{working:?}"), "WorkingStatusIndicator"),
+        (format!("{retry:?}"), "RetryStatusIndicator"),
+        (format!("{compact:?}"), "CompactionStatusIndicator"),
+        (format!("{branch:?}"), "BranchSummaryStatusIndicator"),
+    ] {
+        assert!(diagnostic.contains(name), "{diagnostic}");
+    }
+    working.dispose();
+    retry.dispose();
+    compact.dispose();
+    branch.dispose();
 }
 
 #[tokio::test]

@@ -279,6 +279,7 @@ async fn initialized_submit_and_control_keys_reach_the_frame() {
     harness.frame.editor().set_text("typed during startup");
     harness.send_input("\r");
     harness.frame.drain_commands().await;
+    harness.frame.drain_events();
     assert!(
         harness.chat_text().contains("typed during startup"),
         "{}",
