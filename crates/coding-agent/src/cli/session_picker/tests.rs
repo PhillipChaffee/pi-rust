@@ -254,13 +254,13 @@ async fn picker_diagnostics_report_the_visible_scope() {
     let _lock = LOCK.lock().await;
     let fixture = fixture(&[]);
     let picker = Picker::new(&fixture.ui);
-    assert!(format!("{:?}", picker.selector).contains("scope: Current"));
+    assert!(format!("{:?}", picker.selector).contains("scope: Cell { value: Current }"));
     let list = picker.selector.get_session_list();
     let diagnostic = format!("{list:?}");
     assert!(diagnostic.contains("all_sessions: 0"));
-    assert!(diagnostic.contains("sort_mode: Threaded"));
+    assert!(diagnostic.contains("sort_mode: Cell { value: Threaded }"));
     list.handle_input("\t");
-    assert!(format!("{:?}", picker.selector).contains("scope: All"));
+    assert!(format!("{:?}", picker.selector).contains("scope: Cell { value: All }"));
 }
 
 #[tokio::test]
