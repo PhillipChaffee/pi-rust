@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
@@ -5,7 +6,19 @@ use futures_util::future::LocalBoxFuture;
 use pi_ai::types::BoxedFuture;
 
 use super::startup_ui::{show_startup_input, show_startup_selector};
-use crate::project_trust::AppMode;
+use crate::extensions::events::ExtensionEvent;
+use crate::extensions::reasons::ExtensionMode;
+use crate::extensions::results::ProjectTrustDecision;
+use crate::extensions::runner::emit_project_trust_event;
+use crate::extensions::runtime::{ContextActions, Extension, HandlerContext};
+use crate::model_registry::ModelRegistry;
+use crate::model_runtime::{CreateModelRuntimeOptions, ModelRuntime};
+use crate::models_store::InMemoryCodingAgentModelsStore;
+use crate::project_trust::{
+    AppMode, ExtensionTrustEvent, ExtensionTrustGate, ExtensionTrustOutcome, ExtensionTrustResult,
+};
+use crate::resource_loader::ExtensionLoadResult;
+use crate::session_manager::SessionManager;
 use crate::settings_manager::{SettingsManager, SettingsStorage};
 use crate::trust_manager::ProjectTrustSelector;
 
@@ -191,6 +204,154 @@ impl ProjectTrustSelector for ProjectTrustContext {
             .await
             .ok()
             .flatten()
+        })
+    }
+}
+
+/// Adapter implementing [`ExtensionTrustGate`] over the pre-trust extensions
+/// loaded before project trust resolves.
+pub struct LoadedExtensionTrustGate {
+    extensions: Vec<Arc<Extension>>,
+    cwd: String,
+    mode: ExtensionMode,
+    ui: Option<Arc<dyn Any + Send + Sync>>,
+    model_runtime: Option<ModelRuntime>,
+}
+
+impl std::fmt::Debug for LoadedExtensionTrustGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedExtensionTrustGate")
+            .field("extensions", &self.extensions.len())
+            .field("cwd", &self.cwd)
+            .field("mode", &self.mode)
+            .field("has_ui", &self.ui.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LoadedExtensionTrustGate {
+    /// Build a pre-trust gate over the loaded extensions and startup trust
+    /// context.
+    #[must_use]
+    pub fn new(
+        extensions_result: &ExtensionLoadResult,
+        trust_context: &Arc<ProjectTrustContext>,
+        model_runtime: Option<ModelRuntime>,
+    ) -> Self {
+        let extensions = extensions_result
+            .extensions
+            .iter()
+            .filter_map(|entry| entry.record.clone())
+            .collect();
+        let mode = match trust_context.mode {
+            ProjectTrustMode::Tui => ExtensionMode::Tui,
+            ProjectTrustMode::Print => ExtensionMode::Print,
+            ProjectTrustMode::Json => ExtensionMode::Json,
+            ProjectTrustMode::Rpc => ExtensionMode::Rpc,
+        };
+        let ui = trust_context.has_ui.then(|| {
+            let cloned = Arc::clone(trust_context);
+            let handle: Arc<dyn Any + Send + Sync> = cloned;
+            handle
+        });
+        Self {
+            extensions,
+            cwd: trust_context.cwd.clone(),
+            mode,
+            ui,
+            model_runtime,
+        }
+    }
+
+    fn has_project_trust_handlers(&self) -> bool {
+        self.extensions.iter().any(|extension| {
+            extension
+                .handlers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get("project_trust")
+                .is_some_and(|handlers| !handlers.is_empty())
+        })
+    }
+}
+
+impl ExtensionTrustGate for LoadedExtensionTrustGate {
+    fn emit_project_trust<'a>(
+        &'a self,
+        event: &'a ExtensionTrustEvent,
+    ) -> BoxedFuture<'a, ExtensionTrustResult> {
+        Box::pin(async move {
+            if !self.has_project_trust_handlers() {
+                return (None, Vec::new());
+            }
+            let model_runtime = if let Some(runtime) = &self.model_runtime {
+                runtime.clone()
+            } else {
+                let Ok(runtime) = ModelRuntime::create(CreateModelRuntimeOptions {
+                    credentials: Some(Arc::new(crate::auth_storage::AuthStorage::<
+                        crate::auth_storage::InMemoryAuthStorageBackend,
+                    >::in_memory(
+                        &serde_json::Map::new()
+                    ))),
+                    models_path: Some(None),
+                    models_store: Some(Arc::new(InMemoryCodingAgentModelsStore::default())),
+                    allow_model_network: false,
+                    refresh_on_create: Some(false),
+                    offline: true,
+                    ..CreateModelRuntimeOptions::default()
+                })
+                .await
+                else {
+                    return (None, Vec::new());
+                };
+                runtime
+            };
+            let session_manager = SessionManager::in_memory(Some(&self.cwd), None, None)
+                .unwrap_or_else(|_| {
+                    SessionManager::in_memory(None, None, None).unwrap_or_else(|_| {
+                        #[expect(
+                            clippy::panic,
+                            reason = "in-memory SessionManager without an explicit id is infallible"
+                        )]
+                        {
+                            panic!("in-memory session manager construction cannot fail")
+                        }
+                    })
+                });
+            let context = HandlerContext::new(
+                self.cwd.clone(),
+                self.mode,
+                self.ui.clone(),
+                session_manager,
+                ModelRegistry::new(model_runtime),
+                Arc::new(|| Ok(())),
+                Arc::new(ContextActions::default()),
+            );
+            let outcome = emit_project_trust_event(
+                &self.extensions,
+                ExtensionEvent::ProjectTrust {
+                    cwd: event.cwd.clone(),
+                },
+                context,
+            )
+            .await;
+            let mapped_result = outcome.result.and_then(|result| match result.trusted {
+                Some(ProjectTrustDecision::Yes) => Some(ExtensionTrustOutcome {
+                    trusted_is_yes: true,
+                    remember: result.remember.unwrap_or(false),
+                }),
+                Some(ProjectTrustDecision::No) => Some(ExtensionTrustOutcome {
+                    trusted_is_yes: false,
+                    remember: result.remember.unwrap_or(false),
+                }),
+                Some(ProjectTrustDecision::Undecided) | None => None,
+            });
+            let errors = outcome
+                .errors
+                .into_iter()
+                .map(|error| (error.extension_path, error.error))
+                .collect();
+            (mapped_result, errors)
         })
     }
 }

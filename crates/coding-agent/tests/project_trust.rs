@@ -162,7 +162,7 @@ async fn resolve_with(
     ui: &dyn ProjectTrustSelector,
     default_trust: Option<DefaultProjectTrust>,
     override_trust: Option<bool>,
-    on_extension_error: Option<&dyn Fn(&str)>,
+    on_extension_error: Option<&(dyn Fn(&str) + Sync)>,
 ) -> bool {
     resolve_project_trusted(ResolveProjectTrustedOptions {
         cwd: &fixture.cwd,

@@ -20,7 +20,7 @@
 //!   `--approve`/`--no-approve` override; the interactive prompt and the
 //!   `project_trust` extension handlers ride the interactive slices.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -28,18 +28,26 @@ use tokio_util::sync::CancellationToken;
 
 use pi_tui::components::{ColorFn, Markdown as MarkdownComponent, MarkdownTheme};
 
+use crate::cli::config_selector::{ConfigSelectorOptions, select_config};
+use crate::cli::project_trust::{LoadedExtensionTrustGate, create_project_trust_context};
 use crate::config::{
     APP_NAME, EnvLookup, InstallMethod, PACKAGE_NAME, SelfUpdateCommand, SelfUpdatePackageTarget,
     VERSION, current_exe_path, detect_install_method_with, get_agent_dir_with,
     get_package_dir_with, get_self_update_command_with,
     get_self_update_unavailable_instruction_with,
 };
+use crate::extensions::api::InlineExtension;
 use crate::file_lock::{LockError, acquire_once, lock_dir_for};
 use crate::model_runtime::{CreateModelRuntimeOptions, ModelRuntime};
+use crate::modes::interactive::components::config_selector::{
+    ConfigWriteScope, ScopedResolvedPaths,
+};
 use crate::package_manager::{
     CommandRunner, ConfiguredPackage, DefaultPackageManager, MAX_TARBALL_BYTES,
     PackageManagerError, PackageManagerOptions, ResolvedPaths, SourceScope,
 };
+use crate::project_trust::{AppMode, ResolveProjectTrustedOptions, resolve_project_trusted};
+use crate::resource_loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
 use crate::settings_manager::{
     FileSettingsStorage, SettingsManager, SettingsManagerCreateOptions, SettingsStorage,
 };
@@ -965,43 +973,126 @@ pub struct PackageCommandRuntime<S: SettingsStorage> {
     /// The child-process runner the package manager rides; the default
     /// spawns real processes.
     pub command_runner: Option<Arc<dyn CommandRunner>>,
+    /// Inline extension factories forwarded to pre-trust project-trust checks,
+    /// upstream's `runtimeOptions.extensionFactories`.
+    pub extension_factories: Vec<InlineExtension>,
 }
 
 /// The shareable environment handle, the factory the runtimes carry.
 pub type EnvLookupProvider = Arc<dyn Fn() -> EnvLookup + Send + Sync>;
 
-/// The project-trust state a command runs with, upstream's
-/// `resolveProjectTrusted` at its command-mode slice: the override when
-/// given, else the saved trust decision, else the settings' default —
-/// except `update`, which reads saved trust only (upstream's
-/// `useSavedProjectTrustOnly` branch). The interactive prompt and the
-/// `project_trust` extension handlers ride the interactive slices; an
-/// unresolved trust reads untrusted.
-fn resolve_saved_project_trust<S: SettingsStorage>(
-    settings: &SettingsManager<S>,
-    cwd: &str,
-    agent_dir: &Path,
+fn command_app_mode() -> AppMode {
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        AppMode::Interactive
+    } else {
+        AppMode::Print
+    }
+}
+
+struct CommandTrustRequest<'a> {
+    global_settings: &'a crate::settings_manager::Settings,
+    default_project_trust: crate::settings_manager::DefaultProjectTrust,
+    cwd: &'a str,
+    agent_dir: &'a Path,
     project_trust_override: Option<bool>,
     use_saved_only: bool,
-) -> bool {
+    env: &'a EnvLookupProvider,
+    extension_factories: Vec<InlineExtension>,
+}
+
+/// Resolve project trust for a package or config command, upstream's
+/// `createCommandSettingsManager`.
+///
+/// `update` checks saved trust only (`use_saved_only`). Other commands load
+/// pre-trust extensions (including inline factories), consult `project_trust`
+/// handlers, then saved trust, default posture, and the interactive selector
+/// when a TTY is available.
+async fn resolve_command_project_trust(request: CommandTrustRequest<'_>) -> (bool, Vec<String>) {
+    let CommandTrustRequest {
+        global_settings,
+        default_project_trust,
+        cwd,
+        agent_dir,
+        project_trust_override,
+        use_saved_only,
+        env,
+        extension_factories,
+    } = request;
     if let Some(trusted) = project_trust_override {
-        return trusted;
+        return (trusted, Vec::new());
     }
     if !crate::trust_manager::has_trust_requiring_project_resources(cwd) {
-        // A project carrying nothing trust-requiring is trusted outright,
-        // upstream's early return.
-        return true;
+        return (true, Vec::new());
     }
     let trust_store = ProjectTrustStore::new(&agent_dir.to_string_lossy());
-    match trust_store.get(cwd).ok().flatten() {
-        Some(trusted) => trusted,
-        None if use_saved_only => false,
-        None => match settings.get_default_project_trust() {
-            crate::settings_manager::DefaultProjectTrust::Always => true,
-            crate::settings_manager::DefaultProjectTrust::Ask
-            | crate::settings_manager::DefaultProjectTrust::Never => false,
-        },
+    if use_saved_only {
+        let trusted = trust_store.get(cwd).ok().flatten().unwrap_or(false);
+        return (trusted, Vec::new());
     }
+
+    let warnings = Mutex::new(Vec::<String>::new());
+    let untrusted_loader_settings = SettingsManager::in_memory(
+        global_settings,
+        SettingsManagerCreateOptions {
+            project_trusted: Some(false),
+        },
+    );
+    let mut loader = DefaultResourceLoader::new(
+        DefaultResourceLoaderOptions {
+            cwd: cwd.to_owned(),
+            agent_dir: agent_dir.to_string_lossy().into_owned(),
+            extension_factories,
+            env: Some((env)()),
+            ..DefaultResourceLoaderOptions::default()
+        },
+        untrusted_loader_settings,
+    );
+    let extensions_result = loader.load_project_trust_extensions().await;
+    for error in &extensions_result.errors {
+        warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!(
+                "Failed to load extension \"{}\": {}",
+                error.path, error.error
+            ));
+    }
+
+    let app_mode = command_app_mode();
+    let untrusted_ctx_settings = Arc::new(SettingsManager::in_memory(
+        global_settings,
+        SettingsManagerCreateOptions {
+            project_trusted: Some(false),
+        },
+    ));
+    let trust_context = Arc::new(create_project_trust_context(
+        cwd.to_owned(),
+        app_mode,
+        untrusted_ctx_settings,
+        app_mode == AppMode::Interactive,
+    ));
+    let gate = LoadedExtensionTrustGate::new(&extensions_result, &trust_context, None);
+    let report_error = |message: &str| {
+        warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(message.to_owned());
+    };
+    let trusted = resolve_project_trusted(ResolveProjectTrustedOptions {
+        cwd,
+        trust_store: &trust_store,
+        trust_override: project_trust_override,
+        default_project_trust: Some(default_project_trust),
+        extension_gate: Some(&gate),
+        project_trust_context: trust_context.as_ref(),
+        on_extension_error: Some(&report_error),
+    })
+    .await
+    .unwrap_or(false);
+    let warnings = warnings
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (trusted, warnings)
 }
 
 /// Handle a package command, upstream's `handlePackageCommand`.
@@ -1096,22 +1187,33 @@ pub async fn handle_package_command<S: SettingsStorage + 'static>(
 
     let settings = Arc::clone(&runtime.settings);
     {
-        let saved_trust = {
+        let (global_settings, default_trust) = {
             let manager = settings
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            resolve_saved_project_trust(
-                &manager,
-                &cwd,
-                &agent_dir,
-                options.project_trust_override,
-                options.command == PackageCommand::Update,
+            (
+                manager.get_global_settings(),
+                manager.get_default_project_trust(),
             )
         };
+        let (project_trusted, warnings) = resolve_command_project_trust(CommandTrustRequest {
+            global_settings: &global_settings,
+            default_project_trust: default_trust,
+            cwd: &cwd,
+            agent_dir: &agent_dir,
+            project_trust_override: options.project_trust_override,
+            use_saved_only: options.command == PackageCommand::Update,
+            env: &runtime.env,
+            extension_factories: runtime.extension_factories,
+        })
+        .await;
+        for warning in warnings {
+            let _ = writeln!(err, "Warning: {warning}");
+        }
         settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_project_trusted(saved_trust);
+            .set_project_trusted(project_trusted);
     }
     {
         let mut manager = settings
@@ -1324,18 +1426,53 @@ fn print_cargo_self_update_hint(err: &mut dyn Write) {
     );
 }
 
-/// Handle the `config` command, upstream's `handleConfigCommand` up to the
-/// selector.
+/// Injectable selector callback for `pi config` tests; production defaults to
+/// [`select_config`].
+pub type ConfigSelectorHook = Box<dyn FnOnce(ConfigSelectorOptions<FileSettingsStorage>)>;
+
+/// Runtime inputs for [`handle_config_command`].
+pub struct ConfigCommandOptions {
+    /// Working directory; defaults to the current process directory.
+    pub cwd: Option<PathBuf>,
+    /// Environment lookup factory (carries `--offline` and `PI_CODING_AGENT_DIR`).
+    pub env: EnvLookupProvider,
+    /// Inline extension factories forwarded to pre-trust resolution.
+    pub extension_factories: Vec<InlineExtension>,
+    /// HTTP client forwarded to package path resolution.
+    pub http_client: Option<Arc<dyn pi_ai::http::HttpClient>>,
+    /// Command runner forwarded to package path resolution.
+    pub command_runner: Option<Arc<dyn CommandRunner>>,
+    /// Optional selector override; `None` opens the interactive [`select_config`] TUI.
+    pub selector: Option<ConfigSelectorHook>,
+}
+
+impl std::fmt::Debug for ConfigCommandOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigCommandOptions")
+            .field("cwd", &self.cwd)
+            .field("extension_factories", &self.extension_factories.len())
+            .field("has_selector_override", &self.selector.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Handle the `config` command, upstream's `handleConfigCommand`.
 ///
-/// `Ok((false, _))` when the arguments are not a config command. The
-/// resource-configuration TUI rides the interactive slice; this ports
-/// the grammar, the trust gate, and the resolved-path computation.
+/// `Ok((false, _))` when the arguments are not a config command. Help writes
+/// to `out` (stdout); errors and warnings write to `err` (stderr). When the
+/// command proceeds, both scopes' resources resolve with the forwarded
+/// environment and open [`select_config`] (or the injected test selector).
 ///
 /// # Errors
-/// The grammar failures and the trust gate.
-pub async fn handle_config_command<S: SettingsStorage + 'static>(
+/// Package path resolution failures.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handle_config_command keeps grammar validation, trust resolution, dual-scope path resolution, and selector handoff in one linear flow"
+)]
+pub async fn handle_config_command(
     args: &[String],
-    runtime_env: &EnvLookup,
+    options: ConfigCommandOptions,
+    out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(bool, CommandExit), PackageManagerError> {
     let Some(command) = args.first() else {
@@ -1347,7 +1484,7 @@ pub async fn handle_config_command<S: SettingsStorage + 'static>(
     let rest = &args[1..];
 
     if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
-        print_config_command_help(err);
+        print_config_command_help(out);
         return Ok((true, CommandExit::OK));
     }
 
@@ -1374,16 +1511,33 @@ pub async fn handle_config_command<S: SettingsStorage + 'static>(
         }
     }
 
-    let cwd = crate::config::process_cwd();
-    let agent_dir = get_agent_dir_with(runtime_env);
+    let cwd = options.cwd.map_or_else(crate::config::process_cwd, |path| {
+        path.to_string_lossy().into_owned()
+    });
+    let agent_dir = get_agent_dir_with(&(options.env)());
+    let agent_dir_str = agent_dir.to_string_lossy().into_owned();
     let mut manager = SettingsManager::<FileSettingsStorage>::create(
         &cwd,
-        &agent_dir.to_string_lossy(),
-        SettingsManagerCreateOptions::default(),
+        &agent_dir_str,
+        SettingsManagerCreateOptions {
+            project_trusted: Some(false),
+        },
     );
-    let saved_trust =
-        resolve_saved_project_trust(&manager, &cwd, &agent_dir, project_trust_override, false);
-    manager.set_project_trusted(saved_trust);
+    let (project_trusted, trust_warnings) = resolve_command_project_trust(CommandTrustRequest {
+        global_settings: &manager.get_global_settings(),
+        default_project_trust: manager.get_default_project_trust(),
+        cwd: &cwd,
+        agent_dir: &agent_dir,
+        project_trust_override,
+        use_saved_only: false,
+        env: &options.env,
+        extension_factories: options.extension_factories,
+    })
+    .await;
+    for warning in trust_warnings {
+        let _ = writeln!(err, "Warning: {warning}");
+    }
+    manager.set_project_trusted(project_trusted);
     if local && !manager.is_project_trusted() {
         let _ = writeln!(
             err,
@@ -1391,38 +1545,71 @@ pub async fn handle_config_command<S: SettingsStorage + 'static>(
         );
         return Ok((true, CommandExit::FAIL));
     }
+    for error in manager.drain_errors() {
+        let _ = writeln!(
+            err,
+            "Warning (config command, {} settings): {}",
+            if error.scope == crate::settings_manager::SettingsScope::Global {
+                "global"
+            } else {
+                "project"
+            },
+            error.message
+        );
+    }
+    let project_mode_available = manager.is_project_trusted();
+    let shared_manager = Arc::new(Mutex::new(manager));
+
     let global_settings_manager = SettingsManager::<FileSettingsStorage>::create(
         &cwd,
-        &agent_dir.to_string_lossy(),
-        SettingsManagerCreateOptions::default(),
+        &agent_dir_str,
+        SettingsManagerCreateOptions {
+            project_trusted: Some(false),
+        },
     );
     let global_package_manager = DefaultPackageManager::new(PackageManagerOptions {
         cwd: cwd.clone(),
-        agent_dir: agent_dir.to_string_lossy().into_owned(),
+        agent_dir: agent_dir_str.clone(),
         settings: Arc::new(Mutex::new(global_settings_manager)),
-        command_runner: None,
-        env: None,
-        http_client: None,
+        command_runner: options.command_runner.clone(),
+        env: Some((options.env)()),
+        http_client: options.http_client.clone(),
     });
     let global_resolved_paths: ResolvedPaths = global_package_manager.resolve(None).await?;
-    let project_resolved_paths = if manager.is_project_trusted() {
+    let project_resolved_paths = if project_mode_available {
         DefaultPackageManager::new(PackageManagerOptions {
             cwd: cwd.clone(),
-            agent_dir: agent_dir.to_string_lossy().into_owned(),
-            settings: Arc::new(Mutex::new(manager)),
-            command_runner: None,
-            env: None,
-            http_client: None,
+            agent_dir: agent_dir_str.clone(),
+            settings: Arc::clone(&shared_manager),
+            command_runner: options.command_runner,
+            env: Some((options.env)()),
+            http_client: options.http_client,
         })
         .resolve(None)
         .await?
     } else {
-        global_resolved_paths
+        global_resolved_paths.clone()
     };
 
-    // The resource-configuration TUI rides the interactive slice; the plan
-    // the selector would consume is the computed pair.
-    let _ = project_resolved_paths;
+    let selector_options = ConfigSelectorOptions {
+        resolved_paths: ScopedResolvedPaths {
+            global: global_resolved_paths,
+            project: project_resolved_paths,
+        },
+        settings_manager: shared_manager,
+        cwd,
+        agent_dir: agent_dir_str,
+        write_scope: if local {
+            ConfigWriteScope::Project
+        } else {
+            ConfigWriteScope::Global
+        },
+        project_mode_available,
+    };
+    match options.selector {
+        Some(open) => open(selector_options),
+        None => select_config(selector_options),
+    }
     Ok((true, CommandExit::OK))
 }
 

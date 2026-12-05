@@ -82,7 +82,7 @@ pub struct ResolveProjectTrustedOptions<'a> {
     /// The selector, upstream's `projectTrustContext`.
     pub project_trust_context: &'a dyn ProjectTrustSelector,
     /// The per-extension error sink, upstream's `onExtensionError`.
-    pub on_extension_error: Option<&'a dyn Fn(&str)>,
+    pub on_extension_error: Option<&'a (dyn Fn(&str) + Sync)>,
 }
 
 impl std::fmt::Debug for ResolveProjectTrustedOptions<'_> {

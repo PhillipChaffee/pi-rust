@@ -107,6 +107,7 @@ impl CliRig {
                 move || env_with_entries(entries.clone())
             }),
             command_runner: None,
+            extension_factories: Vec::new(),
         }
     }
 
@@ -339,15 +340,49 @@ fn remember_project_trust(rig: &CliRig, trusted: bool) {
 }
 
 /// The config-command runner: [`handle_config_command`] with the rig's
-/// injected environment and an error capture.
-async fn run_config(rig: &CliRig, args: &[&str]) -> (bool, CommandExit, String) {
-    let env = env_with_entries(rig.env_entries.clone());
+/// injected environment, captured stdout/stderr, and a recording selector hook.
+async fn run_config(
+    rig: &CliRig,
+    args: &[&str],
+) -> (bool, CommandExit, String, String, Option<bool>) {
+    let entries = rig.env_entries.clone();
+    let env: pi_coding_agent::package_manager_cli::EnvLookupProvider =
+        Arc::new(move || env_with_entries(entries.clone()));
+    let mut out = Vec::new();
     let mut err = Vec::new();
+    let selector_project_mode: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&selector_project_mode);
     let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-    let (consumed, exit) = handle_config_command::<FileSettingsStorage>(&args, &env, &mut err)
-        .await
-        .expect("config command handles");
-    (consumed, exit, String::from_utf8_lossy(&err).into_owned())
+    let (consumed, exit) = handle_config_command(
+        &args,
+        pi_coding_agent::package_manager_cli::ConfigCommandOptions {
+            cwd: Some(rig.project_dir.clone()),
+            env,
+            extension_factories: Vec::new(),
+            http_client: rig.client.clone(),
+            command_runner: None,
+            selector: Some(Box::new(move |options| {
+                *seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(options.project_mode_available);
+            })),
+        },
+        &mut out,
+        &mut err,
+    )
+    .await
+    .expect("config command handles");
+    let opened = *selector_project_mode
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (
+        consumed,
+        exit,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+        opened,
+    )
 }
 
 /// The `pi.dev/api/latest-version` route answering the given JSON body.
@@ -1549,15 +1584,19 @@ async fn treats_other_arguments_as_a_non_config_command() {
         rig.agent_dir.to_string_lossy().into_owned(),
     ));
 
-    let (consumed, exit, err) = run_config(&rig, &["other"]).await;
+    let (consumed, exit, out, err, opened) = run_config(&rig, &["other"]).await;
     assert!(!consumed);
     assert_eq!(exit, CommandExit::OK);
+    assert!(out.is_empty());
     assert!(err.is_empty());
+    assert_eq!(opened, None);
 
-    let (consumed, exit, err) = run_config(&rig, &[]).await;
+    let (consumed, exit, out, err, opened) = run_config(&rig, &[]).await;
     assert!(!consumed);
     assert_eq!(exit, CommandExit::OK);
+    assert!(out.is_empty());
     assert!(err.is_empty());
+    assert_eq!(opened, None);
 }
 
 #[tokio::test]
@@ -1568,12 +1607,14 @@ async fn prints_the_config_command_help() {
         rig.agent_dir.to_string_lossy().into_owned(),
     ));
 
-    let (consumed, exit, err) = run_config(&rig, &["config", "--help"]).await;
+    let (consumed, exit, out, err, opened) = run_config(&rig, &["config", "--help"]).await;
     assert!(consumed);
     assert_eq!(exit, CommandExit::OK);
-    assert!(err.contains("Usage:"));
-    assert!(err.contains("pi config [-l] [--approve|--no-approve]"));
-    assert!(err.contains("Press Tab in the TUI"));
+    assert!(out.contains("Usage:"));
+    assert!(out.contains("pi config [-l] [--approve|--no-approve]"));
+    assert!(out.contains("Press Tab in the TUI"));
+    assert!(err.is_empty());
+    assert_eq!(opened, None);
 }
 
 #[tokio::test]
@@ -1584,11 +1625,13 @@ async fn rejects_unknown_config_options() {
         rig.agent_dir.to_string_lossy().into_owned(),
     ));
 
-    let (consumed, exit, err) = run_config(&rig, &["config", "--nope"]).await;
+    let (consumed, exit, out, err, opened) = run_config(&rig, &["config", "--nope"]).await;
     assert!(consumed);
     assert_eq!(exit, CommandExit::FAIL);
+    assert!(out.is_empty());
     assert!(err.contains("Unknown option --nope for \"config\"."));
     assert!(err.contains("pi config [-l] [--approve|--no-approve]"));
+    assert_eq!(opened, None);
 }
 
 #[tokio::test]
@@ -1599,11 +1642,13 @@ async fn rejects_unexpected_config_arguments() {
         rig.agent_dir.to_string_lossy().into_owned(),
     ));
 
-    let (consumed, exit, err) = run_config(&rig, &["config", "extra"]).await;
+    let (consumed, exit, out, err, opened) = run_config(&rig, &["config", "extra"]).await;
     assert!(consumed);
     assert_eq!(exit, CommandExit::FAIL);
+    assert!(out.is_empty());
     assert!(err.contains("Unexpected argument extra."));
     assert!(err.contains("pi config [-l] [--approve|--no-approve]"));
+    assert_eq!(opened, None);
 }
 
 #[tokio::test]
@@ -1614,10 +1659,12 @@ async fn blocks_local_config_when_the_override_declines_trust() {
         rig.agent_dir.to_string_lossy().into_owned(),
     ));
 
-    let (consumed, exit, err) = run_config(&rig, &["config", "-l", "--no-approve"]).await;
+    let (consumed, exit, _out, err, opened) =
+        run_config(&rig, &["config", "-l", "--no-approve"]).await;
     assert!(consumed);
     assert_eq!(exit, CommandExit::FAIL);
     assert!(err.contains("Project is not trusted. Use --approve to modify local resource config."));
+    assert_eq!(opened, None);
 }
 
 #[tokio::test]
@@ -1628,10 +1675,11 @@ async fn resolves_paths_for_the_config_command_with_approve() {
         rig.agent_dir.to_string_lossy().into_owned(),
     ));
 
-    let (consumed, exit, err) = run_config(&rig, &["config", "--approve"]).await;
+    let (consumed, exit, _out, err, opened) = run_config(&rig, &["config", "--approve"]).await;
     assert!(consumed);
     assert_eq!(exit, CommandExit::OK, "stderr: {err}");
     assert!(err.is_empty());
+    assert_eq!(opened, Some(true));
 }
 
 #[tokio::test]
@@ -1642,10 +1690,11 @@ async fn resolves_paths_for_the_config_command_without_trust() {
         rig.agent_dir.to_string_lossy().into_owned(),
     ));
 
-    let (consumed, exit, err) = run_config(&rig, &["config", "--no-approve"]).await;
+    let (consumed, exit, _out, err, opened) = run_config(&rig, &["config", "--no-approve"]).await;
     assert!(consumed);
     assert_eq!(exit, CommandExit::OK, "stderr: {err}");
     assert!(err.is_empty());
+    assert_eq!(opened, Some(false));
 }
 
 // =============================================================================
