@@ -12,11 +12,19 @@ mod common;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use base64::Engine as _;
+use pi_ai::api::openai_codex_responses;
+use pi_ai::http::{
+    HttpDispatcherConfig, MockWebSocketPeer, MockWebSocketTransport, WebSocketMessage,
+    WebSocketOutbound, configure_default_http_client, default_http_config,
+};
 use pi_ai::types::Api;
 use pi_ai::types::AssistantBlock;
 use pi_ai::types::AssistantMessage;
 use pi_ai::types::AssistantMessageEvent;
+use pi_ai::types::Context;
 use pi_ai::types::Modality;
 use pi_ai::types::Model;
 use pi_ai::types::ProviderId;
@@ -24,6 +32,7 @@ use pi_ai::types::ProviderResponse;
 use pi_ai::types::SimpleStreamOptions;
 use pi_ai::types::StopReason;
 use pi_ai::types::TextContent;
+use pi_ai::types::Transport;
 use pi_ai::utils::event_stream::assistant_message_event_stream;
 use pi_coding_agent::core::agent_session::AgentSession;
 use pi_coding_agent::core::sdk::CreateAgentSessionOptions;
@@ -39,8 +48,10 @@ use pi_coding_agent::settings_manager::InMemorySettingsStorage;
 use pi_coding_agent::settings_manager::Settings;
 use pi_coding_agent::settings_manager::SettingsManager;
 use pi_coding_agent::settings_manager::SettingsManagerCreateOptions;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 fn capture_model() -> Model {
     Model {
@@ -120,10 +131,53 @@ fn header_hook() -> InlineExtension {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the fixture assembles one runtime end to end"
-)]
+async fn build_session(
+    cwd: &std::path::Path,
+    agent_dir: &std::path::Path,
+    runtime: pi_coding_agent::model_runtime::ModelRuntime,
+    model: Model,
+    settings: &Settings,
+    extensions: Vec<InlineExtension>,
+) -> Arc<AgentSession<InMemorySettingsStorage>> {
+    let settings_manager =
+        SettingsManager::in_memory(settings, SettingsManagerCreateOptions::default());
+    let mut loader = DefaultResourceLoader::new(
+        DefaultResourceLoaderOptions {
+            cwd: cwd.display().to_string(),
+            agent_dir: agent_dir.display().to_string(),
+            extension_factories: extensions,
+            ..DefaultResourceLoaderOptions::default()
+        },
+        settings_manager,
+    );
+    loader.reload(None).await;
+
+    let result = create_agent_session::<InMemorySettingsStorage>(CreateAgentSessionOptions {
+        cwd: Some(cwd.display().to_string()),
+        agent_dir: Some(agent_dir.display().to_string()),
+        model_runtime: Some(runtime),
+        model: Some(model),
+        thinking_level: None,
+        scoped_models: None,
+        no_tools: None,
+        tools: None,
+        exclude_tools: None,
+        custom_tools: None,
+        resource_loader: Some(pi_coding_agent::resource_loader::shared_resource_loader(
+            loader,
+        )),
+        session_manager: Some(
+            SessionManager::in_memory(Some(&cwd.display().to_string()), None, None)
+                .expect("session"),
+        ),
+        settings_manager: None,
+        session_start_event: None,
+    })
+    .await
+    .expect("session creates");
+    result.session
+}
+
 async fn capture_stream_options(
     settings: Settings,
     request: Option<SimpleStreamOptions>,
@@ -196,43 +250,15 @@ async fn capture_stream_options(
         )
         .expect("the provider registers");
 
-    let settings_manager =
-        SettingsManager::in_memory(&settings, SettingsManagerCreateOptions::default());
-    let mut loader = DefaultResourceLoader::new(
-        DefaultResourceLoaderOptions {
-            cwd: cwd.display().to_string(),
-            agent_dir: agent_dir.display().to_string(),
-            extension_factories: extensions,
-            ..DefaultResourceLoaderOptions::default()
-        },
-        settings_manager,
-    );
-    loader.reload(None).await;
-
-    let result = create_agent_session::<InMemorySettingsStorage>(CreateAgentSessionOptions {
-        cwd: Some(cwd.display().to_string()),
-        agent_dir: Some(agent_dir.display().to_string()),
-        model_runtime: Some(runtime),
-        model: Some(model.clone()),
-        thinking_level: None,
-        scoped_models: None,
-        no_tools: None,
-        tools: None,
-        exclude_tools: None,
-        custom_tools: None,
-        resource_loader: Some(pi_coding_agent::resource_loader::shared_resource_loader(
-            loader,
-        )),
-        session_manager: Some(
-            SessionManager::in_memory(Some(&cwd.display().to_string()), None, None)
-                .expect("session"),
-        ),
-        settings_manager: None,
-        session_start_event: None,
-    })
-    .await
-    .expect("session creates");
-    let session = result.session;
+    let session = build_session(
+        &cwd,
+        &agent_dir,
+        runtime,
+        model.clone(),
+        &settings,
+        extensions,
+    )
+    .await;
 
     let stream_fn = session.agent().stream_function().expect("stream fn");
     let stream = stream_fn(
@@ -676,4 +702,461 @@ fn block_images_leaves_plain_text_content_alone() {
         pi_ai::types::Message::User(user)
             if matches!(&user.content, pi_ai::types::UserContent::Text(text) if text == "plain")
     ));
+}
+
+static CODEX_SDK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct CodexRuntimeGuard {
+    previous_http: HttpDispatcherConfig,
+}
+
+impl CodexRuntimeGuard {
+    fn install(transport: Arc<MockWebSocketTransport>, idle_timeout_ms: Option<u64>) -> Self {
+        let previous_http = default_http_config();
+        openai_codex_responses::close_openai_codex_websocket_sessions(None);
+        openai_codex_responses::reset_openai_codex_websocket_debug_stats(None);
+        openai_codex_responses::set_websocket_transport(Some(transport));
+        configure_default_http_client(HttpDispatcherConfig {
+            settings_proxy: None,
+            idle_timeout_ms,
+            proxy_env: Some(std::collections::BTreeMap::new()),
+        })
+        .expect("configure loopback default HTTP client");
+        Self { previous_http }
+    }
+}
+
+impl Drop for CodexRuntimeGuard {
+    fn drop(&mut self) {
+        openai_codex_responses::set_websocket_transport(None);
+        openai_codex_responses::close_openai_codex_websocket_sessions(None);
+        openai_codex_responses::reset_openai_codex_websocket_debug_stats(None);
+        let _ = configure_default_http_client(self.previous_http.clone());
+    }
+}
+
+fn fake_codex_oauth_token(account_id: &str) -> String {
+    let claims =
+        json!({ "https://api.openai.com/auth": { "chatgpt_account_id": account_id } }).to_string();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(claims.as_bytes());
+    format!("hdr.{encoded}.sig")
+}
+
+fn codex_hello_events(text: &str) -> Vec<Value> {
+    let chunks: Vec<String> = text.chars().map(|ch| ch.to_string()).collect();
+    let mut events = vec![
+        json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "message",
+                "id": "msg_sdk",
+                "role": "assistant",
+                "status": "in_progress",
+                "content": [],
+            },
+        }),
+        json!({
+            "type": "response.content_part.added",
+            "part": { "type": "output_text", "text": "" },
+        }),
+    ];
+    for chunk in chunks {
+        events.push(json!({
+            "type": "response.output_text.delta",
+            "delta": chunk,
+        }));
+    }
+    events.push(json!({
+        "type": "response.output_item.done",
+        "item": {
+            "type": "message",
+            "id": "msg_sdk",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{ "type": "output_text", "text": text }],
+        },
+    }));
+    events.push(json!({
+        "type": "response.completed",
+        "response": {
+            "status": "completed",
+            "incomplete_details": Value::Null,
+            "usage": {
+                "input_tokens": 5,
+                "output_tokens": 3,
+                "total_tokens": 8,
+                "input_tokens_details": { "cached_tokens": 0 },
+            },
+        },
+    }));
+    events
+}
+
+async fn consume_http_request(socket: &mut tokio::net::TcpStream) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0_u8; 1024];
+    let header_end = loop {
+        let Ok(read) = socket.read(&mut chunk).await else {
+            return;
+        };
+        if read == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let content_length = header_text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut remaining = content_length.saturating_sub(buf.len() - header_end);
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        let Ok(read) = socket.read(&mut chunk[..to_read]).await else {
+            return;
+        };
+        if read == 0 {
+            break;
+        }
+        remaining = remaining.saturating_sub(read);
+    }
+}
+
+async fn spawn_codex_sse_drip_server(
+    text: &'static str,
+    step_delay: std::time::Duration,
+) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind codex SSE loopback");
+    let addr = listener.local_addr().expect("codex SSE local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_task = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            hits_for_task.fetch_add(1, Ordering::SeqCst);
+            let events = codex_hello_events(text);
+            tokio::spawn(async move {
+                consume_http_request(&mut socket).await;
+                let head = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Connection: close\r\n\r\n",
+                );
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for (index, event) in events.iter().enumerate() {
+                    if index > 0 && !step_delay.is_zero() {
+                        tokio::time::sleep(step_delay).await;
+                    }
+                    let frame = format!("data: {event}\n\n");
+                    let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+                    if socket.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if socket.flush().await.is_err() {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/backend-api"), hits)
+}
+
+async fn create_codex_sdk_session(
+    base_url: &str,
+    settings: Settings,
+) -> (Arc<AgentSession<InMemorySettingsStorage>>, Model, TempDir) {
+    let temp = TempDir::new().expect("tempdir");
+    let cwd = temp.path().join("project");
+    let agent_dir = temp.path().join("agent");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+
+    let model = Model {
+        id: "codex-sdk-model".to_owned(),
+        name: "Codex SDK Model".to_owned(),
+        api: Api::from("openai-codex-responses"),
+        provider: ProviderId("openai-codex-sdk".to_owned()),
+        base_url: base_url.to_owned(),
+        reasoning: true,
+        thinking_level_map: None,
+        input: vec![Modality::Text],
+        cost: common::model_layer::zero_cost(),
+        context_window: 128_000,
+        max_tokens: 4096,
+        sampling_params: None,
+        headers: None,
+        compat: None,
+    };
+
+    let registry = common::model_layer::create_in_memory_model_registry(
+        common::model_layer::empty_auth_storage(),
+    )
+    .await;
+    let runtime = registry.runtime().clone();
+    runtime
+        .register_provider(
+            "openai-codex-sdk",
+            ProviderConfigInput {
+                base_url: Some(base_url.to_owned()),
+                api: Some(Api::from("openai-codex-responses")),
+                api_key: Some(fake_codex_oauth_token("acc_sdk_test")),
+                models: Some(vec![common::sdk_fixture::provider_model(
+                    "codex-sdk-model",
+                    true,
+                    vec![Modality::Text],
+                )]),
+                ..ProviderConfigInput::default()
+            },
+        )
+        .expect("register codex provider");
+
+    let session = build_session(
+        &cwd,
+        &agent_dir,
+        runtime,
+        model.clone(),
+        &settings,
+        Vec::new(),
+    )
+    .await;
+    (session, model, temp)
+}
+
+async fn accept_codex_ws_peer(transport: &MockWebSocketTransport) -> MockWebSocketPeer {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut peer = loop {
+        if let Some(peer) = transport.next_peer() {
+            break peer;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Codex WebSocket connection"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    let outbound = tokio::time::timeout(std::time::Duration::from_secs(2), peer.next_sent())
+        .await
+        .expect("timed out waiting for response.create")
+        .expect("WebSocket sent a frame");
+    let WebSocketOutbound::Message(WebSocketMessage::Text(payload)) = outbound else {
+        panic!("expected response.create text frame, got {outbound:?}");
+    };
+    let parsed: Value = serde_json::from_str(&payload).expect("valid request JSON");
+    assert_eq!(parsed.get("type"), Some(&json!("response.create")));
+    peer
+}
+
+fn codex_user_context() -> Context {
+    Context {
+        system_prompt: None,
+        messages: vec![pi_ai::types::Message::User(pi_ai::types::UserMessage {
+            content: pi_ai::types::UserContent::Text("ping".to_owned()),
+            timestamp: 1,
+        })],
+        tools: None,
+    }
+}
+
+fn assistant_text(message: &AssistantMessage) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn sdk_codex_websocket_idle_before_first_event_falls_back_to_healthy_sse_drip() {
+    let _lock = CODEX_SDK_LOCK.lock().await;
+    let transport = Arc::new(MockWebSocketTransport::new());
+    let _guard = CodexRuntimeGuard::install(Arc::clone(&transport), Some(250));
+    let (base_url, sse_hits) =
+        spawn_codex_sse_drip_server("Hello", std::time::Duration::from_millis(65)).await;
+    let (session, model, _temp) = create_codex_sdk_session(
+        &base_url,
+        Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(250))]),
+    )
+    .await;
+
+    let stream_fn = session.agent().stream_function().expect("stream fn");
+    let stream = stream_fn(
+        &model,
+        &codex_user_context(),
+        Some(&SimpleStreamOptions {
+            session_id: Some("sdk-codex-idle-fallback".to_owned()),
+            ..SimpleStreamOptions::default()
+        }),
+    );
+
+    let _silent_peer = accept_codex_ws_peer(&transport).await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(4), stream.result())
+        .await
+        .expect(
+            "Codex WebSocket through SDK must time out on httpIdleTimeoutMs and fall back to SSE",
+        );
+
+    assert_eq!(result.stop_reason, StopReason::Stop, "{result:?}");
+    assert_eq!(assistant_text(&result), "Hello");
+    assert_eq!(sse_hits.load(Ordering::SeqCst), 1);
+    let stats =
+        openai_codex_responses::get_openai_codex_websocket_debug_stats("sdk-codex-idle-fallback")
+            .expect("recorded websocket debug stats");
+    assert_eq!(stats.websocket_failures, 1);
+    assert_eq!(stats.sse_fallbacks, 1);
+    assert_eq!(
+        stats.last_web_socket_error.as_deref(),
+        Some("WebSocket idle timeout after 250ms")
+    );
+    session.dispose();
+}
+
+#[tokio::test]
+async fn sdk_codex_websocket_idle_after_first_event_fails_without_sse_fallback() {
+    let _lock = CODEX_SDK_LOCK.lock().await;
+    let transport = Arc::new(MockWebSocketTransport::new());
+    let _guard = CodexRuntimeGuard::install(Arc::clone(&transport), Some(200));
+    let (base_url, sse_hits) =
+        spawn_codex_sse_drip_server("Unused", std::time::Duration::ZERO).await;
+    let (session, model, _temp) = create_codex_sdk_session(
+        &base_url,
+        Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(200))]),
+    )
+    .await;
+
+    let stream_fn = session.agent().stream_function().expect("stream fn");
+    let stream = stream_fn(
+        &model,
+        &codex_user_context(),
+        Some(&SimpleStreamOptions {
+            session_id: Some("sdk-codex-idle-after-start".to_owned()),
+            ..SimpleStreamOptions::default()
+        }),
+    );
+
+    let silent_peer = accept_codex_ws_peer(&transport).await;
+    silent_peer
+        .send_text(
+            json!({
+                "type": "response.output_item.added",
+                "item": {
+                    "type": "message",
+                    "id": "msg_mid",
+                    "role": "assistant",
+                    "status": "in_progress",
+                    "content": [],
+                },
+            })
+            .to_string(),
+        )
+        .expect("send initial event");
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("receive start event");
+    assert!(matches!(first, Some(AssistantMessageEvent::Start { .. })));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), stream.result())
+        .await
+        .expect("Codex WebSocket through SDK must enforce httpIdleTimeoutMs after first event");
+    drop(silent_peer);
+
+    assert_eq!(result.stop_reason, StopReason::Error);
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("WebSocket idle timeout after 200ms")
+    );
+    assert_eq!(sse_hits.load(Ordering::SeqCst), 0);
+    session.dispose();
+}
+
+#[tokio::test]
+async fn sdk_codex_websocket_disabled_http_idle_timeout_waits_past_pause_and_completes() {
+    let _lock = CODEX_SDK_LOCK.lock().await;
+    let transport = Arc::new(MockWebSocketTransport::new());
+    let _guard = CodexRuntimeGuard::install(Arc::clone(&transport), None);
+    let (base_url, sse_hits) =
+        spawn_codex_sse_drip_server("Unused", std::time::Duration::ZERO).await;
+    let (session, model, _temp) = create_codex_sdk_session(
+        &base_url,
+        Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(0))]),
+    )
+    .await;
+
+    let stream_fn = session.agent().stream_function().expect("stream fn");
+    let stream = stream_fn(
+        &model,
+        &codex_user_context(),
+        Some(&SimpleStreamOptions {
+            session_id: Some("sdk-codex-idle-disabled".to_owned()),
+            ..SimpleStreamOptions::default()
+        }),
+    );
+
+    let peer = accept_codex_ws_peer(&transport).await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    for event in codex_hello_events("ok") {
+        peer.send_text(event.to_string()).expect("send event");
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), stream.result())
+        .await
+        .expect("disabled idle timeout completes once peer resumes");
+
+    assert_eq!(result.stop_reason, StopReason::Stop, "{result:?}");
+    assert_eq!(assistant_text(&result), "ok");
+    assert_eq!(sse_hits.load(Ordering::SeqCst), 0);
+    session.dispose();
+}
+
+#[tokio::test]
+async fn sdk_codex_sse_explicit_retry_timeout_enforces_deadline_with_long_http_idle_timeout() {
+    let _lock = CODEX_SDK_LOCK.lock().await;
+    let transport = Arc::new(MockWebSocketTransport::new());
+    let _guard = CodexRuntimeGuard::install(Arc::clone(&transport), Some(5_000));
+    let (base_url, sse_hits) =
+        spawn_codex_sse_drip_server("Hello", std::time::Duration::from_millis(75)).await;
+    let (session, model, _temp) = create_codex_sdk_session(
+        &base_url,
+        Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(5_000)),
+            (
+                "retry".to_owned(),
+                json!({ "provider": { "timeoutMs": 180, "maxRetries": 0 } }),
+            ),
+        ]),
+    )
+    .await;
+
+    let stream_fn = session.agent().stream_function().expect("stream fn");
+    let stream = stream_fn(
+        &model,
+        &codex_user_context(),
+        Some(&SimpleStreamOptions {
+            transport: Some(Transport::Sse),
+            ..SimpleStreamOptions::default()
+        }),
+    );
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), stream.result())
+        .await
+        .expect("explicit retry.provider.timeoutMs deadline must finish promptly");
+    assert_eq!(result.stop_reason, StopReason::Error);
+    assert_eq!(sse_hits.load(Ordering::SeqCst), 1);
+    session.dispose();
 }

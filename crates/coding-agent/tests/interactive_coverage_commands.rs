@@ -1029,3 +1029,162 @@ fn trust_store(agent_dir: &str, cwd: &str) {
     let store = pi_coding_agent::trust_manager::ProjectTrustStore::new(agent_dir);
     store.set(cwd, Some(true)).expect("store trust");
 }
+
+static LIVE_HTTP_SETTINGS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct RestoreDefaultHttpConfig {
+    previous: pi_ai::http::HttpDispatcherConfig,
+}
+
+impl RestoreDefaultHttpConfig {
+    fn install(idle_timeout_ms: Option<u64>) -> Self {
+        let previous = pi_ai::http::default_http_config();
+        pi_ai::http::configure_default_http_client(pi_ai::http::HttpDispatcherConfig {
+            settings_proxy: None,
+            idle_timeout_ms,
+            proxy_env: Some(std::collections::BTreeMap::new()),
+        })
+        .expect("install loopback HTTP dispatcher config");
+        Self { previous }
+    }
+}
+
+impl Drop for RestoreDefaultHttpConfig {
+    fn drop(&mut self) {
+        let _ = pi_ai::http::configure_default_http_client(self.previous.clone());
+    }
+}
+
+async fn spawn_paused_http_origin(pause: Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback HTTP server");
+    let addr = listener.local_addr().expect("loopback local addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 512];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(pause).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/pause")
+}
+
+fn loopback_get(url: &str) -> pi_ai::http::HttpRequest {
+    pi_ai::http::HttpRequest {
+        method: pi_ai::http::HttpMethod::Get,
+        url: url.to_owned(),
+        headers: Vec::new(),
+        body: None,
+        timeout_ms: None,
+        signal: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn settings_http_idle_timeout_callback_reconfigures_live_default_http_client_without_restart()
+{
+    let _lock = LIVE_HTTP_SETTINGS_LOCK.lock().await;
+    let _restore = RestoreDefaultHttpConfig::install(Some(150));
+
+    let existing_client = pi_ai::http::default_http_client();
+    let origin_url = spawn_paused_http_origin(Duration::from_millis(400)).await;
+
+    let baseline = tokio::time::timeout(
+        Duration::from_secs(3),
+        existing_client.execute(loopback_get(&origin_url)),
+    )
+    .await
+    .expect("baseline request settles");
+    assert_eq!(
+        baseline.expect_err("initial 150ms idle timeout must expire before 400ms pause"),
+        pi_ai::http::HttpError::Timeout
+    );
+
+    let harness = common::interactive::harness_with(HarnessOptions::default()).await;
+    common::interactive::submit(&harness, "/settings").await;
+    for character in "HTTP idle timeout".chars() {
+        harness.send_input(&character.to_string());
+    }
+    harness.send_input("\r");
+    harness.send_input("\x1b");
+    harness.frame.drain_commands().await;
+
+    {
+        let settings = harness.frame.session().settings_manager();
+        let guard = settings.lock().expect("settings");
+        assert_eq!(guard.get_http_idle_timeout_ms(), Ok(0));
+    }
+
+    let after_disable = tokio::time::timeout(
+        Duration::from_secs(3),
+        existing_client.execute(loopback_get(&origin_url)),
+    )
+    .await
+    .expect("post-disable request settles")
+    .expect("disabling HTTP idle timeout in /settings must reconfigure active default HTTP client without restart");
+    assert_eq!(after_disable.status, 200);
+    assert_eq!(
+        pi_ai::http::client::read_body_text(after_disable.body)
+            .await
+            .expect("body"),
+        "ok"
+    );
+    assert!(
+        harness.chat_text().contains("HTTP idle timeout: disabled"),
+        "expected status notice in chat, got: {}",
+        harness.chat_text()
+    );
+
+    let callbacks = harness.frame.settings_callbacks();
+    (callbacks.on_http_idle_timeout_ms_change)(150);
+    harness.frame.drain_commands().await;
+    {
+        let settings = harness.frame.session().settings_manager();
+        let guard = settings.lock().expect("settings");
+        assert_eq!(guard.get_http_idle_timeout_ms(), Ok(150));
+    }
+    let after_re_enable = tokio::time::timeout(
+        Duration::from_secs(3),
+        existing_client.execute(loopback_get(&origin_url)),
+    )
+    .await
+    .expect("post-re-enable request settles");
+    assert_eq!(
+        after_re_enable
+            .expect_err("re-enabling 150ms timeout must apply to existing default client"),
+        pi_ai::http::HttpError::Timeout
+    );
+    assert!(
+        harness.chat_text().contains("HTTP idle timeout: 0.15 sec"),
+        "expected updated status notice in chat, got: {}",
+        harness.chat_text()
+    );
+
+    (callbacks.on_http_idle_timeout_ms_change)(-1);
+    harness.frame.drain_commands().await;
+    assert!(
+        harness.chat_text().contains("Invalid httpIdleTimeoutMs"),
+        "invalid timeout must surface an error rather than being swallowed; chat: {}",
+        harness.chat_text()
+    );
+    {
+        let settings = harness.frame.session().settings_manager();
+        let guard = settings.lock().expect("settings");
+        assert_eq!(guard.get_http_idle_timeout_ms(), Ok(150));
+    }
+    assert_eq!(
+        pi_ai::http::default_http_config().idle_timeout_ms,
+        Some(150)
+    );
+}
