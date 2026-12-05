@@ -54,7 +54,10 @@ enum PickerOutcome {
 }
 
 fn settle(result: &RefCell<Option<PickerOutcome>>, outcome: PickerOutcome) {
-    result.borrow_mut().get_or_insert(outcome);
+    let mut result = result.borrow_mut();
+    if matches!(outcome, PickerOutcome::Exit) || result.is_none() {
+        *result = Some(outcome);
+    }
 }
 
 async fn select_session_on<S: SettingsStorage>(
@@ -63,51 +66,12 @@ async fn select_session_on<S: SettingsStorage>(
     all_loader: SessionsLoader,
     settings: &SettingsManager<S>,
 ) -> PickerOutcome {
-    let result = Rc::new(RefCell::new(None));
-    let load_all = Rc::new(Cell::new(false));
-    let refresh = Rc::new(Cell::new(false));
-    let selector = SessionSelectorComponent::new(SessionSelectorOptions {
-        current_sessions: Vec::new(),
-        current_session_path: None,
-        on_select: Rc::new({
-            let result = Rc::clone(&result);
-            move |path| {
-                settle(&result, PickerOutcome::Selected(path.to_string()));
-            }
-        }),
-        on_cancel: Rc::new({
-            let result = Rc::clone(&result);
-            move || {
-                settle(&result, PickerOutcome::Cancelled);
-            }
-        }),
-        on_request_all_sessions: Rc::new({
-            let load_all = Rc::clone(&load_all);
-            move || load_all.set(true)
-        }),
-        on_refresh_sessions: Rc::new({
-            let refresh = Rc::clone(&refresh);
-            move || refresh.set(true)
-        }),
-        request_render: Rc::new({
-            let ui = Rc::downgrade(ui);
-            move || {
-                if let Some(ui) = ui.upgrade() {
-                    ui.request_render(false);
-                }
-            }
-        }),
-        rename_session: None,
-        show_rename_hint: Some(false),
-    });
-    *selector.get_session_list().on_exit.borrow_mut() = Some(Rc::new({
-        let result = Rc::clone(&result);
-        move || settle(&result, PickerOutcome::Exit)
-    }));
-    let child: Rc<dyn Component> = selector.clone();
-    ui.add_child(child);
-    let focus: Rc<dyn Component> = selector.get_session_list();
-    ui.set_focus(Some(focus));
+    let Picker {
+        selector,
+        result,
+        load_all,
+        refresh,
+    } = Picker::new(ui);
     let _terminal = StartupTerminal(ui);
     start_startup_tui(ui, settings);
 
@@ -142,6 +106,69 @@ async fn select_session_on<S: SettingsStorage>(
             () = poll_load(&mut current) => current = None,
             () = poll_load(&mut all) => all = None,
             () = tokio::time::sleep(Duration::from_millis(16)) => ui.poll(Duration::ZERO),
+        }
+    }
+}
+
+struct Picker {
+    selector: Rc<SessionSelectorComponent>,
+    result: Rc<RefCell<Option<PickerOutcome>>>,
+    load_all: Rc<Cell<bool>>,
+    refresh: Rc<Cell<bool>>,
+}
+
+impl Picker {
+    fn new(ui: &Rc<Tui>) -> Self {
+        let result = Rc::new(RefCell::new(None));
+        let load_all = Rc::new(Cell::new(false));
+        let refresh = Rc::new(Cell::new(false));
+        let selector = SessionSelectorComponent::new(SessionSelectorOptions {
+            current_sessions: Vec::new(),
+            current_session_path: None,
+            on_select: Rc::new({
+                let result = Rc::clone(&result);
+                move |path| {
+                    settle(&result, PickerOutcome::Selected(path.to_string()));
+                }
+            }),
+            on_cancel: Rc::new({
+                let result = Rc::clone(&result);
+                move || {
+                    settle(&result, PickerOutcome::Cancelled);
+                }
+            }),
+            on_request_all_sessions: Rc::new({
+                let load_all = Rc::clone(&load_all);
+                move || load_all.set(true)
+            }),
+            on_refresh_sessions: Rc::new({
+                let refresh = Rc::clone(&refresh);
+                move || refresh.set(true)
+            }),
+            request_render: Rc::new({
+                let ui = Rc::downgrade(ui);
+                move || {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.request_render(false);
+                    }
+                }
+            }),
+            rename_session: None,
+            show_rename_hint: Some(false),
+        });
+        *selector.get_session_list().on_exit.borrow_mut() = Some(Rc::new({
+            let result = Rc::clone(&result);
+            move || settle(&result, PickerOutcome::Exit)
+        }));
+        let child: Rc<dyn Component> = selector.clone();
+        ui.add_child(child);
+        let focus: Rc<dyn Component> = selector.get_session_list();
+        ui.set_focus(Some(focus));
+        Self {
+            selector,
+            result,
+            load_all,
+            refresh,
         }
     }
 }

@@ -1042,6 +1042,7 @@ pub struct SessionSelectorComponent {
     scope: Cell<SessionScope>,
     sort_mode: Cell<SortMode>,
     name_filter: Cell<NameFilter>,
+    current_loading: Cell<bool>,
     all_loading: Cell<bool>,
     mode: Cell<Mode>,
     rename_target: RefCell<Option<String>>,
@@ -1099,6 +1100,7 @@ impl SessionSelectorComponent {
             scope: Cell::new(SessionScope::Current),
             sort_mode: Cell::new(sort_mode),
             name_filter: Cell::new(name_filter),
+            current_loading: Cell::new(false),
             all_loading: Cell::new(false),
             mode: Cell::new(Mode::List),
             rename_target: RefCell::new(None),
@@ -1207,8 +1209,11 @@ impl SessionSelectorComponent {
     }
 
     pub(crate) fn begin_load(&self, scope: SessionScope) {
+        match scope {
+            SessionScope::Current => self.current_loading.set(true),
+            SessionScope::All => self.all_loading.set(true),
+        }
         if self.scope.get() == scope {
-            self.header.load_progress.set(None);
             self.header.set_loading(true);
             (self.request_render)();
         }
@@ -1216,6 +1221,7 @@ impl SessionSelectorComponent {
 
     /// Replaces the current-folder snapshot, typically after a host refresh.
     pub fn set_current_sessions(&self, sessions: Vec<SessionInfo>) {
+        self.current_loading.set(false);
         self.current_sessions.replace(sessions.clone());
         if self.scope.get() == SessionScope::Current {
             self.header.set_loading(false);
@@ -1243,8 +1249,9 @@ impl SessionSelectorComponent {
     /// current-folder failure also clears the list through
     /// [`SessionSelectorComponent::set_current_sessions`].
     pub fn set_load_error(&self, scope: SessionScope, message: &str) {
-        if scope == SessionScope::All {
-            self.all_loading.set(false);
+        match scope {
+            SessionScope::Current => self.current_loading.set(false),
+            SessionScope::All => self.all_loading.set(false),
         }
         if self.scope.get() != scope {
             return;
@@ -1293,7 +1300,7 @@ impl SessionSelectorComponent {
             SessionScope::All => {
                 self.scope.set(SessionScope::Current);
                 self.header.scope.set(SessionScope::Current);
-                self.header.set_loading(false);
+                self.header.set_loading(self.current_loading.get());
                 self.session_list
                     .set_sessions(self.current_sessions.borrow().clone(), false);
                 (self.request_render)();

@@ -95,6 +95,7 @@ fn loader(path: &str, calls: &Rc<Cell<usize>>) -> SessionsLoader {
 }
 
 fn fixture(keys: &[&'static str]) -> Fixture {
+    crate::modes::interactive::theme::theme::init_theme(Some("dark"), false);
     pi_tui::keybindings::set_keybindings(pi_tui::keybindings::KeybindingsManager::new(
         crate::core::keybindings::keybindings(),
     ));
@@ -183,6 +184,25 @@ async fn returning_to_current_does_not_wait_for_pending_all_discovery() {
 }
 
 #[tokio::test]
+async fn returning_to_pending_current_discovery_keeps_loading_visible() {
+    let _lock = LOCK.lock().await;
+    let fixture = fixture(&[]);
+    let picker = Picker::new(&fixture.ui);
+    let pending: SessionsLoader = Rc::new(|_| Box::pin(std::future::pending()));
+    let _load = load_scope(&picker.selector, &pending, SessionScope::Current);
+    let list = picker.selector.get_session_list();
+    list.handle_input("\t");
+    picker.selector.set_all_sessions(vec![session("/all")]);
+    list.handle_input("\t");
+    assert_eq!(picker.selector.scope(), SessionScope::Current);
+    assert!(picker.selector.render(120).join("\n").contains("Loading"));
+    picker
+        .selector
+        .set_current_sessions(vec![session("/current")]);
+    assert!(!picker.selector.render(120).join("\n").contains("Loading"));
+}
+
+#[tokio::test]
 async fn loader_errors_leave_picker_available_for_cancel() {
     let _lock = LOCK.lock().await;
     let failed: SessionsLoader =
@@ -213,17 +233,33 @@ async fn dropping_a_pending_picker_restores_the_terminal() {
     assert!(fixture.output.borrow().contains("<cursor restored>"));
 }
 
-#[test]
-fn settlement_is_one_shot_including_the_dormant_upstream_exit_arm() {
+#[tokio::test]
+async fn selection_and_cancel_settle_once_but_exit_is_unconditional() {
+    let _lock = LOCK.lock().await;
     for first in [
         PickerOutcome::Cancelled,
         PickerOutcome::Exit,
         PickerOutcome::Selected("/chosen".to_string()),
     ] {
-        let result = RefCell::new(None);
+        let fixture = fixture(&[]);
+        let picker = Picker::new(&fixture.ui);
+        let list = picker.selector.get_session_list();
+        let terminal = StartupTerminal(&fixture.ui);
+        fixture.ui.start();
         let expected = first.clone();
-        settle(&result, first);
-        settle(&result, PickerOutcome::Selected("/later".to_string()));
-        assert_eq!(result.borrow().as_ref(), Some(&expected));
+        match first {
+            PickerOutcome::Selected(path) => {
+                list.on_select.borrow().as_ref().expect("select")(&path);
+            }
+            PickerOutcome::Cancelled => list.on_cancel.borrow().as_ref().expect("cancel")(),
+            PickerOutcome::Exit => list.on_exit.borrow().as_ref().expect("exit")(),
+        }
+        list.on_select.borrow().as_ref().expect("select")("/later");
+        assert_eq!(picker.result.borrow().as_ref(), Some(&expected));
+        list.on_exit.borrow().as_ref().expect("exit")();
+        assert_eq!(picker.result.borrow().as_ref(), Some(&PickerOutcome::Exit));
+        drop(terminal);
+        assert!(fixture.ui.is_stopped());
+        assert_eq!(fixture.stops.get(), 1);
     }
 }
