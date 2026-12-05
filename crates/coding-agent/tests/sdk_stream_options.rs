@@ -1517,7 +1517,7 @@ async fn create_anthropic_sdk_session(
     "claude-sdk-auth-check".clone_into(&mut model.id);
     "Claude SDK Auth Check".clone_into(&mut model.name);
     model.api = Api::from("anthropic-messages");
-    model.provider = ProviderId("anthropic-sdk-test".to_owned());
+    model.provider = ProviderId("anthropic".to_owned());
     "http://127.0.0.1:9".clone_into(&mut model.base_url);
     model.headers = None;
 
@@ -1525,27 +1525,10 @@ async fn create_anthropic_sdk_session(
         common::model_layer::empty_auth_storage(),
     )
     .await;
-    let runtime = registry.runtime().clone();
-    runtime
-        .register_provider(
-            "anthropic-sdk-test",
-            ProviderConfigInput {
-                base_url: Some("http://127.0.0.1:9".to_owned()),
-                api: Some(Api::from("anthropic-messages")),
-                models: Some(vec![common::sdk_fixture::provider_model(
-                    "claude-sdk-auth-check",
-                    false,
-                    vec![Modality::Text],
-                )]),
-                ..ProviderConfigInput::default()
-            },
-        )
-        .expect("register anthropic test provider");
-
     let session = build_session(
         &cwd,
         &agent_dir,
-        runtime,
+        registry.runtime().clone(),
         model.clone(),
         &settings,
         Vec::new(),
@@ -1568,15 +1551,28 @@ async fn sdk_anthropic_stream_keeps_missing_auth_guard_and_injected_client_auth_
     ]))
     .await;
     let stream_fn = session.agent().stream_function().expect("stream fn");
+    // Resolve built-in `anthropic` via ANTHROPIC_AUTH_TOKEN (api_key=None) and
+    // suppress Authorization so dispatch reaches anthropic_messages::assert_request_auth.
+    let base_options = || SimpleStreamOptions {
+        env: Some(std::collections::BTreeMap::from([(
+            "ANTHROPIC_AUTH_TOKEN".to_owned(),
+            "sdk-token".to_owned(),
+        )])),
+        headers: Some(std::collections::BTreeMap::from([(
+            "Authorization".to_owned(),
+            None,
+        )])),
+        ..SimpleStreamOptions::default()
+    };
 
     // 1. Default client (http_client=None) with SDK-scoped read_idle_timeout still rejects missing auth.
-    let no_auth_result = stream_fn(&model, &codex_user_context(), None)
+    let no_auth_result = stream_fn(&model, &codex_user_context(), Some(&base_options()))
         .result()
         .await;
     assert_eq!(no_auth_result.stop_reason, StopReason::Error);
     assert_eq!(
         no_auth_result.error_message.as_deref(),
-        Some("No API key for provider: anthropic-sdk-test")
+        Some("No API key for provider: anthropic")
     );
 
     // 2. Caller-injected custom client bypasses Anthropic auth guard and still receives SDK policy.
@@ -1596,19 +1592,14 @@ async fn sdk_anthropic_stream_keeps_missing_auth_guard_and_injected_client_auth_
                 ("message_stop", r#"{"type":"message_stop"}"#),
             ],
         ));
-    let injected_result = stream_fn(
-        &model,
-        &codex_user_context(),
-        Some(&SimpleStreamOptions {
-            transport_options: TransportOptions {
-                http_client: Some(Arc::new(mock.clone())),
-                ..TransportOptions::default()
-            },
-            ..SimpleStreamOptions::default()
-        }),
-    )
-    .result()
-    .await;
+    let mut injected_options = base_options();
+    injected_options.transport_options = TransportOptions {
+        http_client: Some(Arc::new(mock.clone())),
+        ..TransportOptions::default()
+    };
+    let injected_result = stream_fn(&model, &codex_user_context(), Some(&injected_options))
+        .result()
+        .await;
     assert_eq!(
         injected_result.stop_reason,
         StopReason::Stop,
