@@ -1428,3 +1428,197 @@ async fn sdk_explicit_zero_http_idle_timeout_overrides_positive_ambient_dispatch
     );
     deadline_session.dispose();
 }
+
+#[tokio::test]
+async fn sdk_read_idle_timeout_captures_positive_zero_caller_overrides_and_keeps_http_client_slot_clean()
+ {
+    use pi_ai::http::{HttpReadIdleTimeout, MockHttpClient};
+    use pi_ai::types::TransportOptions;
+
+    async fn capture_case(
+        setting_ms: i64,
+        request: Option<SimpleStreamOptions>,
+    ) -> SimpleStreamOptions {
+        let capture = capture_stream_options(
+            Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(setting_ms))]),
+            request,
+            Vec::new(),
+        )
+        .await;
+        let opts = capture.options.expect("captured options");
+        capture.session.dispose();
+        opts
+    }
+
+    let positive = capture_case(1234, None).await;
+    assert_eq!(
+        positive.transport_options.read_idle_timeout,
+        HttpReadIdleTimeout::from_ms(1234)
+    );
+    assert!(positive.transport_options.http_client.is_none());
+    assert_eq!(positive.timeout_ms, None);
+    assert_eq!(positive.websocket_idle_timeout_ms, Some(1234));
+
+    let disabled = capture_case(0, None).await;
+    assert_eq!(
+        disabled.transport_options.read_idle_timeout,
+        HttpReadIdleTimeout::Disabled
+    );
+    assert!(disabled.transport_options.http_client.is_none());
+    assert_eq!(disabled.timeout_ms, None);
+    assert_eq!(disabled.websocket_idle_timeout_ms, Some(0));
+
+    for (setting_ms, caller_policy) in [
+        (1234, HttpReadIdleTimeout::Disabled),
+        (0, HttpReadIdleTimeout::from_ms(9_999)),
+    ] {
+        let captured = capture_case(
+            setting_ms,
+            Some(SimpleStreamOptions {
+                transport_options: TransportOptions {
+                    read_idle_timeout: caller_policy,
+                    ..TransportOptions::default()
+                },
+                ..SimpleStreamOptions::default()
+            }),
+        )
+        .await;
+        assert_eq!(captured.transport_options.read_idle_timeout, caller_policy);
+    }
+
+    let injected = capture_case(
+        1234,
+        Some(SimpleStreamOptions {
+            transport_options: TransportOptions {
+                http_client: Some(Arc::new(MockHttpClient::new())),
+                ..TransportOptions::default()
+            },
+            ..SimpleStreamOptions::default()
+        }),
+    )
+    .await;
+    assert!(injected.transport_options.http_client.is_some());
+    assert_eq!(
+        injected.transport_options.read_idle_timeout,
+        HttpReadIdleTimeout::from_ms(1234)
+    );
+}
+
+async fn create_anthropic_sdk_session(
+    settings: Settings,
+) -> (Arc<AgentSession<InMemorySettingsStorage>>, Model, TempDir) {
+    let temp = TempDir::new().expect("tempdir");
+    let cwd = temp.path().join("project");
+    let agent_dir = temp.path().join("agent");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+
+    let mut model = capture_model();
+    "claude-sdk-auth-check".clone_into(&mut model.id);
+    "Claude SDK Auth Check".clone_into(&mut model.name);
+    model.api = Api::from("anthropic-messages");
+    model.provider = ProviderId("anthropic-sdk-test".to_owned());
+    "http://127.0.0.1:9".clone_into(&mut model.base_url);
+    model.headers = None;
+
+    let registry = common::model_layer::create_in_memory_model_registry(
+        common::model_layer::empty_auth_storage(),
+    )
+    .await;
+    let runtime = registry.runtime().clone();
+    runtime
+        .register_provider(
+            "anthropic-sdk-test",
+            ProviderConfigInput {
+                base_url: Some("http://127.0.0.1:9".to_owned()),
+                api: Some(Api::from("anthropic-messages")),
+                models: Some(vec![common::sdk_fixture::provider_model(
+                    "claude-sdk-auth-check",
+                    false,
+                    vec![Modality::Text],
+                )]),
+                ..ProviderConfigInput::default()
+            },
+        )
+        .expect("register anthropic test provider");
+
+    let session = build_session(
+        &cwd,
+        &agent_dir,
+        runtime,
+        model.clone(),
+        &settings,
+        Vec::new(),
+    )
+    .await;
+    (session, model, temp)
+}
+
+#[tokio::test]
+async fn sdk_anthropic_stream_keeps_missing_auth_guard_and_injected_client_auth_bypass() {
+    use pi_ai::http::{HttpReadIdleTimeout, MockHttpClient, sse_response};
+    use pi_ai::types::TransportOptions;
+
+    let (session, model, _temp) = create_anthropic_sdk_session(Settings::from_iter([
+        ("httpIdleTimeoutMs".to_owned(), json!(350)),
+        (
+            "retry".to_owned(),
+            json!({ "enabled": false, "provider": { "maxRetries": 0 } }),
+        ),
+    ]))
+    .await;
+    let stream_fn = session.agent().stream_function().expect("stream fn");
+
+    // 1. Default client (http_client=None) with SDK-scoped read_idle_timeout still rejects missing auth.
+    let no_auth_result = stream_fn(&model, &codex_user_context(), None)
+        .result()
+        .await;
+    assert_eq!(no_auth_result.stop_reason, StopReason::Error);
+    assert_eq!(
+        no_auth_result.error_message.as_deref(),
+        Some("No API key for provider: anthropic-sdk-test")
+    );
+
+    // 2. Caller-injected custom client bypasses Anthropic auth guard and still receives SDK policy.
+    let mock = MockHttpClient::new();
+    mock.on(|request| request.url.contains("/v1/messages"))
+        .respond(sse_response(
+            200,
+            &[
+                (
+                    "message_start",
+                    r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sdk-auth-check","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                ),
+                (
+                    "message_delta",
+                    r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#,
+                ),
+                ("message_stop", r#"{"type":"message_stop"}"#),
+            ],
+        ));
+    let injected_result = stream_fn(
+        &model,
+        &codex_user_context(),
+        Some(&SimpleStreamOptions {
+            transport_options: TransportOptions {
+                http_client: Some(Arc::new(mock.clone())),
+                ..TransportOptions::default()
+            },
+            ..SimpleStreamOptions::default()
+        }),
+    )
+    .result()
+    .await;
+    assert_eq!(
+        injected_result.stop_reason,
+        StopReason::Stop,
+        "{injected_result:?}"
+    );
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].read_idle_timeout,
+        HttpReadIdleTimeout::from_ms(350)
+    );
+    session.dispose();
+}

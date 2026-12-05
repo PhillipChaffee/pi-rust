@@ -1401,3 +1401,143 @@ async fn settings_http_idle_timeout_preserves_trusted_project_override_for_http_
         "chat notice must report effective merged timeout, not raw global disabled; got: {chat}"
     );
 }
+
+async fn spawn_chunked_pause_origin(pause: Duration) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind chunked pause origin");
+    let addr = listener.local_addr().expect("chunked pause addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\npart1\r\n";
+                if socket.write_all(head).await.is_err() || socket.flush().await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(pause).await;
+                let _ = socket.write_all(b"6\r\n-part2\r\n0\r\n\r\n").await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/chunked-pause")
+}
+
+async fn open_chunked_after_first_chunk(
+    client: &std::sync::Arc<dyn pi_ai::http::HttpClient>,
+    url: &str,
+) -> pi_ai::http::HttpByteStream {
+    let mut body = tokio::time::timeout(Duration::from_secs(2), client.execute(loopback_get(url)))
+        .await
+        .expect("chunked headers")
+        .expect("chunked response")
+        .body;
+    let first = tokio::time::timeout(Duration::from_secs(2), body.next_chunk())
+        .await
+        .expect("first chunk settles")
+        .expect("first chunk ok");
+    assert_eq!(first.as_deref(), Some(b"part1".as_slice()));
+    body
+}
+
+#[tokio::test]
+async fn settings_http_idle_timeout_change_does_not_retime_in_flight_request() {
+    use pi_ai::types::{
+        AssistantMessageEvent, Context, Message, StopReason, UserContent, UserMessage,
+    };
+    use serde_json::json;
+
+    let _lock = LIVE_HTTP_SETTINGS_LOCK.lock().await;
+    let _restore = RestoreDefaultHttpConfig::install(None);
+
+    let pause = Duration::from_millis(450);
+    let (stall_sse_url, _) = common::sse_loopback::spawn_openai_sse_server(
+        common::sse_loopback::OpenAiSseScript::StallThenResume { pause },
+    )
+    .await;
+    let chunked_url = spawn_chunked_pause_origin(pause).await;
+
+    let harness = common::interactive::harness_with(HarnessOptions {
+        settings: Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(0)),
+            (
+                "retry".to_owned(),
+                json!({ "enabled": false, "provider": { "maxRetries": 0 } }),
+            ),
+        ]),
+        ..HarnessOptions::default()
+    })
+    .await;
+
+    let session = harness.frame.session();
+    let http_model = common::sse_loopback::register_loopback_openai_model(
+        session.model_runtime(),
+        "interactive-inflight-http",
+        &stall_sse_url,
+    );
+    let user_context = Context {
+        system_prompt: None,
+        messages: vec![Message::User(UserMessage {
+            content: UserContent::Text("ping".to_owned()),
+            timestamp: 1,
+        })],
+        tools: None,
+    };
+
+    let stream_fn = session.agent().stream_function().expect("stream fn");
+    let in_flight_sdk = stream_fn(&http_model, &user_context, None);
+    let first_event = tokio::time::timeout(Duration::from_secs(2), in_flight_sdk.next())
+        .await
+        .expect("in-flight SDK stream delivers initial event");
+    assert!(matches!(
+        first_event,
+        Some(AssistantMessageEvent::Start { .. } | AssistantMessageEvent::TextDelta { .. })
+    ));
+
+    let ambient_client = pi_ai::http::default_http_client();
+    let in_flight_ambient = open_chunked_after_first_chunk(&ambient_client, &chunked_url).await;
+
+    // Tighten /settings while both the SDK stream and ambient request are mid-pause.
+    let callbacks = harness.frame.settings_callbacks();
+    (callbacks.on_http_idle_timeout_ms_change)(120);
+    harness.frame.drain_commands().await;
+
+    let sdk_outcome = tokio::time::timeout(Duration::from_secs(3), in_flight_sdk.result())
+        .await
+        .expect("in-flight SDK stream completes");
+    assert_eq!(
+        sdk_outcome.stop_reason,
+        StopReason::Stop,
+        "settings change must not retime an in-flight SDK stream; got {sdk_outcome:?}"
+    );
+    let remaining_ambient = tokio::time::timeout(
+        Duration::from_secs(3),
+        pi_ai::http::client::read_body_text(in_flight_ambient),
+    )
+    .await
+    .expect("in-flight ambient stream completes")
+    .expect("settings change must not retime an in-flight ambient HTTP body");
+    assert_eq!(remaining_ambient, "-part2");
+
+    // Subsequent requests observe the tightened 120ms setting.
+    let next_sdk = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream_fn(&http_model, &user_context, None).result(),
+    )
+    .await
+    .expect("subsequent SDK stream settles");
+    assert_eq!(next_sdk.stop_reason, StopReason::Error);
+
+    let mut next_ambient = open_chunked_after_first_chunk(&ambient_client, &chunked_url).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), next_ambient.next_chunk())
+            .await
+            .expect("subsequent ambient timeout settles")
+            .expect_err("subsequent ambient request enforces new 120ms read-idle"),
+        pi_ai::http::HttpError::Timeout
+    );
+}

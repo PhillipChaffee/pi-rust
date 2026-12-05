@@ -889,3 +889,97 @@ async fn strict_tool_schemas_serialize_with_the_strict_flag() {
             .contains("Input validation failed")
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn mistral_timeout_fallback_applies_only_to_direct_inherit_callers() {
+    use pi_ai::http::HttpReadIdleTimeout;
+    use std::time::Duration;
+
+    let model = common::builtin_model("mistral", "mistral-large-latest");
+    let sse_body = format!("data: {}\n\ndata: [DONE]\n\n", terminal_chunk("stop"));
+    let mount_slow_90s = |mock: &MockHttpClient, body: String| {
+        mock.on(|request| request.url.contains("/v1/chat/completions"))
+            .respond_fn(move |_request| {
+                let body = body.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(90)).await;
+                    Ok(MockResponse::status(200)
+                        .with_header("content-type", "text/event-stream")
+                        .with_body(body))
+                }
+            });
+    };
+
+    // 1. Direct caller with (timeout_ms=None, read_idle_timeout=Inherit) keeps 60s default.
+    let direct_mock = MockHttpClient::new();
+    mount_slow_90s(&direct_mock, sse_body.clone());
+    let direct_result = stream_mistral(
+        &model,
+        &transport_context(),
+        Some(&transport_options(&direct_mock)),
+    )
+    .result()
+    .await;
+    assert_eq!(direct_result.stop_reason, StopReason::Error);
+    assert!(
+        direct_result
+            .error_message
+            .as_deref()
+            .is_some_and(|text| text.contains("timeout")),
+        "expected 60s default timeout, got {:?}",
+        direct_result.error_message
+    );
+    let direct_recorded = direct_mock.recorded();
+    assert_eq!(direct_recorded[0].timeout_ms, Some(60_000));
+    assert_eq!(
+        direct_recorded[0].read_idle_timeout,
+        HttpReadIdleTimeout::Inherit
+    );
+
+    // 2. Scoped SDK read-idle policy (positive or disabled) does not acquire a 60s total deadline.
+    for scoped_policy in [
+        HttpReadIdleTimeout::from_ms(250),
+        HttpReadIdleTimeout::Disabled,
+    ] {
+        let scoped_mock = MockHttpClient::new();
+        mount_slow_90s(&scoped_mock, sse_body.clone());
+        let mut simple_opts = SimpleStreamOptions {
+            transport_options: common::mock_transport(&scoped_mock),
+            api_key: Some("secret".to_owned()),
+            ..SimpleStreamOptions::default()
+        };
+        simple_opts.transport_options.read_idle_timeout = scoped_policy;
+        let scoped_result = stream_simple(&model, &transport_context(), Some(&simple_opts))
+            .result()
+            .await;
+        assert_eq!(
+            scoped_result.stop_reason,
+            StopReason::Stop,
+            "scoped {scoped_policy:?} must not acquire legacy 60s total deadline: {scoped_result:?}"
+        );
+        let recorded = scoped_mock.recorded();
+        assert_eq!(recorded[0].timeout_ms, None);
+        assert_eq!(recorded[0].read_idle_timeout, scoped_policy);
+    }
+
+    // 3. Explicit request timeout still wins alongside a scoped read-idle policy.
+    let explicit_mock = MockHttpClient::new();
+    mount_slow_90s(&explicit_mock, sse_body);
+    let mut explicit_opts = SimpleStreamOptions {
+        transport_options: common::mock_transport(&explicit_mock),
+        api_key: Some("secret".to_owned()),
+        timeout_ms: Some(1_500),
+        ..SimpleStreamOptions::default()
+    };
+    explicit_opts.transport_options.read_idle_timeout = HttpReadIdleTimeout::from_ms(250);
+    let explicit_result = stream_simple(&model, &transport_context(), Some(&explicit_opts))
+        .result()
+        .await;
+    assert_eq!(explicit_result.stop_reason, StopReason::Error);
+    let explicit_recorded = explicit_mock.recorded();
+    assert_eq!(explicit_recorded[0].timeout_ms, Some(1_500));
+    assert_eq!(
+        explicit_recorded[0].read_idle_timeout,
+        HttpReadIdleTimeout::from_ms(250)
+    );
+}

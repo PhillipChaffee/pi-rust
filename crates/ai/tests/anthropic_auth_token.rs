@@ -369,3 +369,43 @@ async fn preserves_explicit_anthropic_beta_header_suppression() {
 
     assert_eq!(recorded_header(&mock, "anthropic-beta"), None);
 }
+
+#[tokio::test]
+async fn scoped_read_idle_timeout_preserves_anthropic_auth_guard_for_default_and_injected_clients()
+{
+    use pi_ai::http::HttpReadIdleTimeout;
+    use pi_ai::types::StopReason;
+
+    // Without an injected http_client, a scoped read_idle_timeout must NOT bypass
+    // Anthropic's missing-credential guard (http_client stays None).
+    let mut default_client_opts = AnthropicStreamOptions::default();
+    default_client_opts.transport_options.read_idle_timeout = HttpReadIdleTimeout::from_ms(500);
+    let rejected = stream_anthropic(&anthropic_model(), &context(), Some(&default_client_opts))
+        .result()
+        .await;
+    assert_eq!(rejected.stop_reason, StopReason::Error);
+    assert_eq!(
+        rejected.error_message.as_deref(),
+        Some("No API key for provider: anthropic"),
+    );
+
+    // With an injected http_client, custom auth bypass stays intact and the scoped
+    // read_idle_timeout still stamps outgoing HttpRequests.
+    let mock = MockHttpClient::new();
+    common::anthropic_mock_with(&mock, &common::minimal_anthropic_done());
+    let mut injected_opts = AnthropicStreamOptions {
+        transport_options: common::mock_transport(&mock),
+        ..AnthropicStreamOptions::default()
+    };
+    injected_opts.transport_options.read_idle_timeout = HttpReadIdleTimeout::from_ms(500);
+    let accepted = stream_anthropic(&anthropic_model(), &context(), Some(&injected_opts))
+        .result()
+        .await;
+    assert_eq!(accepted.stop_reason, StopReason::Stop, "{accepted:?}");
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].read_idle_timeout,
+        HttpReadIdleTimeout::from_ms(500)
+    );
+}
