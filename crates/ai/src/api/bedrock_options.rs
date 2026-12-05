@@ -96,6 +96,7 @@ impl From<crate::types::StreamOptions> for BedrockStreamOptions {
             cache_retention,
             session_id: _,
             websocket_connect_timeout_ms: _,
+            websocket_idle_timeout_ms: _,
             metadata,
         } = options;
         Self {

@@ -67,3 +67,57 @@ async fn provider_failures_end_the_stream_with_an_error() {
         Some("provider_failed: down")
     );
 }
+
+#[tokio::test]
+async fn provider_streams_forward_distinct_timeout_options_on_the_wire() {
+    let (mut session, mut child, _errors) = provider_session().await;
+    let registration = session
+        .take_provider_registrations()
+        .pop()
+        .expect("one provider");
+    let stream_simple = Arc::clone(
+        registration
+            .config
+            .stream_simple
+            .as_ref()
+            .expect("the proxy is bound"),
+    );
+    let model = support::demo_model();
+    let options = pi_ai::types::SimpleStreamOptions {
+        timeout_ms: Some(9_000),
+        websocket_connect_timeout_ms: Some(1_500),
+        websocket_idle_timeout_ms: Some(4_500),
+        ..pi_ai::types::SimpleStreamOptions::default()
+    };
+    let stream = stream_simple(&model, &pi_ai::types::Context::default(), Some(&options));
+    let Some(Frame::CallProvider { call, request, .. }) = child.read_frame().await.expect("call")
+    else {
+        panic!("the host sends a call provider");
+    };
+    assert_eq!(request["options"]["timeoutMs"], serde_json::json!(9_000));
+    assert_eq!(
+        request["options"]["websocketConnectTimeoutMs"],
+        serde_json::json!(1_500)
+    );
+    assert_eq!(
+        request["options"]["websocketIdleTimeoutMs"],
+        serde_json::json!(4_500)
+    );
+    let message = assistant_message(&model);
+    child
+        .write_frame(&Frame::StreamEvent {
+            call,
+            event: serde_json::to_value(AssistantMessageEvent::Done {
+                reason: StopReason::Stop,
+                message,
+            })
+            .expect("event"),
+        })
+        .await
+        .expect("stream event");
+    child
+        .write_frame(&Frame::StreamEnd { call })
+        .await
+        .expect("stream end");
+    let _ = stream.result().await;
+}

@@ -719,12 +719,18 @@ fn option_structs_carry_the_pure_data_fields() {
         cache_retention: Some(CacheRetention::Long),
         session_id: Some("affinity".to_string()),
         websocket_connect_timeout_ms: Some(5_000),
+        websocket_idle_timeout_ms: Some(12_000),
         ..pi_ai::types::StreamOptions::default()
     };
     assert_eq!(options.timeout_ms, None);
     assert_eq!(options.max_retry_delay_ms, None);
     assert_eq!(options.transport, Some(Transport::Auto));
     assert_eq!(options.cache_retention, Some(CacheRetention::Long));
+    assert_eq!(options.websocket_idle_timeout_ms, Some(12_000));
+    assert_eq!(
+        pi_ai::types::SimpleStreamOptions::from_stream(&options).websocket_idle_timeout_ms,
+        Some(12_000)
+    );
 
     let simple = pi_ai::types::SimpleStreamOptions {
         reasoning: Some(ThinkingLevel::Xhigh),

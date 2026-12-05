@@ -146,6 +146,7 @@ fn provider_request(
             "cacheRetention": options.cache_retention,
             "sessionId": options.session_id,
             "websocketConnectTimeoutMs": options.websocket_connect_timeout_ms,
+            "websocketIdleTimeoutMs": options.websocket_idle_timeout_ms,
             "metadata": options.metadata,
             "toolChoice": options.tool_choice,
             "reasoning": options.reasoning,

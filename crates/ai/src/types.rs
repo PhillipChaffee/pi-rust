@@ -897,8 +897,13 @@ pub struct StreamOptions {
     pub session_id: Option<String>,
     /// WebSocket connect timeout in milliseconds for providers that support
     /// WebSocket transports. This covers the connection/open handshake only;
-    /// stream idleness after connection uses `timeout_ms`.
+    /// stream idleness after connection uses `websocket_idle_timeout_ms` (or
+    /// `timeout_ms` when `websocket_idle_timeout_ms` is unset).
     pub websocket_connect_timeout_ms: Option<u64>,
+    /// WebSocket read-idle timeout in milliseconds for providers that enforce
+    /// per-read inactivity timers directly. `Some(0)` disables the read-idle
+    /// timer and takes precedence over `timeout_ms`.
+    pub websocket_idle_timeout_ms: Option<u64>,
     /// Optional metadata to include in API requests. Providers extract the
     /// fields they understand and ignore the rest. For example, Anthropic uses
     /// `user_id` for abuse tracking and rate limiting.
@@ -1012,6 +1017,8 @@ pub struct SimpleStreamOptions {
     pub session_id: Option<String>,
     /// WebSocket connect timeout in milliseconds.
     pub websocket_connect_timeout_ms: Option<u64>,
+    /// WebSocket read-idle timeout in milliseconds (`Some(0)` disables it).
+    pub websocket_idle_timeout_ms: Option<u64>,
     /// Optional metadata to include in API requests.
     pub metadata: Option<BTreeMap<String, JsonValue>>,
     /// Provider-neutral tool selection for simple requests. When omitted,
@@ -1050,6 +1057,7 @@ impl SimpleStreamOptions {
             cache_retention: options.cache_retention,
             session_id: options.session_id.clone(),
             websocket_connect_timeout_ms: options.websocket_connect_timeout_ms,
+            websocket_idle_timeout_ms: options.websocket_idle_timeout_ms,
             metadata: options.metadata.clone(),
             tool_choice: None,
             reasoning: None,

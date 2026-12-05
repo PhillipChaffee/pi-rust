@@ -298,6 +298,7 @@ impl Provider for TestProvider {
             cache_retention: options.cache_retention,
             session_id: options.session_id.clone(),
             websocket_connect_timeout_ms: options.websocket_connect_timeout_ms,
+            websocket_idle_timeout_ms: options.websocket_idle_timeout_ms,
             metadata: options.metadata.clone(),
         });
         self.stream(model, context, as_stream.as_ref())
