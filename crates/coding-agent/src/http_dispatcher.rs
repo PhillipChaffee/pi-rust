@@ -1,15 +1,17 @@
-//! HTTP dispatcher settings, upstream's `src/core/http-dispatcher.ts` at
-//! pin `60e7e76bd7ea25cad1dd6f3f1ce0d18814a42759`.
+//! HTTP dispatcher settings and configuration, upstream's
+//! `src/core/http-dispatcher.ts` at pin
+//! `60e7e76bd7ea25cad1dd6f3f1ce0d18814a42759`.
 //!
 //! Upstream installs an undici `EnvHttpProxyAgent` as the process-global
-//! dispatcher with idle/header timeouts and tunnels; that machinery is
-//! Node-specific and has no Rust counterpart — the process-default HTTP
-//! client is the reqwest-backed `HttpClient` seam in pi-ai, whose per-call
-//! timeout fields carry the timeout knob at consumer sites. What ports is
-//! the settings vocabulary: the parse/format pair the settings UI round-trips
-//! and the proxy-env application, restated for Rust because edition 2024
-//! makes `std::env::set_var` unsafe and this workspace forbids `unsafe` —
-//! the caller applies the returned pairs through its own environment seam.
+//! dispatcher with idle/header timeouts and tunnels. The port applies the same
+//! settings proxy fallback and inactivity read timeout (`reqwest`
+//! `read_timeout`, `0` disabled) onto the process-default reqwest facade in
+//! `pi-ai` without mutating process environment variables (edition 2024 makes
+//! `std::env::set_var` unsafe and this workspace forbids `unsafe`).
+//!
+//! Restatement: `reqwest` uses standard absolute-form forwarding for plain HTTP
+//! proxy requests and `CONNECT` for HTTPS targets; it does not duplicate
+//! Undici's `CONNECT`-for-plain-HTTP tunneling mechanism.
 
 use serde_json::Value;
 
@@ -139,6 +141,45 @@ pub fn http_proxy_env_overrides(
         .filter(|name| lookup(name).is_none())
         .map(|name| (name.to_string(), proxy.to_string()))
         .collect()
+}
+
+/// Apply the settings `httpProxy` fallback to the process-default HTTP client
+/// without mutating process environment variables, upstream's
+/// `applyHttpProxySettings`.
+///
+/// A blank value clears the settings fallback (leaving process environment
+/// proxy variables in effect). When non-blank, it acts as the fallback for
+/// unset `HTTP_PROXY` and `HTTPS_PROXY` while preserving any explicitly set
+/// (including explicitly empty) environment variables.
+///
+/// # Errors
+/// Returns an error if the underlying reqwest client cannot rebuild.
+pub fn apply_http_proxy_settings(http_proxy: Option<&str>) -> Result<(), String> {
+    let proxy = http_proxy
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    pi_ai::http::update_default_http_proxy(proxy).map_err(|error| error.to_string())
+}
+
+/// Configure the process-default HTTP client's inactivity read timeout,
+/// upstream's `configureHttpDispatcher`.
+///
+/// Passing `None` applies [`DEFAULT_HTTP_IDLE_TIMEOUT_MS`]; passing `Some(0)`
+/// disables the inactivity timeout. Negative values fail with upstream's
+/// invalid-timeout wording.
+///
+/// # Errors
+/// Returns an error if `timeout_ms` is negative or if the underlying reqwest
+/// client cannot rebuild.
+pub fn configure_http_dispatcher(timeout_ms: Option<i64>) -> Result<(), String> {
+    let raw = timeout_ms.unwrap_or(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
+    let Some(normalized) = parse_http_idle_timeout_ms(&Value::from(raw)) else {
+        return Err(format!("Invalid HTTP idle timeout: {raw}"));
+    };
+    let idle_timeout_ms = u64::try_from(normalized).ok().filter(|ms| *ms > 0);
+    pi_ai::http::update_default_http_idle_timeout(idle_timeout_ms)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

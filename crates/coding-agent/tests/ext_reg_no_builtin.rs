@@ -116,6 +116,7 @@ async fn no_tools_propagates_through_service_session_creation() {
                 ..DefaultResourceLoaderOptions::default()
             }),
             resource_loader_reload_options: None,
+            offline: false,
         },
     )
     .await

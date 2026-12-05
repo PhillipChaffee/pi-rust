@@ -211,6 +211,9 @@ pub struct InteractiveModeOptions {
     /// Skip the `fd`/`rg` prefetch. The acceptance suites run `init` headless
     /// and must not reach the network for a missing managed tool.
     pub skip_managed_tool_setup: bool,
+    /// Disable automatic network fetches (such as managed tool downloads)
+    /// while keeping local tool discovery intact.
+    pub offline: bool,
 }
 
 /// A message queued while compaction runs.

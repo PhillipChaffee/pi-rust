@@ -68,13 +68,14 @@ async fn applies_extension_flag_values_and_reports_bad_ones() {
             settings_manager: None,
             model_runtime: Some(registry.runtime().clone()),
             model_runtime_signal: None,
-            extension_flag_values: Some(std::collections::BTreeMap::from([
+            extension_flag_values: Some(indexmap::IndexMap::from([
                 ("bool_flag".to_owned(), FlagValue::Bool(false)),
                 ("text_flag".to_owned(), FlagValue::Bool(true)),
                 ("unknown".to_owned(), FlagValue::Text("x".to_owned())),
             ])),
             resource_loader_options: Some(loader_options),
             resource_loader_reload_options: None,
+            offline: false,
         },
     )
     .await
@@ -151,6 +152,7 @@ async fn flushes_queued_provider_registrations_into_the_runtime() {
             extension_flag_values: None,
             resource_loader_options: Some(loader_options),
             resource_loader_reload_options: None,
+            offline: false,
         },
     )
     .await

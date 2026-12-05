@@ -37,7 +37,7 @@ unicode-width = "0.2"
 # workspace forbids the unsafe the raw libc/libuv-equivalent calls would need.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.31", default-features = false, features = ["signal"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "poll"] }
 signal-hook = "0.4"
 
 # readkey: the physical-modifier probe of upstream's darwin N-API helper

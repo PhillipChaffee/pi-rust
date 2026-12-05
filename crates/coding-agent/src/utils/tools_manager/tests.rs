@@ -258,11 +258,15 @@ async fn an_archive_without_the_binary_reports_the_expected_layout() {
 
 #[test]
 fn the_probe_client_builds_once() {
-    probe_client().unwrap();
+    let first = probe_client();
+    let second = probe_client();
+    assert!(Arc::ptr_eq(&first, &second));
 }
 
 #[tokio::test]
 async fn the_probe_client_reads_redirects_without_following_them() {
+    use pi_ai::http::{HttpDispatcherConfig, HttpRequest, ReqwestHttpClient};
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -289,7 +293,9 @@ async fn the_probe_client_reads_redirects_without_following_them() {
             .unwrap();
     });
 
-    let client = NoRedirectProbeClient::new().unwrap();
+    let client =
+        ReqwestHttpClient::with_config_and_redirect(&HttpDispatcherConfig::default(), false)
+            .unwrap();
     let response = client
         .execute(HttpRequest {
             method: HttpMethod::Get,
@@ -316,7 +322,9 @@ async fn the_probe_client_reads_redirects_without_following_them() {
 
 #[tokio::test]
 async fn a_pre_cancelled_signal_aborts_the_probe_before_the_request() {
-    let client = NoRedirectProbeClient::new().unwrap();
+    use pi_ai::http::{HttpError, HttpRequest};
+
+    let client = probe_client();
     let signal = CancellationToken::new();
     signal.cancel();
     let error = client

@@ -77,13 +77,33 @@ pub struct CreateAgentSessionServicesOptions<S: SettingsStorageKind> {
     pub model_runtime: Option<ModelRuntime>,
     /// Cancellation for the runtime's initial refresh.
     pub model_runtime_signal: Option<CancellationToken>,
-    /// CLI-provided extension flag values, applied after the load.
-    pub extension_flag_values: Option<std::collections::BTreeMap<String, FlagValue>>,
+    /// CLI-provided extension flag values, applied after the load, in CLI
+    /// first-seen order.
+    pub extension_flag_values: Option<indexmap::IndexMap<String, FlagValue>>,
     /// Loader options; `cwd` and `agent_dir` are overwritten with the
     /// effective values.
     pub resource_loader_options: Option<DefaultResourceLoaderOptions>,
     /// The reload options, upstream's `resourceLoaderReloadOptions`.
     pub resource_loader_reload_options: Option<ResourceLoaderReloadOptions>,
+    /// Disable automatic network model-catalog refreshes (same effect as
+    /// `PI_OFFLINE` without mutating process environment variables).
+    pub offline: bool,
+}
+
+impl<S: SettingsStorageKind> Default for CreateAgentSessionServicesOptions<S> {
+    fn default() -> Self {
+        Self {
+            cwd: String::new(),
+            agent_dir: None,
+            settings_manager: None,
+            model_runtime: None,
+            model_runtime_signal: None,
+            extension_flag_values: None,
+            resource_loader_options: None,
+            resource_loader_reload_options: None,
+            offline: false,
+        }
+    }
 }
 
 impl<S: SettingsStorageKind> std::fmt::Debug for CreateAgentSessionServicesOptions<S> {
@@ -175,7 +195,7 @@ impl<S: SettingsStorageKind> std::fmt::Debug for AgentSessionServices<S> {
 /// boolean; unknown names report once as an unknown-option error.
 fn apply_extension_flag_values<S: SettingsStorageKind>(
     resource_loader: &ResourceLoaderHandle<S>,
-    extension_flag_values: Option<&std::collections::BTreeMap<String, FlagValue>>,
+    extension_flag_values: Option<&indexmap::IndexMap<String, FlagValue>>,
 ) -> Vec<AgentSessionRuntimeDiagnostic> {
     let Some(values) = extension_flag_values else {
         return Vec::new();
@@ -252,6 +272,7 @@ pub async fn create_agent_session_services<S: SettingsStorageKind>(
             auth_path: Some(format!("{agent_dir}/auth.json")),
             models_path: Some(Some(format!("{agent_dir}/models.json"))),
             signal: options.model_runtime_signal,
+            offline: options.offline,
             ..CreateModelRuntimeOptions::default()
         })
         .await

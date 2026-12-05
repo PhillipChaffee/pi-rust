@@ -308,6 +308,9 @@ pub struct DefaultResourceLoaderOptions {
     /// The append system prompt override, upstream's
     /// `appendSystemPromptOverride`.
     pub append_system_prompt_override: Option<AppendSystemPromptOverrideFn>,
+    /// Optional environment lookup forwarded to the package manager (used to
+    /// propagate `--offline` without mutating process environment variables).
+    pub env: Option<crate::config::EnvLookup>,
 }
 
 impl std::fmt::Debug for DefaultResourceLoaderOptions {
@@ -369,6 +372,7 @@ impl std::fmt::Debug for DefaultResourceLoaderOptions {
                     .map(|_| "<override>"),
             )
             .field("event_bus", &self.event_bus)
+            .field("env", &self.env.as_ref().map(|_| "<env>"))
             .finish()
     }
 }
@@ -695,7 +699,7 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
             agent_dir: agent_dir.clone(),
             settings: Arc::clone(&settings_manager),
             command_runner: None,
-            env: None,
+            env: options.env,
             http_client: None,
         });
         let (load_extensions_fn, extension_loader) = options.load_extensions_fn.map_or_else(

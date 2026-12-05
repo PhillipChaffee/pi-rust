@@ -471,6 +471,7 @@ pub struct ProcessTerminal {
     write_log_path: PathBuf,
     input_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     stop_flag: Arc<AtomicBool>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
     /// The SIGWINCH source the resize notification polls, restating
     /// upstream's `process.stdout.on("resize")`.
     #[cfg(unix)]
@@ -536,6 +537,7 @@ impl ProcessTerminal {
             key_parser: None,
             input_rx: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            reader_thread: None,
             #[cfg(unix)]
             sigwinch: None,
             #[cfg(not(unix))]
@@ -569,6 +571,7 @@ impl ProcessTerminal {
             key_parser: None,
             input_rx: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            reader_thread: None,
             #[cfg(unix)]
             sigwinch: None,
             #[cfg(not(unix))]
@@ -950,13 +953,26 @@ impl Terminal for ProcessTerminal {
         // See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
         self.query_and_enable_kitty_protocol();
 
-        // Spawn the stdin byte feed. The reader exits on EOF, an error, or
-        // the stop flag.
+        // Stop any previous reader before spawning a fresh one so restarting
+        // or handing stdin off from a startup TUI never leaves two threads
+        // racing on stdin.
+        self.stop_reader_thread();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        self.stop_flag = Arc::clone(&stop_flag);
         let (input_tx, input_rx) = std::sync::mpsc::channel();
         self.input_rx = Some(input_rx);
-        let stop_flag = Arc::clone(&self.stop_flag);
-        let mut source: Box<dyn Read + Send> = Box::new(std::io::stdin());
-        std::thread::spawn(move || read_input_chunks(&mut source, &input_tx, &stop_flag));
+        self.reader_thread = Some(std::thread::spawn(move || {
+            #[cfg(unix)]
+            {
+                let mut stdin = std::io::stdin();
+                read_fd_input_chunks(&mut stdin, &input_tx, &stop_flag);
+            }
+            #[cfg(not(unix))]
+            {
+                let mut source: Box<dyn Read + Send> = Box::new(std::io::stdin());
+                read_input_chunks(&mut source, &input_tx, &stop_flag);
+            }
+        }));
     }
 
     fn stop(&mut self) {
@@ -997,11 +1013,12 @@ impl Terminal for ProcessTerminal {
             self.sigwinch = ();
         }
 
-        // Pause stdin restated: the reader stops consuming on the stop flag
-        // and the channel drops, so buffered input (e.g., Ctrl+D) is never
+        // Pause stdin restated: the reader stops consuming on the stop flag,
+        // joins before returning so a subsequent terminal owns stdin cleanly,
+        // and the channel drops so buffered input (e.g., Ctrl+D) is never
         // re-interpreted after raw mode is disabled.
         self.input_rx = None;
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_reader_thread();
 
         // Restore raw mode state
         self.backend.restore_raw();
@@ -1187,10 +1204,24 @@ impl ProcessTerminal {
         }
     }
 
+    fn stop_reader_thread(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
     fn env_dimension(&self, key: &str) -> Option<u16> {
         (self.env_lookup)(key)
             .and_then(|value| value.parse::<u16>().ok())
             .filter(|&dimension| dimension > 0)
+    }
+}
+
+impl Drop for ProcessTerminal {
+    fn drop(&mut self) {
+        self.clear_progress_keepalive();
+        self.stop_reader_thread();
     }
 }
 
@@ -1277,6 +1308,45 @@ const fn civil_from_days(days: i64) -> (i64, u32, u32) {
         month as u32,
         day as u32,
     )
+}
+
+/// Reads raw bytes from a pollable Unix file descriptor until EOF, error, or
+/// stop.
+///
+/// Wakes promptly on stop so a subsequent terminal (such as interactive mode
+/// after a startup prompt) takes over stdin without losing bytes to a leftover
+/// blocking read.
+#[cfg(unix)]
+pub fn read_fd_input_chunks<R: Read + std::os::fd::AsFd>(
+    source: &mut R,
+    input_tx: &std::sync::mpsc::Sender<Vec<u8>>,
+    stop_flag: &AtomicBool,
+) {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+    let mut chunk = [0_u8; READ_CHUNK_BYTES];
+    while !stop_flag.load(Ordering::Relaxed) {
+        let mut fds = [PollFd::new(source.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(15_u16)) {
+            Ok(0) | Err(nix::errno::Errno::EINTR) => {}
+            Ok(_) => {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                match source.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(length) => {
+                        if input_tx.send(chunk[..length].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 /// Reads raw stdin bytes in chunks until EOF, an error, or the stop flag,

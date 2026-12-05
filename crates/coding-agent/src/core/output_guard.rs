@@ -192,6 +192,55 @@ pub async fn flush_raw_stdout() {
     let _ = write_raw_stdout_chunk("", &writer).await;
 }
 
+/// A writer that routes incidental output to stderr while stdout takeover is
+/// active, and to stdout otherwise.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RoutedStdout;
+
+impl std::io::Write for RoutedStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if stdout_is_taken_over() {
+            std::io::stderr().write(buf)
+        } else {
+            std::io::stdout().write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if stdout_is_taken_over() {
+            std::io::stderr().flush()
+        } else {
+            std::io::stdout().flush()
+        }
+    }
+}
+
+/// RAII guard that activates stdout takeover when requested and restores
+/// normal stdout routing on drop.
+#[derive(Debug)]
+pub struct StdoutTakeoverGuard {
+    active: bool,
+}
+
+impl StdoutTakeoverGuard {
+    /// Activate stdout takeover when `take_over` is true.
+    #[must_use]
+    pub fn new(take_over: bool) -> Self {
+        if take_over {
+            take_over_stdout();
+        }
+        Self { active: take_over }
+    }
+}
+
+impl Drop for StdoutTakeoverGuard {
+    fn drop(&mut self) {
+        if self.active {
+            restore_stdout();
+        }
+    }
+}
+
 /// Install an injectable raw writer for tests; returns the previous value.
 pub fn set_raw_writer_for_test(writer: Option<RawStdoutWriter>) -> Option<RawStdoutWriter> {
     let mut state = takeover()

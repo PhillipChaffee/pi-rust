@@ -97,6 +97,9 @@ pub struct CreateModelRuntimeOptions {
     /// Skip initial catalog and availability refresh. Static models remain
     /// available. Defaults to true.
     pub refresh_on_create: Option<bool>,
+    /// Disable automatic model-catalog network refreshes without mutating
+    /// process environment variables (same effect as `PI_OFFLINE`).
+    pub offline: bool,
 }
 
 /// The auth overrides a request-time resolution takes, upstream's
@@ -340,7 +343,7 @@ impl ModelRuntime {
                 }
             })
             .collect::<Vec<_>>();
-        let model_network_enabled = std::env::var_os("PI_OFFLINE").is_none();
+        let model_network_enabled = !options.offline && std::env::var_os("PI_OFFLINE").is_none();
         let models = create_models(Some(pi_ai::models::CreateModelsOptions {
             credentials: Some(Arc::clone(&credentials_trait)),
             models_store: Some(Arc::clone(&models_store)),
@@ -2041,6 +2044,7 @@ impl std::fmt::Debug for CreateModelRuntimeOptions {
             .field("catalog_base_url", &self.catalog_base_url)
             .field("signal", &self.signal)
             .field("refresh_on_create", &self.refresh_on_create)
+            .field("offline", &self.offline)
             .finish()
     }
 }
