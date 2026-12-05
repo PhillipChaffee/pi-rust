@@ -174,7 +174,7 @@ pub struct ExtensionBindings {
     /// The run mode.
     pub mode: Option<ExtensionMode>,
     /// The bound `ctx.ui` handle, upstream's `uiContext`.
-    pub ui_context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub ui_context: Option<Arc<dyn crate::extensions::host::UiCallHandler>>,
     /// The command-context replace/reload handlers.
     pub command_context_actions: Option<CommandContextActions>,
     /// Per-runner factory building command-context handlers bound to each

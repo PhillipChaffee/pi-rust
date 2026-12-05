@@ -182,7 +182,7 @@ async fn context_accessors_bind_default_and_fail_stale() {
     let bound = HandlerContext::new(
         "/tmp/project".to_string(),
         crate::extensions::reasons::ExtensionMode::Rpc,
-        Some(Arc::new("ui".to_string())),
+        Some(crate::modes::rpc::rpc_mode::RpcUiContext::new()),
         manager,
         registry.clone(),
         always_active(),

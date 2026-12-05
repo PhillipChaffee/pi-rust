@@ -17,7 +17,6 @@ use crate::extensions::api::PendingProviderRegistration;
 use crate::extensions::runtime::{Extension, ExtensionError, HandlerContext};
 use crate::source_info::SourceInfo;
 
-use super::context::UiCallHandler;
 use super::{ExtensionIdentity, WireError};
 
 mod call;
@@ -55,8 +54,6 @@ pub struct HostConnectOptions {
     pub source_info: SourceInfo,
     /// The context the session answers context calls from.
     pub context: SharedContext,
-    /// The UI pass-through, absent when no UI is bound.
-    pub ui: Option<Arc<dyn UiCallHandler>>,
     /// The listener a crash or handler failure reports to.
     pub error_listener: Option<ErrorListener>,
 }
@@ -74,7 +71,6 @@ impl std::fmt::Debug for HostConnectOptions {
             .field("resolved_path", &self.resolved_path)
             .field("source_info", &self.source_info)
             .field("context_bound", &bound)
-            .field("has_ui", &self.ui.is_some())
             .field("has_error_listener", &self.error_listener.is_some())
             .finish()
     }

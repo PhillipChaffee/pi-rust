@@ -76,10 +76,17 @@ async fn offline_registry() -> ModelRegistry {
 }
 
 async fn test_context(actions: ContextActions) -> HandlerContext {
+    test_context_with_ui(actions, None).await
+}
+
+async fn test_context_with_ui(
+    actions: ContextActions,
+    ui: Option<Arc<dyn UiCallHandler>>,
+) -> HandlerContext {
     HandlerContext::new(
         "/tmp/project".to_string(),
         ExtensionMode::Print,
-        None,
+        ui,
         plain_manager(),
         offline_registry().await,
         Arc::new(|| Ok(())),

@@ -22,7 +22,6 @@
 //! - `user_bash` carries only `handled` (#148), so the handler-supplied result
 //!   arm has no counterpart and the command always executes.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -139,9 +138,81 @@ struct RpcUiState {
 /// custom components, autocomplete, theme, editor component, tool expansion)
 /// are inert in upstream's RPC context and have no counterpart until the
 /// interactive surface types `ctx.ui` (#132).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RpcUiContext {
-    state: Mutex<RpcUiState>,
+    state: Arc<Mutex<RpcUiState>>,
+}
+
+impl crate::extensions::host::UiCallHandler for RpcUiContext {
+    fn call(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> pi_ai::types::BoxedFuture<'static, Result<Value, crate::extensions::host::HostCallError>>
+    {
+        use crate::extensions::host::HostCallError;
+
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "method", rename_all = "snake_case")]
+        enum Dialog {
+            Confirm {
+                title: String,
+                message: String,
+            },
+            Select {
+                title: String,
+                options: Vec<String>,
+            },
+            Input {
+                title: String,
+                placeholder: Option<String>,
+            },
+        }
+        let ui = self.clone();
+        let method = method.to_owned();
+        Box::pin(async move {
+            if !matches!(method.as_str(), "confirm" | "select" | "input") {
+                return Err(HostCallError::unknown_method(&method));
+            }
+            let Some(Value::Object(mut params)) = params else {
+                return Err(HostCallError::new(
+                    "invalid_params",
+                    "UI parameters must be an object",
+                ));
+            };
+            let timeout = params
+                .get("timeout")
+                .map(|value| {
+                    value.as_u64().ok_or_else(|| {
+                        HostCallError::new(
+                            "invalid_params",
+                            "dialog timeout must be an unsigned integer",
+                        )
+                    })
+                })
+                .transpose()?;
+            let dialog_options = Some(DialogOptions {
+                timeout,
+                signal: None,
+            });
+            params.insert("method".to_owned(), Value::String(method));
+            let dialog: Dialog = serde_json::from_value(Value::Object(params))
+                .map_err(|error| HostCallError::new("invalid_params", error.to_string()))?;
+            Ok(match dialog {
+                Dialog::Confirm { title, message } => {
+                    Value::Bool(ui.confirm(title, message, dialog_options).await)
+                }
+                Dialog::Select { title, options } => ui
+                    .select(title, options, dialog_options)
+                    .await
+                    .map_or(Value::Null, Value::String),
+                Dialog::Input { title, placeholder } => ui
+                    .input(title, placeholder, dialog_options)
+                    .await
+                    .map_or(Value::Null, Value::String),
+            })
+        })
+    }
 }
 
 impl RpcUiContext {
@@ -162,14 +233,15 @@ impl RpcUiContext {
 
     /// Permanently close the UI channel and cancel every pending extension UI
     /// dialog so active and subsequent waiters unwind with their default values
-    /// during shutdown instead of hanging.
-    pub fn cancel_pending(&self) {
+    /// during shutdown instead of hanging. Returns whether any dialogs were pending.
+    #[must_use]
+    pub fn cancel_pending(&self) -> bool {
         let drained: Vec<_> = {
             let mut state = lock_map(&self.state);
             state.closed = true;
             state.pending.drain().collect()
         };
-        drop(drained);
+        !drained.is_empty()
     }
 
     /// Emit one dialog request and wait for its reply, upstream's
@@ -421,7 +493,7 @@ where
     S: SettingsStorageKind,
 {
     let shutdown = Arc::clone(shutdown_requested);
-    let ui_handle: Arc<dyn Any + Send + Sync> = ui.clone();
+    let ui_handle: Arc<dyn crate::extensions::host::UiCallHandler> = ui.clone();
     session
         .bind_extensions(ExtensionBindings {
             mode: Some(ExtensionMode::Rpc),
@@ -559,12 +631,6 @@ where
         }),
     );
 
-    if let Ok(session) = handle.current_session().await
-        && let Err(error) = rebind(&session, &handle, &ui, &state, &shutdown_requested).await
-    {
-        report_error(&error);
-    }
-
     let (signal_sender, mut signal_receiver) = mpsc::unbounded_channel::<(i32, bool)>();
     let signal_tasks = spawn_signal_tasks(&signal_sender);
 
@@ -573,7 +639,21 @@ where
     let (worker_done_tx, mut worker_done_rx) = oneshot::channel::<()>();
     let worker_handle = handle.clone();
     let worker_shutdown = Arc::clone(&shutdown_requested);
+    let worker_ui = Arc::clone(&ui);
+    let worker_state = Arc::clone(&state);
     let worker_task = tokio::spawn(async move {
+        if let Ok(session) = worker_handle.current_session().await
+            && let Err(error) = rebind(
+                &session,
+                &worker_handle,
+                &worker_ui,
+                &worker_state,
+                &worker_shutdown,
+            )
+            .await
+        {
+            report_error(&error);
+        }
         while let Some(item) = cmd_rx.recv().await {
             match item {
                 WorkerItem::ImmediateResponse(response) => {
@@ -595,6 +675,7 @@ where
     let mut control_tasks: JoinSet<()> = JoinSet::new();
     let mut cmd_sender = Some(cmd_tx);
     let mut input_closed = false;
+    let mut eof_deadline = None;
     let mut drain_control_tasks = false;
     let mut exit_code = 0;
     let mut flush = true;
@@ -617,6 +698,12 @@ where
                 }
             }
             Some(_) = control_tasks.join_next(), if !control_tasks.is_empty() => {}
+            () = async {
+                match eof_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => break,
             _ = &mut worker_done_rx => {
                 drain_control_tasks = true;
                 break;
@@ -633,7 +720,9 @@ where
                 } else {
                     input_closed = true;
                     cmd_sender = None;
-                    ui.cancel_pending();
+                    if ui.cancel_pending() {
+                        eof_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                    }
                 }
             }
         }
@@ -643,8 +732,9 @@ where
     for task in signal_tasks {
         task.abort();
     }
-    ui.cancel_pending();
+    let _ = ui.cancel_pending();
     worker_task.abort();
+    let _ = worker_task.await;
     if drain_control_tasks {
         while control_tasks.join_next().await.is_some() {}
     } else {
@@ -659,9 +749,10 @@ where
             unsubscribe();
         }
     }
-    handle.dispose().await;
+    handle.terminate().await;
     if flush {
-        flush_raw_stdout().await;
+        // A disconnected client can leave stdout retrying transient backpressure forever.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), flush_raw_stdout()).await;
     }
     exit_code
 }

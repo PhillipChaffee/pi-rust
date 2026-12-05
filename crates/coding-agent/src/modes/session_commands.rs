@@ -108,6 +108,8 @@ enum ControllerCommand<S: SettingsStorageKind> {
 pub struct SessionCommandHandle<S: SettingsStorageKind> {
     tx: mpsc::UnboundedSender<ControllerCommand<S>>,
     state: watch::Receiver<RuntimeSessionState<S>>,
+    terminal: Arc<tokio::sync::Notify>,
+    terminated: watch::Receiver<bool>,
 }
 
 impl<S: SettingsStorageKind> Clone for SessionCommandHandle<S> {
@@ -115,6 +117,8 @@ impl<S: SettingsStorageKind> Clone for SessionCommandHandle<S> {
         Self {
             tx: self.tx.clone(),
             state: self.state.clone(),
+            terminal: Arc::clone(&self.terminal),
+            terminated: self.terminated.clone(),
         }
     }
 }
@@ -135,9 +139,12 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         let initial = Arc::clone(runtime.session());
         let (state_tx, state_rx) = watch::channel(RuntimeSessionState::Ready(initial));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (terminated_tx, terminated_rx) = watch::channel(false);
         let handle = Self {
             tx: cmd_tx,
             state: state_rx,
+            terminal: Arc::new(tokio::sync::Notify::new()),
+            terminated: terminated_rx,
         };
         let rebind_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let rebind_handle = handle.clone();
@@ -153,7 +160,14 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
                 }
             })
         })));
-        tokio::spawn(run_owner_loop(runtime, cmd_rx, state_tx, rebind_error));
+        tokio::spawn(run_owner_loop(
+            runtime,
+            cmd_rx,
+            state_tx,
+            rebind_error,
+            Arc::clone(&handle.terminal),
+            terminated_tx,
+        ));
         handle
     }
 
@@ -341,6 +355,20 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         }
     }
 
+    /// Cancel an in-flight lifecycle operation and retire owned native children.
+    pub async fn terminate(&self) {
+        self.terminal.notify_one();
+        let mut terminated = self.terminated.clone();
+        loop {
+            if *terminated.borrow_and_update() {
+                break;
+            }
+            if terminated.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     async fn new_session_from(
         &self,
         origin: Option<AssertActiveFn>,
@@ -500,17 +528,45 @@ fn settle_replacement<S: SettingsStorageKind, T>(
     }
 }
 
+async fn run_owner_loop<S: SettingsStorageKind>(
+    runtime: AgentSessionRuntime<S>,
+    cmd_rx: mpsc::UnboundedReceiver<ControllerCommand<S>>,
+    state_tx: watch::Sender<RuntimeSessionState<S>>,
+    rebind_error: Arc<Mutex<Option<String>>>,
+    terminal: Arc<tokio::sync::Notify>,
+    terminated: watch::Sender<bool>,
+) {
+    let mut runtime_slot = Some(runtime);
+    tokio::select! {
+        () = terminal.notified() => {}
+        () = drive_owner_loop(&mut runtime_slot, cmd_rx, &state_tx, &rebind_error) => {}
+    }
+    let _ = state_tx.send(RuntimeSessionState::Replacing);
+    if let Some(mut runtime) = runtime_slot.take() {
+        let session = Arc::clone(runtime.session());
+        let loader = session.with_resource_loader(
+            crate::resource_loader::DefaultResourceLoader::default_native_extension_loader,
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), runtime.dispose()).await;
+        session.dispose();
+        if let Some(loader) = loader {
+            loader.invalidate().await;
+        }
+    }
+    let _ = state_tx.send(RuntimeSessionState::Closed);
+    let _ = terminated.send(true);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the owner loop serializes every lifecycle mutation in one linear dispatch"
 )]
-async fn run_owner_loop<S: SettingsStorageKind>(
-    runtime: AgentSessionRuntime<S>,
+async fn drive_owner_loop<S: SettingsStorageKind>(
+    runtime_slot: &mut Option<AgentSessionRuntime<S>>,
     mut cmd_rx: mpsc::UnboundedReceiver<ControllerCommand<S>>,
-    state_tx: watch::Sender<RuntimeSessionState<S>>,
-    rebind_error: Arc<Mutex<Option<String>>>,
+    state_tx: &watch::Sender<RuntimeSessionState<S>>,
+    rebind_error: &Arc<Mutex<Option<String>>>,
 ) {
-    let mut runtime_slot = Some(runtime);
     while let Some(command) = cmd_rx.recv().await {
         match command {
             ControllerCommand::NewSession {
@@ -528,7 +584,7 @@ async fn run_owner_loop<S: SettingsStorageKind>(
                     continue;
                 }
                 let _ = state_tx.send(RuntimeSessionState::Replacing);
-                clear_rebind_error(&rebind_error);
+                clear_rebind_error(rebind_error);
                 let core_setup: Option<NewSessionSetup> = setup.map(|setup| {
                     let boxed: NewSessionSetup = Box::new(move |manager| setup(manager));
                     boxed
@@ -549,8 +605,7 @@ async fn run_owner_loop<S: SettingsStorageKind>(
                 } else {
                     Err("Session runtime is closed".to_owned())
                 };
-                let settled =
-                    settle_replacement(&mut runtime_slot, &state_tx, &rebind_error, result);
+                let settled = settle_replacement(runtime_slot, state_tx, rebind_error, result);
                 let _ = reply.send(settled);
             }
             ControllerCommand::Fork {
@@ -568,7 +623,7 @@ async fn run_owner_loop<S: SettingsStorageKind>(
                     continue;
                 }
                 let _ = state_tx.send(RuntimeSessionState::Replacing);
-                clear_rebind_error(&rebind_error);
+                clear_rebind_error(rebind_error);
                 let result = if let Some(runtime) = runtime_slot.as_mut() {
                     runtime
                         .fork(
@@ -587,8 +642,7 @@ async fn run_owner_loop<S: SettingsStorageKind>(
                 } else {
                     Err("Session runtime is closed".to_owned())
                 };
-                let settled =
-                    settle_replacement(&mut runtime_slot, &state_tx, &rebind_error, result);
+                let settled = settle_replacement(runtime_slot, state_tx, rebind_error, result);
                 let _ = reply.send(settled);
             }
             ControllerCommand::SwitchSession {
@@ -605,7 +659,7 @@ async fn run_owner_loop<S: SettingsStorageKind>(
                     continue;
                 }
                 let _ = state_tx.send(RuntimeSessionState::Replacing);
-                clear_rebind_error(&rebind_error);
+                clear_rebind_error(rebind_error);
                 let result = if let Some(runtime) = runtime_slot.as_mut() {
                     runtime
                         .switch_session(
@@ -625,8 +679,7 @@ async fn run_owner_loop<S: SettingsStorageKind>(
                 } else {
                     Err("Session runtime is closed".to_owned())
                 };
-                let settled =
-                    settle_replacement(&mut runtime_slot, &state_tx, &rebind_error, result);
+                let settled = settle_replacement(runtime_slot, state_tx, rebind_error, result);
                 let _ = reply.send(settled);
             }
             ControllerCommand::NavigateTree {
@@ -676,18 +729,20 @@ async fn run_owner_loop<S: SettingsStorageKind>(
                 }
             }
             ControllerCommand::Dispose { reply } => {
-                if let Some(mut runtime) = runtime_slot.take() {
+                if let Some(runtime) = runtime_slot.as_mut() {
                     let _ = state_tx.send(RuntimeSessionState::Replacing);
                     runtime.dispose().await;
+                    if let Some(loader) = runtime.session().with_resource_loader(
+                        crate::resource_loader::DefaultResourceLoader::default_native_extension_loader,
+                    ) {
+                        loader.invalidate().await;
+                    }
                 }
+                runtime_slot.take();
                 let _ = state_tx.send(RuntimeSessionState::Closed);
                 let _ = reply.send(());
             }
             ControllerCommand::_Marker(_) => {}
         }
     }
-    if let Some(mut runtime) = runtime_slot.take() {
-        runtime.dispose().await;
-    }
-    let _ = state_tx.send(RuntimeSessionState::Closed);
 }

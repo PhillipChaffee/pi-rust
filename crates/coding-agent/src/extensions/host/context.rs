@@ -98,10 +98,9 @@ impl fmt::Display for HostCallError {
 
 impl std::error::Error for HostCallError {}
 
-/// The UI pass-through seam a `ui_call` reaches. The interactive surfaces
-/// bind their own implementation (the interactive ticket); without one the
-/// session answers `unsupported`.
-pub trait UiCallHandler: Send + Sync {
+/// The mode capability a `ui_call` reaches through its invocation context.
+/// Without a bound capability the session answers `unsupported`.
+pub trait UiCallHandler: std::any::Any + Send + Sync {
     /// Run one UI method, answering with its value or an in-scope failure.
     fn call(
         &self,
@@ -112,10 +111,6 @@ pub trait UiCallHandler: Send + Sync {
 
 /// Answer one `context_call` from the whitelist.
 ///
-/// `has_ui` is the session's binding truth, not the context's carried
-/// handle: ADR 0010 makes an unbound UI read as absent even when a stale
-/// context handle survives.
-///
 /// # Errors
 ///
 /// Returns an in-scope [`HostCallError`] for an unknown method, malformed
@@ -124,7 +119,6 @@ pub(super) fn call_context(
     context: &HandlerContext,
     method: &str,
     params: Option<&Value>,
-    has_ui: bool,
     signal_id: &mut dyn FnMut(&AbortSignal) -> u64,
 ) -> Result<Value, HostCallError> {
     match method {
@@ -133,7 +127,10 @@ pub(super) fn call_context(
             .mode()
             .map(|mode| Value::from(mode_name(mode)))
             .map_err(HostCallError::stale),
-        "has_ui" => Ok(Value::Bool(has_ui)),
+        "has_ui" => context
+            .has_ui()
+            .map(Value::Bool)
+            .map_err(HostCallError::stale),
         "model" => json_value(context.get_model().map_err(HostCallError::stale)?),
         "scoped_models" => options::scoped_models_to_wire(
             &context.get_scoped_models().map_err(HostCallError::stale)?,

@@ -528,7 +528,10 @@ fn rpc_confirm_before_switch_extension(
                                     .ui()
                                     .ok()
                                     .flatten()
-                                    .and_then(|any| any.downcast::<RpcUiContext>().ok())
+                                    .and_then(|ui| {
+                                        let any: Arc<dyn std::any::Any + Send + Sync> = ui;
+                                        any.downcast::<RpcUiContext>().ok()
+                                    })
                                     .expect("RpcUiContext bound");
                                 let confirmed = ui
                                     .confirm(
@@ -638,6 +641,57 @@ async fn rpc_input_demux_delivers_ui_response_during_replacement_while_get_state
 }
 
 #[tokio::test]
+async fn rpc_eof_drains_slow_bash_and_queued_get_state() {
+    let fixture = Fixture::new();
+    let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
+    let session = Arc::clone(runtime.session());
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(serialize_json_line(&json!({
+        "id": "slow-bash",
+        "type": "bash",
+        "command": "sleep 2; printf 'drained bash'"
+    })))
+    .expect("send bash");
+    tx.send(serialize_json_line(&json!({
+        "id": "queued-state",
+        "type": "get_state"
+    })))
+    .expect("send get_state");
+    drop(tx);
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), run_rpc_mode(runtime, rx))
+            .await
+            .expect("ordinary commands drain after EOF"),
+        0
+    );
+    let lines = captured.parsed();
+    let replies: Vec<_> = lines
+        .iter()
+        .filter(|line| line["type"] == "response")
+        .collect();
+    assert_eq!(replies.len(), 2, "{lines:?}");
+    assert_eq!(replies[0]["id"], "slow-bash");
+    assert_eq!(replies[0]["success"], true);
+    assert_eq!(replies[0]["data"]["exitCode"], 0);
+    assert_eq!(replies[0]["data"]["output"], "drained bash");
+    assert_eq!(replies[1]["id"], "queued-state");
+    assert_eq!(replies[1]["success"], true);
+    assert!(
+        serde_json::to_value(&session.agent().state().messages)
+            .expect("serialize transcript")
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["role"] == "bashExecution"
+                && message["output"] == "drained bash"
+                && message["exitCode"] == 0)
+    );
+}
+
+#[tokio::test]
 async fn rpc_ui_cancel_pending_unwinds_waiters_and_sync_jsonl_reader_frames_lf_only() {
     let ui = RpcUiContext::new();
     let _captured = CapturedStdout::new();
@@ -645,8 +699,13 @@ async fn rpc_ui_cancel_pending_unwinds_waiters_and_sync_jsonl_reader_frames_lf_o
     let waiter =
         tokio::spawn(async move { ui_wait.confirm("t".to_owned(), "m".to_owned(), None).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    ui.cancel_pending();
+    assert!(ui.cancel_pending());
     assert!(!waiter.await.expect("waiter resolves cleanly"));
+    assert!(!ui.cancel_pending());
+    assert!(
+        !ui.confirm("late".to_owned(), "closed".to_owned(), None)
+            .await
+    );
 
     let payload = "{\"a\":\"x\u{2028}y\"}\r\n{\"b\":2}\n{\"tail\":3}";
     let mut rx = spawn_sync_jsonl_reader(std::io::Cursor::new(payload.as_bytes().to_vec()));
@@ -1060,7 +1119,10 @@ fn rpc_shutdown_dialog_extension(
                                     .ui()
                                     .ok()
                                     .flatten()
-                                    .and_then(|any| any.downcast::<RpcUiContext>().ok())
+                                    .and_then(|ui| {
+                                        let any: Arc<dyn std::any::Any + Send + Sync> = ui;
+                                        any.downcast::<RpcUiContext>().ok()
+                                    })
                                     .expect("RpcUiContext bound");
                                 let confirmed = ui
                                     .confirm(
@@ -1101,12 +1163,10 @@ fn rpc_shutdown_dialog_extension(
                                     }
                                 ) {
                                     quit_shutdowns.fetch_add(1, Ordering::SeqCst);
-                                    if let Some(ui) = ctx
-                                        .ui()
-                                        .ok()
-                                        .flatten()
-                                        .and_then(|any| any.downcast::<RpcUiContext>().ok())
-                                    {
+                                    if let Some(ui) = ctx.ui().ok().flatten().and_then(|ui| {
+                                        let any: Arc<dyn std::any::Any + Send + Sync> = ui;
+                                        any.downcast::<RpcUiContext>().ok()
+                                    }) {
                                         late_dialog_calls.fetch_add(1, Ordering::SeqCst);
                                         let _ = ui
                                             .confirm(
@@ -1344,6 +1404,10 @@ async fn rpc_session_replacement_releases_previous_session_while_runtime_is_live
 struct NativeChildCleanup {
     pid_file: std::path::PathBuf,
 }
+
+#[cfg(unix)]
+#[path = "common/native_rpc_ui.rs"]
+mod native_rpc_ui;
 
 #[cfg(unix)]
 impl NativeChildCleanup {

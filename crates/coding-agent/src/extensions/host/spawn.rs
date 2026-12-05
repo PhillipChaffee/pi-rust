@@ -229,8 +229,13 @@ impl ExtensionProcess {
     /// Close stdin (the child sees end of stream), wait out the grace, then
     /// kill. Drop alone kills immediately.
     async fn shutdown(&mut self) {
-        let _ = self.session.close().await;
-        if timeout(self.grace, self.child.wait()).await.is_err() {
+        if timeout(self.grace, async {
+            let _ = self.session.close().await;
+            let _ = self.child.wait().await;
+        })
+        .await
+        .is_err()
+        {
             let _ = self.child.start_kill();
             let _ = self.child.wait().await;
         }
@@ -526,7 +531,6 @@ impl ExtensionLoader {
                     },
                 ),
                 context: Arc::clone(&self.context),
-                ui: None,
                 error_listener: Some(self.relay()),
             },
         );
@@ -536,9 +540,10 @@ impl ExtensionLoader {
     }
 
     async fn retire(&self, sessions: Vec<CachedSession>) {
-        for mut cached in sessions {
+        futures_util::future::join_all(sessions.into_iter().map(|mut cached| async move {
             cached.process.shutdown().await;
-        }
+        }))
+        .await;
     }
 }
 

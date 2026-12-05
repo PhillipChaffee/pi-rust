@@ -91,8 +91,7 @@ pub(super) async fn connect_options(
         path: "/ext/demo".to_string(),
         resolved_path: "/ext/demo".to_string(),
         source_info: source_info(),
-        context: shared_context(test_context(actions).await),
-        ui,
+        context: shared_context(test_context_with_ui(actions, ui).await),
         error_listener: None,
     }
 }
@@ -104,7 +103,14 @@ pub(super) async fn start_event(
     actions: ContextActions,
 ) -> (u64, JoinHandle<HandlerResult>) {
     let handler = handler(session, event.channel());
-    let context = test_context(actions).await;
+    let ui = session
+        .core
+        .context
+        .lock()
+        .expect("context")
+        .as_ref()
+        .and_then(|context| context.ui().expect("active context"));
+    let context = test_context_with_ui(actions, ui).await;
     let task = tokio::spawn(async move { handler(event, context).await });
     let Some(Frame::CallEvent { call, .. }) = child.read_frame().await.expect("call") else {
         panic!("the host sends a call event");

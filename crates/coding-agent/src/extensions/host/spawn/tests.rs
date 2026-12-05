@@ -411,7 +411,6 @@ fn the_spawn_surfaces_render() {
                 &SyntheticSourceOptions::default(),
             ),
             context: SharedContext::default(),
-            ui: None,
             error_listener: None,
         },
     );

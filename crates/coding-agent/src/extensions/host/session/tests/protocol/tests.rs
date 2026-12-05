@@ -141,7 +141,6 @@ async fn a_malformed_frame_fails_the_registration_pass() {
         resolved_path: "/ext/demo".to_string(),
         source_info: source_info(),
         context: shared_context(test_context(ContextActions::default()).await),
-        ui: None,
         error_listener: None,
     };
     let (host_io, mut child_io) = tokio::io::duplex(1 << 20);

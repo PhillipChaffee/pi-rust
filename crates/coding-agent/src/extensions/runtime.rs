@@ -400,7 +400,7 @@ pub struct HandlerContext {
 struct ContextInner {
     cwd: String,
     mode: crate::extensions::reasons::ExtensionMode,
-    ui: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ui: Option<Arc<dyn crate::extensions::host::UiCallHandler>>,
     session_manager: crate::session_manager::SessionManager,
     model_registry: crate::model_registry::ModelRegistry,
     assert_active: AssertActiveFn,
@@ -417,7 +417,7 @@ impl HandlerContext {
     pub fn new(
         cwd: String,
         mode: crate::extensions::reasons::ExtensionMode,
-        ui: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        ui: Option<Arc<dyn crate::extensions::host::UiCallHandler>>,
         session_manager: crate::session_manager::SessionManager,
         model_registry: crate::model_registry::ModelRegistry,
         assert_active: AssertActiveFn,
@@ -471,12 +471,12 @@ impl HandlerContext {
         Ok(self.inner.ui.is_some())
     }
 
-    /// The bound UI handle, upstream's `ctx.ui`; the interactive surface
-    /// downcasts (#132).
+    /// The bound UI capability, upstream's `ctx.ui`. In-process handlers may
+    /// downcast it to the mode's concrete surface.
     ///
     /// # Errors
     /// When the runtime is stale.
-    pub fn ui(&self) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, String> {
+    pub fn ui(&self) -> Result<Option<Arc<dyn crate::extensions::host::UiCallHandler>>, String> {
         self.assert_active()?;
         Ok(self.inner.ui.clone())
     }

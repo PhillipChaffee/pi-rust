@@ -1,14 +1,14 @@
 //! The session's shared state, handshake, and registration pass.
 
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::extensions::runtime::{ExtensionError, HandlerContext};
 
-use super::super::context::{HostCallError, UiCallHandler};
+use super::super::context::HostCallError;
 use super::super::link::Link;
 use super::super::payload::events::EVENT_CHANNELS;
 use super::super::{EXTENSION_PROTOCOL_VERSION, ExtensionIdentity, Frame, WireError};
@@ -26,7 +26,6 @@ pub(super) struct SignalAbort {
 pub(super) struct SessionCore<T> {
     pub(super) link: Mutex<Link<T>>,
     pub(super) context: SharedContext,
-    pub(super) ui: Option<Arc<dyn UiCallHandler>>,
     error_listener: Option<ErrorListener>,
     path: String,
     next_call: AtomicU64,
@@ -45,7 +44,6 @@ where
         Ok(Self {
             link: Mutex::new(Link::new(io)?),
             context: options.context.clone(),
-            ui: options.ui.clone(),
             error_listener: options.error_listener.clone(),
             path: options.path.clone(),
             next_call: AtomicU64::new(0),
