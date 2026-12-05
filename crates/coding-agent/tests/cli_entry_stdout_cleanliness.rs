@@ -334,18 +334,7 @@ fn dispatch_precedence_auth_package_config_version_and_export() {
     assert!(list_cmd.stdout.contains("No packages installed."));
 
     let session_dir = temp.path().join("sessions");
-    std::fs::create_dir_all(&session_dir).unwrap();
-    let mut sm = SessionManager::create(
-        &project_dir.display().to_string(),
-        Some(&session_dir.display().to_string()),
-        Some(NewSessionOptions {
-            id: Some("export-sess-1".to_owned()),
-            parent_session: None,
-        }),
-    )
-    .unwrap();
-    sm.append_session_info("Export Demo").unwrap();
-    let session_file = sm.session_file().unwrap().to_owned();
+    let session_file = seed_session(&project_dir, &session_dir, "export-sess-1", "Export Demo");
     let html_out = temp.path().join("exported.html");
     let exported = run_pi(
         &project_dir,
@@ -362,6 +351,33 @@ fn dispatch_precedence_auth_package_config_version_and_export() {
     assert!(export_missing.stderr.contains("Error:"));
 }
 
+fn flush_assistant_message() -> pi_agent_core::types::AgentMessage {
+    pi_agent_core::types::AgentMessage::Standard(pi_ai::types::Message::Assistant(
+        pi_ai::types::AssistantMessage {
+            content: vec![pi_ai::types::AssistantBlock::Text(
+                pi_ai::types::TextContent {
+                    text: "seeded".to_owned(),
+                    text_signature: None,
+                },
+            )],
+            api: pi_ai::types::Api::from("openai-completions"),
+            provider: pi_ai::types::ProviderId::from("openai"),
+            model: "test-model".to_owned(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            diagnostics: None,
+            usage: pi_ai::types::Usage::default(),
+            stop_reason: pi_ai::types::StopReason::Stop,
+            deferred: None,
+            error_message: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp: 1,
+        },
+    ))
+}
+
 fn seed_session(project_dir: &Path, session_dir: &Path, id: &str, name: &str) -> String {
     std::fs::create_dir_all(session_dir).unwrap();
     let mut sm = SessionManager::create(
@@ -374,6 +390,7 @@ fn seed_session(project_dir: &Path, session_dir: &Path, id: &str, name: &str) ->
     )
     .unwrap();
     sm.append_session_info(name).unwrap();
+    sm.append_message(flush_assistant_message()).unwrap();
     sm.session_file().unwrap().to_owned()
 }
 
@@ -836,4 +853,117 @@ async fn real_binary_json_and_rpc_modes_run_against_loopback_provider() {
         .expect("get_state response");
     assert_eq!(state["success"], true);
     assert_eq!(state["data"]["model"]["id"], "loopback-1");
+}
+
+#[test]
+fn real_binary_covers_list_models_settings_errors_benchmark_and_session_flags() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let project_dir = temp.path().join("project");
+    let session_dir = temp.path().join("sessions");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    write_loopback_models_json(&agent_dir, "http://127.0.0.1:9/v1");
+    seed_session(&project_dir, &session_dir, "reuse-1", "Reuse");
+
+    let list_all = run_pi(&project_dir, &agent_dir, &["--list-models"], &[]);
+    assert_eq!(list_all.code, 0, "stderr: {}", list_all.stderr);
+    assert!(list_all.stdout.contains("loopback-1"));
+
+    let list_search = run_pi(
+        &project_dir,
+        &agent_dir,
+        &["--list-models", "loopback"],
+        &[],
+    );
+    assert_eq!(list_search.code, 0, "stderr: {}", list_search.stderr);
+    assert!(list_search.stdout.contains("loopback-1"));
+
+    let bench_err = run_pi(
+        &project_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-session",
+            "--model",
+            "loopback/loopback-1",
+            "-p",
+            "hi",
+        ],
+        &[("PI_STARTUP_BENCHMARK", "1")],
+    );
+    assert_eq!(bench_err.code, 1);
+    assert!(
+        bench_err
+            .stderr
+            .contains("PI_STARTUP_BENCHMARK only supports interactive mode")
+    );
+
+    let broken_ext = project_dir.join("broken-ext");
+    std::fs::write(&broken_ext, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&broken_ext, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let broken_ext_run = run_pi(
+        &project_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-session",
+            "-e",
+            &broken_ext.display().to_string(),
+            "-p",
+            "hi",
+        ],
+        &[],
+    );
+    assert_eq!(broken_ext_run.code, 1, "stderr: {}", broken_ext_run.stderr);
+    assert!(
+        broken_ext_run
+            .stderr
+            .contains("Start without extensions using"),
+        "stderr: {}",
+        broken_ext_run.stderr
+    );
+
+    let bad_session_dir = run_pi(
+        &project_dir,
+        &agent_dir,
+        &["--session-dir", "file://remote-host/sessions", "--help"],
+        &[],
+    );
+    assert_eq!(
+        bad_session_dir.code, 1,
+        "stderr: {}",
+        bad_session_dir.stderr
+    );
+
+    // Valid httpProxy exercises settings_http_proxy + apply_http_proxy_settings; negative timeout fails cleanly.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "httpProxy": "http://127.0.0.1:9999" }).to_string(),
+    )
+    .unwrap();
+    let proxy_help = run_pi(&project_dir, &agent_dir, &["--no-session", "--help"], &[]);
+    assert_eq!(proxy_help.code, 0, "stderr: {}", proxy_help.stderr);
+
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "httpIdleTimeoutMs": -5 }).to_string(),
+    )
+    .unwrap();
+    let bad_timeout = run_pi(&project_dir, &agent_dir, &["--no-session", "--help"], &[]);
+    assert_eq!(bad_timeout.code, 1, "stderr: {}", bad_timeout.stderr);
+
+    // Valid settings + PI_SESSION_DIR + --name + --continue + --session-id coverage.
+    std::fs::write(agent_dir.join("settings.json"), "{}").unwrap();
+    let named_help = run_pi(
+        &project_dir,
+        &agent_dir,
+        &["--name", "Valid Name", "--continue", "--help"],
+        &[(ENV_SESSION_DIR, &session_dir.display().to_string())],
+    );
+    assert_eq!(named_help.code, 0, "stderr: {}", named_help.stderr);
 }

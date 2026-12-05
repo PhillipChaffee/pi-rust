@@ -197,3 +197,148 @@ fn interactive_notifications_remain_silent_through_the_public_adapter() {
     assert!(diagnostic.contains("mode: Tui"));
     assert!(diagnostic.contains("has_ui: false"));
 }
+
+fn build_trust_extension_load_result(
+    decision: Option<crate::extensions::results::ProjectTrustResult>,
+) -> ExtensionLoadResult {
+    use crate::core::event_bus::EventBus;
+    use crate::extensions::api::{ExtensionApi, ExtensionRuntime};
+    use crate::extensions::results::HandlerResult;
+    use crate::extensions::runtime::Extension;
+    use crate::resource_loader::ExtensionEntry;
+    use crate::source_info::{SyntheticSourceOptions, create_synthetic_source_info};
+
+    let ext = Arc::new(Extension::new(
+        "trust-ext".to_owned(),
+        "trust-ext".to_owned(),
+        false,
+        create_synthetic_source_info("trust-ext", &SyntheticSourceOptions::default()),
+    ));
+    let api = ExtensionApi::new(
+        Arc::clone(&ext),
+        ExtensionRuntime::new(),
+        EventBus::default(),
+        "/project".to_owned(),
+    );
+    let registered = api.on(
+        "project_trust",
+        Arc::new(move |_event, _ctx| {
+            let decision = decision.clone();
+            Box::pin(
+                async move { decision.map_or(HandlerResult::None, HandlerResult::ProjectTrust) },
+            )
+        }),
+    );
+    assert!(registered.is_ok());
+    ExtensionLoadResult {
+        extensions: vec![ExtensionEntry {
+            path: "trust-ext".to_owned(),
+            resolved_path: "trust-ext".to_owned(),
+            hidden: false,
+            source_info: None,
+            record: Some(ext),
+        }],
+        errors: Vec::new(),
+        runtime: ExtensionRuntime::new(),
+    }
+}
+
+#[tokio::test]
+async fn loaded_extension_trust_gate_handles_decisions_modes_and_injected_runtime() {
+    use crate::extensions::api::ExtensionRuntime;
+    use crate::extensions::results::{ProjectTrustDecision, ProjectTrustResult};
+
+    let model_runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+        credentials: Some(Arc::new(crate::auth_storage::AuthStorage::<
+            crate::auth_storage::InMemoryAuthStorageBackend,
+        >::in_memory(&serde_json::Map::new()))),
+        models_path: Some(None),
+        models_store: Some(Arc::new(InMemoryCodingAgentModelsStore::default())),
+        allow_model_network: false,
+        refresh_on_create: Some(false),
+        offline: true,
+        ..CreateModelRuntimeOptions::default()
+    })
+    .await;
+    assert!(model_runtime.is_ok());
+    let Ok(model_runtime) = model_runtime else {
+        return;
+    };
+
+    for (mode, has_ui) in [
+        (AppMode::Interactive, true),
+        (AppMode::Print, false),
+        (AppMode::Json, false),
+        (AppMode::Rpc, false),
+    ] {
+        let trust_ctx = Arc::new(context(mode, has_ui));
+        let empty_gate = LoadedExtensionTrustGate::new(
+            &ExtensionLoadResult {
+                extensions: Vec::new(),
+                errors: Vec::new(),
+                runtime: ExtensionRuntime::new(),
+            },
+            &trust_ctx,
+            None,
+        );
+        assert!(format!("{empty_gate:?}").contains("LoadedExtensionTrustGate"));
+        let (outcome, errs) = empty_gate
+            .emit_project_trust(&ExtensionTrustEvent {
+                cwd: "/project".to_owned(),
+            })
+            .await;
+        assert!(outcome.is_none());
+        assert!(errs.is_empty());
+    }
+
+    let trust_ctx = Arc::new(context(AppMode::Interactive, true));
+    let no_gate = LoadedExtensionTrustGate::new(
+        &build_trust_extension_load_result(Some(ProjectTrustResult {
+            trusted: Some(ProjectTrustDecision::No),
+            remember: Some(true),
+        })),
+        &trust_ctx,
+        Some(model_runtime.clone()),
+    );
+    let (no_outcome, no_errs) = no_gate
+        .emit_project_trust(&ExtensionTrustEvent {
+            cwd: "/project".to_owned(),
+        })
+        .await;
+    assert!(matches!(
+        no_outcome,
+        Some(ExtensionTrustOutcome {
+            trusted_is_yes: false,
+            remember: true,
+        })
+    ));
+    assert!(no_errs.is_empty());
+
+    let undecided_gate = LoadedExtensionTrustGate::new(
+        &build_trust_extension_load_result(Some(ProjectTrustResult {
+            trusted: Some(ProjectTrustDecision::Undecided),
+            remember: None,
+        })),
+        &trust_ctx,
+        None,
+    );
+    let (undecided, _) = undecided_gate
+        .emit_project_trust(&ExtensionTrustEvent {
+            cwd: "/project".to_owned(),
+        })
+        .await;
+    assert!(undecided.is_none());
+
+    let fallthrough_gate = LoadedExtensionTrustGate::new(
+        &build_trust_extension_load_result(None),
+        &trust_ctx,
+        Some(model_runtime),
+    );
+    let (fallthrough, errs) = fallthrough_gate
+        .emit_project_trust(&ExtensionTrustEvent {
+            cwd: "/project".to_owned(),
+        })
+        .await;
+    assert!(fallthrough.is_none());
+    assert!(errs.is_empty());
+}

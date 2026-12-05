@@ -28,9 +28,8 @@ use pi_coding_agent::config::{
 
 #[test]
 fn the_pi_bin_target_runs_and_exits_cleanly() {
-    // the scaffold bin ships the provisional `pi` name; it exits 0 doing
-    // nothing until the CLI dispatch lands
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+        .arg("--version")
         .status()
         .expect("the pi bin target runs");
 

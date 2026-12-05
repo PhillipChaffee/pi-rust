@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use common::agent_session::{RuntimeFactoryOptions, runtime_factory};
-use common::sdk_fixture::{Fixture, faux_model, registry_with_faux};
+use common::sdk_fixture::{Fixture, assistant_message, faux_model, registry_with_faux};
 
 struct CapturedStdout {
     buffer: Arc<Mutex<Vec<u8>>>,
@@ -303,6 +303,9 @@ async fn print_mode_exercises_all_six_actions_setup_persistence_nested_continuat
     other_manager
         .append_session_info("switched-target")
         .expect("name");
+    other_manager
+        .append_message(assistant_message("seeded"))
+        .expect("flush session file");
     let other_path = other_manager.session_file().expect("path").to_owned();
 
     let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -653,5 +656,143 @@ async fn rpc_ui_cancel_pending_unwinds_waiters_and_sync_jsonl_reader_frames_lf_o
     assert_eq!(
         decoded,
         vec!["{\"a\":\"x\u{2028}y\"}", "{\"b\":2}", "{\"tail\":3}"]
+    );
+}
+
+#[tokio::test]
+async fn session_command_handle_direct_actions_debug_and_closed_after_dispose() {
+    let fixture = Fixture::new();
+    let extensions: Arc<dyn Fn() -> Vec<InlineExtension> + Send + Sync> = Arc::new(Vec::new);
+    let runtime = build_runtime(&fixture, false, extensions).await;
+    let handle = SessionCommandHandle::spawn(
+        runtime,
+        Arc::new(|_session, _handle| Box::pin(async { Ok(()) })),
+    );
+
+    assert!(format!("{handle:?}").contains("SessionCommandHandle"));
+    let snap = handle.state_snapshot();
+    assert!(format!("{snap:?}").contains("Ready"));
+    assert!(matches!(snap, RuntimeSessionState::Ready(_)));
+
+    let session = handle.current_session().await.expect("ready session");
+    session
+        .prompt("hello".to_owned(), None)
+        .await
+        .expect("prompt succeeds");
+    let leaf = session.leaf_id().expect("leaf");
+
+    let nav = handle
+        .navigate_tree(leaf.clone(), NavigateTreeOptions::default())
+        .await
+        .expect("navigate_tree");
+    assert!(!nav.cancelled);
+    handle.reload().await.expect("reload");
+
+    let forked = handle
+        .fork(
+            leaf,
+            Some(pi_coding_agent::extensions::reasons::ForkPosition::Before),
+            None,
+        )
+        .await
+        .expect("fork before");
+    assert!(!forked.cancelled);
+
+    handle.dispose().await;
+    // Second dispose is a safe no-op.
+    handle.dispose().await;
+    assert!(matches!(
+        handle.state_snapshot(),
+        RuntimeSessionState::Closed
+    ));
+    assert!(format!("{:?}", handle.state_snapshot()).contains("Closed"));
+    assert!(handle.current_session().await.is_err());
+    assert!(
+        handle
+            .new_session(NewSessionOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(handle.fork("missing".to_owned(), None, None).await.is_err());
+    assert!(
+        handle
+            .switch_session("missing".to_owned(), SwitchSessionOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        handle
+            .navigate_tree("missing".to_owned(), NavigateTreeOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(handle.reload().await.is_err());
+}
+
+#[tokio::test]
+async fn print_mode_text_output_and_rpc_commands_and_parse_error_paths() {
+    let fixture = Fixture::new();
+    let extensions: Arc<dyn Fn() -> Vec<InlineExtension> + Send + Sync> = Arc::new(|| {
+        vec![InlineExtension {
+            name: Some("slash-ext".to_owned()),
+            hidden: false,
+            factory: Arc::new(|api: Arc<ExtensionApi>| {
+                Box::pin(async move {
+                    api.register_command(
+                        "ping".to_owned(),
+                        Some("ping desc".to_owned()),
+                        Arc::new(|_args, _ctx| Box::pin(async {})),
+                    )?;
+                    Ok(())
+                })
+            }),
+        }]
+    });
+
+    let runtime = build_runtime(&fixture, false, Arc::clone(&extensions)).await;
+    let captured = CapturedStdout::new();
+    let code = Box::pin(run_print_mode(
+        runtime,
+        PrintModeOptions {
+            mode: PrintModeKind::Text,
+            initial_message: Some("first".to_owned()),
+            initial_images: Vec::new(),
+            messages: vec!["second".to_owned()],
+        },
+    ))
+    .await;
+    assert_eq!(code, 0);
+    assert!(captured.text().contains("faux-reply"));
+
+    let rpc_runtime = build_runtime(&fixture, false, extensions).await;
+    take_over_stdout();
+    let rpc_captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send("{not-valid-json".to_owned()).unwrap();
+    tx.send(serialize_json_line(&json!({
+        "id": "cmds-1",
+        "type": "get_commands"
+    })))
+    .unwrap();
+    drop(tx);
+    let rpc_code = run_rpc_mode(rpc_runtime, rx).await;
+    assert_eq!(rpc_code, 0);
+    let lines = rpc_captured.parsed();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["command"] == "parse" && l["success"] == false)
+    );
+    let cmds = lines
+        .iter()
+        .find(|l| l["id"] == "cmds-1")
+        .expect("get_commands response");
+    assert_eq!(cmds["success"], true);
+    assert!(
+        cmds["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "ping")
     );
 }
