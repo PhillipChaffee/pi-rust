@@ -7,9 +7,11 @@
 //! asks for shutdown after the agent settles.
 //!
 //! Input lines demux immediately so `extension_ui_response` replies resolve
-//! pending extension dialogs even while the ordered command worker awaits a
-//! lifecycle mutation or `get_state`. All six extension command-context
-//! lifecycle actions bind through [`SessionCommandHandle`].
+//! pending extension dialogs and cancellation control commands (`abort`,
+//! `abort_bash`, `abort_retry`) run without queueing behind long-running work
+//! or blocking the input demux while a lifecycle replacement awaits UI. All six
+//! extension command-context lifecycle actions bind through
+//! [`SessionCommandHandle`].
 //!
 //! Restatements recorded here:
 //! - Upstream's `process.exit` and `Promise<never>` become the returned exit
@@ -35,6 +37,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 use crate::core::agent_session::AgentSession;
 use crate::core::agent_session::AgentSessionEvent;
@@ -123,6 +126,12 @@ pub struct DialogOptions {
     pub timeout: Option<u64>,
 }
 
+#[derive(Debug, Default)]
+struct RpcUiState {
+    closed: bool,
+    pending: HashMap<String, oneshot::Sender<RpcExtensionUiResponse>>,
+}
+
 /// The RPC mode's extension UI surface, upstream's
 /// `createExtensionUIContext`.
 ///
@@ -132,7 +141,7 @@ pub struct DialogOptions {
 /// interactive surface types `ctx.ui` (#132).
 #[derive(Debug, Default)]
 pub struct RpcUiContext {
-    pending: Mutex<HashMap<String, oneshot::Sender<RpcExtensionUiResponse>>>,
+    state: Mutex<RpcUiState>,
 }
 
 impl RpcUiContext {
@@ -145,16 +154,21 @@ impl RpcUiContext {
     /// Resolve the pending request a stdin reply names, upstream's
     /// `pendingExtensionRequests.get(response.id)`.
     pub fn handle_response(&self, response: RpcExtensionUiResponse) {
-        let sender = lock_map(&self.pending).remove(&response.id);
+        let sender = lock_map(&self.state).pending.remove(&response.id);
         if let Some(sender) = sender {
             let _ = sender.send(response);
         }
     }
 
-    /// Cancel every pending extension UI dialog so waiters unwind with their
-    /// default values during shutdown instead of hanging.
+    /// Permanently close the UI channel and cancel every pending extension UI
+    /// dialog so active and subsequent waiters unwind with their default values
+    /// during shutdown instead of hanging.
     pub fn cancel_pending(&self) {
-        let drained: Vec<_> = lock_map(&self.pending).drain().collect();
+        let drained: Vec<_> = {
+            let mut state = lock_map(&self.state);
+            state.closed = true;
+            state.pending.drain().collect()
+        };
         drop(drained);
     }
 
@@ -173,7 +187,13 @@ impl RpcUiContext {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
-        lock_map(&self.pending).insert(id.clone(), sender);
+        {
+            let mut state = lock_map(&self.state);
+            if state.closed {
+                return default;
+            }
+            state.pending.insert(id.clone(), sender);
+        }
         output(&to_json(&request(&id)).unwrap_or(Value::Null));
         let aborted = async {
             match &options.signal {
@@ -196,7 +216,7 @@ impl RpcUiContext {
             () = aborted => None,
             () = timed_out => None,
         };
-        lock_map(&self.pending).remove(&id);
+        lock_map(&self.state).pending.remove(&id);
         response.map_or(default, parse)
     }
 
@@ -459,6 +479,36 @@ where
     Ok(())
 }
 
+const fn is_control_command(command: &RpcCommand) -> bool {
+    matches!(
+        command,
+        RpcCommand::Abort { .. } | RpcCommand::AbortBash { .. } | RpcCommand::AbortRetry { .. }
+    )
+}
+
+async fn dispatch_command<S>(command: RpcCommand, handle: &SessionCommandHandle<S>)
+where
+    S: SettingsStorageKind,
+{
+    let command_id = command.id().map(str::to_owned);
+    let command_type = command.type_name();
+    match handle_command(command, handle).await {
+        Ok(Some(response)) => {
+            output(&response);
+            wait_for_raw_stdout_backpressure().await;
+        }
+        Ok(None) => {}
+        Err(message) => {
+            output(&error_response(
+                command_id.as_deref(),
+                command_type,
+                &message,
+            ));
+            wait_for_raw_stdout_backpressure().await;
+        }
+    }
+}
+
 enum WorkerItem {
     Command(RpcCommand),
     ImmediateResponse(Value),
@@ -468,9 +518,10 @@ enum WorkerItem {
 ///
 /// Takes ownership of `runtime` so lifecycle actions serialize through
 /// [`SessionCommandHandle`] while the input demux routes
-/// `extension_ui_response` lines immediately without blocking on pending
-/// commands or replacements. Returns the process exit code: `0` on stdin EOF
-/// or an extension shutdown, `143`/`129` on `SIGTERM`/`SIGHUP`.
+/// `extension_ui_response` replies and cancellation control commands
+/// immediately without blocking on pending commands or replacements. Returns
+/// the process exit code: `0` on stdin EOF or an extension shutdown,
+/// `143`/`129` on `SIGTERM`/`SIGHUP`.
 #[expect(
     clippy::too_many_lines,
     reason = "the demux loop, command worker wiring, signal handling, and teardown stay together so shutdown invariants stay visible"
@@ -530,23 +581,7 @@ where
                     wait_for_raw_stdout_backpressure().await;
                 }
                 WorkerItem::Command(command) => {
-                    let command_id = command.id().map(str::to_owned);
-                    let command_type = command.type_name();
-                    match handle_command(command, &worker_handle).await {
-                        Ok(Some(response)) => {
-                            output(&response);
-                            wait_for_raw_stdout_backpressure().await;
-                        }
-                        Ok(None) => {}
-                        Err(message) => {
-                            output(&error_response(
-                                command_id.as_deref(),
-                                command_type,
-                                &message,
-                            ));
-                            wait_for_raw_stdout_backpressure().await;
-                        }
-                    }
+                    dispatch_command(command, &worker_handle).await;
                 }
             }
             if worker_shutdown.load(Ordering::Relaxed) {
@@ -557,8 +592,10 @@ where
         let _ = worker_done_tx.send(());
     });
 
+    let mut control_tasks: JoinSet<()> = JoinSet::new();
     let mut cmd_sender = Some(cmd_tx);
     let mut input_closed = false;
+    let mut drain_control_tasks = false;
     let mut exit_code = 0;
     let mut flush = true;
     loop {
@@ -579,15 +616,24 @@ where
                     break;
                 }
             }
+            Some(_) = control_tasks.join_next(), if !control_tasks.is_empty() => {}
             _ = &mut worker_done_rx => {
+                drain_control_tasks = true;
                 break;
             }
             line = lines.recv(), if !input_closed => {
                 if let Some(line) = line {
-                    demux_input_line(&line, cmd_sender.as_ref(), &ui);
+                    demux_input_line(
+                        &line,
+                        cmd_sender.as_ref(),
+                        &ui,
+                        &handle,
+                        &mut control_tasks,
+                    );
                 } else {
                     input_closed = true;
                     cmd_sender = None;
+                    ui.cancel_pending();
                 }
             }
         }
@@ -599,6 +645,11 @@ where
     }
     ui.cancel_pending();
     worker_task.abort();
+    if drain_control_tasks {
+        while control_tasks.join_next().await.is_some() {}
+    } else {
+        control_tasks.abort_all();
+    }
     {
         let mut subscriptions = lock_map(&state);
         if let Some(unsubscribe) = subscriptions.unsubscribe.take() {
@@ -646,10 +697,12 @@ fn spawn_signal_tasks(sender: &mpsc::UnboundedSender<(i32, bool)>) -> Vec<JoinHa
     }
 }
 
-fn demux_input_line(
+fn demux_input_line<S: SettingsStorageKind>(
     line: &str,
     cmd_tx: Option<&mpsc::UnboundedSender<WorkerItem>>,
     ui: &Arc<RpcUiContext>,
+    handle: &SessionCommandHandle<S>,
+    control_tasks: &mut JoinSet<()>,
 ) {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(parsed) => parsed,
@@ -696,6 +749,14 @@ fn demux_input_line(
             return;
         }
     };
+
+    if is_control_command(&command) {
+        let handle = handle.clone();
+        control_tasks.spawn(async move {
+            dispatch_command(command, &handle).await;
+        });
+        return;
+    }
 
     if let Some(tx) = cmd_tx {
         let _ = tx.send(WorkerItem::Command(command));
