@@ -57,15 +57,17 @@ jobs:
           backend: local
           cache-links: "true"
           raise-dirty-page-limits: "false"
+      - name: Identify tracked build inputs
+        id: inputs
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       # llvm-cov cleans workspace products from target before each run. The
       # compiler's content store survives that clean; coverage data does not.
-      - name: Restore mbx store
+      - name: Cache mbx store
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-        id: store
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.cache/mbx
-          key: mbx-test-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: mbx-test-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ steps.inputs.outputs.tree }}
           restore-keys: mbx-test-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       # cargo-llvm-cov is not preinstalled on the runner and a fresh repo has
       # no rust-cache entry for it; pinned download with embedded digest, the
@@ -143,7 +145,6 @@ jobs:
       # Both percentage floors pass; the same headroom rule gives
       # 1,058 + 62 = 1,120 for the interactive frame's emitted instances.
       - name: Coverage gate (lines 95, regions 94; uncovered functions — 1120 max)
-        id: coverage
         env:
           MBX_EVENTS: "1"
           MBX_EVENTS_MAX_SIZE: 128MiB
@@ -152,11 +153,9 @@ jobs:
           xvfb-run -a mbx llvm-cov nextest --workspace --no-fail-fast --ignore-filename-regex '(^|/)tests\.rs$' --fail-under-lines 95 --fail-under-regions 94 --fail-uncovered-functions 1120 --lcov --output-path lcov.info
           jq -sc --argjson start "$start" '
             map(select(.ts_ms >= $start and .type == "action" and .unit_kind == "test")) |
-            {total:length, rebuilt:map(select(.outcome.kind != "hit") | .crate_name)}
-          ' "$(mbx cache dir)"/sessions/v1/*.jsonl > "$RUNNER_TEMP/coverage-units.json"
-          jq '{total, rebuilt:(.rebuilt | length), examples:.rebuilt[:10]}' "$RUNNER_TEMP/coverage-units.json"
-          # Reusing a few newly compiled links costs less than transmitting the whole store again.
-          echo "refresh=$(jq '.total > 0 and (.rebuilt | length) >= .total / 4' "$RUNNER_TEMP/coverage-units.json")" >> "$GITHUB_OUTPUT"
+            map(select(.outcome.kind != "hit") | .crate_name) as $rebuilt |
+            {total:length, rebuilt:($rebuilt | length), examples:$rebuilt[:10]}
+          ' "$(mbx cache dir)"/sessions/v1/*.jsonl
       # The gate's thresholds are the only failure signal, and --lcov
       # suppresses the per-file table. Print the totals and the uncovered
       # function count on every run, pass or fail, so a red gate names the
@@ -214,12 +213,6 @@ jobs:
         uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329  # v2
         with:
           file: lcov.info
-      - name: Save mbx store
-        if: steps.store.outputs.cache-primary-key != '' && steps.store.outputs.cache-hit != 'true' && (steps.store.outputs.cache-matched-key == '' || steps.coverage.outputs.refresh == 'true')
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: ~/.cache/mbx
-          key: ${{ steps.store.outputs.cache-primary-key }}
 
   doc-comments:
     runs-on: ubuntu-latest
