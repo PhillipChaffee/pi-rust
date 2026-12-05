@@ -292,7 +292,9 @@ async fn http_idle_timeout_leaves_request_deadline_unset_while_provider_retry_ti
         Vec::new(),
     )
     .await;
-    assert_eq!(idle_only.options.expect("captured").timeout_ms, None);
+    let idle_only_options = idle_only.options.expect("captured");
+    assert_eq!(idle_only_options.timeout_ms, None);
+    assert_eq!(idle_only_options.websocket_idle_timeout_ms, Some(1234));
     idle_only.session.dispose();
 
     let explicit_deadline = capture_stream_options(
@@ -304,10 +306,9 @@ async fn http_idle_timeout_leaves_request_deadline_unset_while_provider_retry_ti
         Vec::new(),
     )
     .await;
-    assert_eq!(
-        explicit_deadline.options.expect("captured").timeout_ms,
-        Some(5678)
-    );
+    let explicit_options = explicit_deadline.options.expect("captured");
+    assert_eq!(explicit_options.timeout_ms, Some(5678));
+    assert_eq!(explicit_options.websocket_idle_timeout_ms, Some(1234));
     explicit_deadline.session.dispose();
 }
 
@@ -645,6 +646,7 @@ fn block_images_filters_tool_result_images() {
 async fn request_websocket_and_retry_values_override_settings() {
     let capture = capture_stream_options(
         Settings::from_iter([
+            ("httpIdleTimeoutMs".to_owned(), json!(1234)),
             ("websocketConnectTimeoutMs".to_owned(), json!(1234)),
             (
                 "retry".to_owned(),
@@ -653,6 +655,7 @@ async fn request_websocket_and_retry_values_override_settings() {
         ]),
         Some(SimpleStreamOptions {
             websocket_connect_timeout_ms: Some(0),
+            websocket_idle_timeout_ms: Some(0),
             max_retries: Some(5),
             max_retry_delay_ms: Some(10),
             ..SimpleStreamOptions::default()
@@ -662,6 +665,7 @@ async fn request_websocket_and_retry_values_override_settings() {
     .await;
     let options = capture.options.expect("captured");
     assert_eq!(options.websocket_connect_timeout_ms, Some(0));
+    assert_eq!(options.websocket_idle_timeout_ms, Some(0));
     assert_eq!(options.max_retries, Some(5));
     assert_eq!(options.max_retry_delay_ms, Some(10));
     capture.session.dispose();

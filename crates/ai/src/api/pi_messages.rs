@@ -278,6 +278,7 @@ impl From<StreamOptions> for PiMessagesStreamOptions {
             cache_retention,
             session_id,
             websocket_connect_timeout_ms: _,
+            websocket_idle_timeout_ms: _,
             metadata: _,
         } = options;
         Self {

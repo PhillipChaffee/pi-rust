@@ -1629,6 +1629,81 @@ async fn errors_when_a_websocket_is_idle_after_the_stream_started() {
     assert_eq!(fetch.request_count(), 0);
 }
 
+/// `websocket_idle_timeout_ms` drives WebSocket read idleness and SSE fallback
+/// without stamping a total request timeout onto the SSE request.
+#[tokio::test(start_paused = true)]
+async fn websocket_idle_timeout_ms_triggers_sse_fallback_without_stamping_sse_request_timeout() {
+    #[derive(Debug)]
+    struct CapturingSseClient {
+        inner: MockHttpClient,
+        timeouts: Arc<Mutex<Vec<Option<u64>>>>,
+    }
+
+    impl HttpClient for CapturingSseClient {
+        fn execute(&self, request: HttpRequest) -> BoxHttpFuture<Result<HttpResponse, HttpError>> {
+            self.timeouts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request.timeout_ms);
+            self.inner.execute(request)
+        }
+    }
+
+    let (guard, token, transport, fetch, model) = ws_fallback_suite();
+    let _guard = guard;
+    let recorded_timeouts: Arc<Mutex<Vec<Option<u64>>>> = Arc::new(Mutex::new(Vec::new()));
+    let client = Arc::new(CapturingSseClient {
+        inner: fetch,
+        timeouts: Arc::clone(&recorded_timeouts),
+    });
+    let options = OpenAiCodexResponsesOptions {
+        transport_options: TransportOptions {
+            http_client: Some(client),
+            ..TransportOptions::default()
+        },
+        api_key: Some(token),
+        transport: Some(Transport::Auto),
+        session_id: Some("ws-explicit-idle-only".to_owned()),
+        websocket_idle_timeout_ms: Some(50),
+        ..OpenAiCodexResponsesOptions::default()
+    };
+
+    let stream = openai_codex_responses::stream(&model, &codex_context_at(1), Some(&options));
+    let mut peer = next_peer(&transport).await;
+    let _ = next_sent_body(&mut peer).await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let result = drain_and_settle(&stream).await;
+
+    assert_eq!(message_text(&result), Some("Hello"));
+    assert_eq!(
+        *recorded_timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![None]
+    );
+}
+
+/// Explicit `websocket_idle_timeout_ms = Some(0)` disables the WebSocket read
+/// idle timer even when `timeout_ms` is set.
+#[tokio::test(start_paused = true)]
+async fn websocket_idle_timeout_ms_zero_disables_idle_timer_over_timeout_ms() {
+    let (guard, token, transport, fetch, model) = ws_suite();
+    let _guard = guard;
+    let mut options = websocket_options(&fetch, &token, Transport::Auto);
+    options.timeout_ms = Some(50);
+    options.websocket_idle_timeout_ms = Some(0);
+
+    let stream = openai_codex_responses::stream(&model, &codex_context_at(1), Some(&options));
+    let mut peer = next_peer(&transport).await;
+    let _ = next_sent_body(&mut peer).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    peer_sends(&peer, &[completed_response(1)]);
+    let result = drain_and_settle(&stream).await;
+
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    assert_eq!(fetch.request_count(), 0);
+}
+
 // ===========================================================================
 // Cached-context continuation cases
 // ===========================================================================

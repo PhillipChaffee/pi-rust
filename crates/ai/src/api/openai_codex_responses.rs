@@ -242,9 +242,9 @@ pub struct OpenAiCodexResponsesOptions {
     /// default header. The forced `Authorization`, `chatgpt-account-id`,
     /// `originator`, and `User-Agent` headers override these.
     pub headers: Option<ProviderHeaders>,
-    /// HTTP request timeout in milliseconds. Doubles as the WebSocket
-    /// stream's idle timeout: the wire's `timeoutMs` caps the SSE header wait
-    /// and the WebSocket read idleness, not the connect handshake.
+    /// HTTP request timeout in milliseconds. Caps the SSE response timeout,
+    /// and serves as the fallback WebSocket read-idle timeout when
+    /// `websocket_idle_timeout_ms` is unset.
     pub timeout_ms: Option<u64>,
     /// Maximum retry attempts for the SSE request. Default: 0.
     pub max_retries: Option<u32>,
@@ -270,6 +270,10 @@ pub struct OpenAiCodexResponsesOptions {
     /// WebSocket connect-handshake timeout in milliseconds. Default: 15000
     /// (15 seconds). A zero rides the transport default.
     pub websocket_connect_timeout_ms: Option<u64>,
+    /// WebSocket read-idle timeout in milliseconds between received frames.
+    /// Takes precedence over `timeout_ms`; `Some(0)` explicitly disables the
+    /// WebSocket read-idle timer.
+    pub websocket_idle_timeout_ms: Option<u64>,
     /// Optional request metadata; the adapter does not read it.
     pub metadata: Option<BTreeMap<String, Value>>,
     /// The `reasoning.effort` request value, upstream's
@@ -294,6 +298,7 @@ pub struct OpenAiCodexResponsesOptions {
 crate::api::adapter_belt::impl_stream_options_from!(OpenAiCodexResponsesOptions from options {
     transport: options.transport,
     websocket_connect_timeout_ms: options.websocket_connect_timeout_ms,
+    websocket_idle_timeout_ms: options.websocket_idle_timeout_ms,
     reasoning_effort: None,
     reasoning_summary: None,
     service_tier: None,
@@ -2337,7 +2342,10 @@ async fn run_stream(
         resolve_service_tier: Some(resolve_service_tier),
         apply_service_tier_pricing: Some(pricing_hook(model.clone())),
     };
-    let idle_timeout_ms = options.timeout_ms.filter(|timeout_ms| *timeout_ms > 0);
+    let idle_timeout_ms = options
+        .websocket_idle_timeout_ms
+        .or(options.timeout_ms)
+        .filter(|timeout_ms| *timeout_ms > 0);
 
     if transport != Transport::Sse && !websocket_disabled_for_session {
         let mut retried_websocket_connection_limit = false;

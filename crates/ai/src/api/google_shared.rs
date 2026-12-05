@@ -149,6 +149,7 @@ impl From<StreamOptions> for GoogleOptions {
             cache_retention,
             session_id,
             websocket_connect_timeout_ms,
+            websocket_idle_timeout_ms: _,
             metadata,
         } = options;
         Self {

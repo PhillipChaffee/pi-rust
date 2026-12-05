@@ -198,6 +198,7 @@ impl From<StreamOptions> for MistralStreamOptions {
             cache_retention,
             session_id,
             websocket_connect_timeout_ms: _,
+            websocket_idle_timeout_ms: _,
             metadata,
         } = options;
         Self {

@@ -97,6 +97,7 @@ pub fn build_base_options(
         cache_retention: options.cache_retention,
         session_id: options.session_id.clone(),
         websocket_connect_timeout_ms: options.websocket_connect_timeout_ms,
+        websocket_idle_timeout_ms: options.websocket_idle_timeout_ms,
         metadata: options.metadata.clone(),
     }
 }

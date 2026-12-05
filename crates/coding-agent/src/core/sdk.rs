@@ -682,9 +682,12 @@ fn build_stream_fn<S: SettingsStorageKind>(
               -> AssistantMessageEventStream {
             let http_idle_timeout_ms =
                 crate::core::agent_session::lock(&settings).get_http_idle_timeout_ms();
-            if let Err(message) = http_idle_timeout_ms {
-                return pi_ai::api::wire_common::setup_error_stream(model, &message);
-            }
+            let http_idle_timeout_ms = match http_idle_timeout_ms {
+                Ok(value) => value,
+                Err(message) => {
+                    return pi_ai::api::wire_common::setup_error_stream(model, &message);
+                }
+            };
             let websocket_connect_timeout_ms =
                 crate::core::agent_session::lock(&settings).get_websocket_connect_timeout_ms();
             let websocket_connect_timeout_ms = match websocket_connect_timeout_ms {
@@ -696,27 +699,27 @@ fn build_stream_fn<S: SettingsStorageKind>(
             let provider_retry =
                 crate::core::agent_session::lock(&settings).get_provider_retry_settings();
 
-            // `httpIdleTimeoutMs` governs read inactivity on the reqwest HTTP
-            // dispatcher (`read_timeout`), whereas `owned.timeout_ms` maps to
-            // reqwest's whole-response total deadline; only explicit request or
-            // `retry.provider.timeoutMs` deadlines set `owned.timeout_ms`.
+            // `httpIdleTimeoutMs` governs per-read inactivity: HTTP/SSE streams
+            // use reqwest's `read_timeout`, while WebSocket adapters read
+            // `websocket_idle_timeout_ms`. `owned.timeout_ms` stays reserved
+            // for explicit request or `retry.provider.timeoutMs` deadlines.
             let mut owned = options.cloned().unwrap_or_default();
             owned.timeout_ms = options
                 .and_then(|options| options.timeout_ms)
                 .or_else(|| non_negative_u64(provider_retry.timeout_ms.unwrap_or(-1)));
             owned.websocket_connect_timeout_ms = options
                 .and_then(|options| options.websocket_connect_timeout_ms)
-                .or_else(|| websocket_connect_timeout_ms.and_then(non_negative_u64))
-                .or(owned.websocket_connect_timeout_ms);
+                .or_else(|| websocket_connect_timeout_ms.and_then(non_negative_u64));
+            owned.websocket_idle_timeout_ms = options
+                .and_then(|options| options.websocket_idle_timeout_ms)
+                .or_else(|| non_negative_u64(http_idle_timeout_ms));
             owned.max_retries = options
                 .and_then(|options| options.max_retries)
-                .or_else(|| provider_retry.max_retries.and_then(non_negative_u32))
-                .or(owned.max_retries);
+                .or_else(|| provider_retry.max_retries.and_then(non_negative_u32));
             let retry_delay = non_negative_u64(provider_retry.max_retry_delay_ms);
             owned.max_retry_delay_ms = options
                 .and_then(|options| options.max_retry_delay_ms)
-                .or(retry_delay)
-                .or(owned.max_retry_delay_ms);
+                .or(retry_delay);
 
             let model_for_headers = model.clone();
             let settings_for_headers = Arc::clone(&settings);
