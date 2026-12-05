@@ -2,6 +2,7 @@
 //! decision's wire client behind the seam.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -128,12 +129,19 @@ fn parse_no_proxy_entry(entry: &str) -> Option<(String, u16)> {
     if let Some(rest) = trimmed.strip_prefix('[')
         && let Some(closing) = rest.find(']')
     {
-        let host = rest[..closing].to_owned();
-        let port = rest[closing + 1..]
-            .strip_prefix(':')
-            .and_then(|port| port.parse::<u16>().ok())
-            .unwrap_or(0);
-        return Some((host, port));
+        let host = &rest[..closing];
+        let suffix = &rest[closing + 1..];
+        if suffix.is_empty() {
+            return Some((host.to_owned(), 0));
+        }
+        if let Some(port_str) = suffix.strip_prefix(':') {
+            let port = port_str.parse::<u16>().ok()?;
+            return Some((host.to_owned(), port));
+        }
+        if suffix.starts_with('/') {
+            return Some((format!("{host}{suffix}"), 0));
+        }
+        return None;
     }
     if trimmed.matches(':').count() == 1
         && let Some((host, port_str)) = trimmed.split_once(':')
@@ -144,7 +152,38 @@ fn parse_no_proxy_entry(entry: &str) -> Option<(String, u16)> {
     Some((trimmed, 0))
 }
 
-fn is_no_proxy_match(hostname: &str, port: u16, no_proxy: &str) -> bool {
+fn parse_cidr(entry: &str) -> Option<(IpAddr, u32)> {
+    let (addr_str, prefix_str) = entry.split_once('/')?;
+    let network: IpAddr = addr_str.parse().ok()?;
+    let prefix: u32 = prefix_str.parse().ok()?;
+    let max_prefix = match network {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    (prefix <= max_prefix).then_some((network, prefix))
+}
+
+fn ip_matches_cidr(target: IpAddr, network: IpAddr, prefix: u32) -> bool {
+    match (target, network) {
+        (IpAddr::V4(target), IpAddr::V4(network)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(target) & mask) == (u32::from(network) & mask)
+        }
+        (IpAddr::V6(target), IpAddr::V6(network)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(target) & mask) == (u128::from(network) & mask)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_no_proxy_match(hostname: &str, port: u16, no_proxy: &str) -> bool {
     if no_proxy.is_empty() {
         return false;
     }
@@ -152,6 +191,7 @@ fn is_no_proxy_match(hostname: &str, port: u16, no_proxy: &str) -> bool {
         return true;
     }
     let target_host = strip_ipv6_brackets(&hostname.to_ascii_lowercase()).to_owned();
+    let target_ip = target_host.parse::<IpAddr>().ok();
     no_proxy
         .split(|ch: char| ch == ',' || ch.is_whitespace())
         .any(|entry| {
@@ -162,6 +202,14 @@ fn is_no_proxy_match(hostname: &str, port: u16, no_proxy: &str) -> bool {
                 return false;
             }
             let domain = strip_ipv6_brackets(&raw_host);
+            if let Some(target_ip) = target_ip {
+                if let Some((network, prefix)) = parse_cidr(domain) {
+                    return ip_matches_cidr(target_ip, network, prefix);
+                }
+                if let Ok(entry_ip) = domain.parse::<IpAddr>() {
+                    return target_ip == entry_ip;
+                }
+            }
             let domain = domain
                 .strip_prefix("*.")
                 .or_else(|| domain.strip_prefix('.'))
