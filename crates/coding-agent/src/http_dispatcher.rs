@@ -4,10 +4,12 @@
 //!
 //! Upstream installs an undici `EnvHttpProxyAgent` as the process-global
 //! dispatcher with idle/header timeouts and tunnels. The port applies the same
-//! settings proxy fallback and inactivity read timeout (`reqwest`
-//! `read_timeout`, `0` disabled) onto the process-default reqwest facade in
-//! `pi-ai` without mutating process environment variables (edition 2024 makes
-//! `std::env::set_var` unsafe and this workspace forbids `unsafe`).
+//! settings proxy fallback and ambient response-header / inter-chunk read-idle
+//! default (`0` disabled) onto the process-default reqwest facade in `pi-ai`
+//! without mutating process environment variables (edition 2024 makes
+//! `std::env::set_var` unsafe and this workspace forbids `unsafe`); per-request
+//! and session-scoped `HttpReadIdleTimeout` policies override or disable that
+//! ambient default while sharing the pooled client.
 //!
 //! Restatement: `reqwest` uses standard absolute-form forwarding for plain HTTP
 //! proxy requests and `CONNECT` for HTTPS targets; it does not duplicate

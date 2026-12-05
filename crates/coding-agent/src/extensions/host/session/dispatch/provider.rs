@@ -145,6 +145,7 @@ fn provider_request(
             "transport": options.transport,
             "cacheRetention": options.cache_retention,
             "sessionId": options.session_id,
+            "httpIdleTimeoutMs": options.transport_options.read_idle_timeout.as_wire_ms(),
             "websocketConnectTimeoutMs": options.websocket_connect_timeout_ms,
             "websocketIdleTimeoutMs": options.websocket_idle_timeout_ms,
             "metadata": options.metadata,

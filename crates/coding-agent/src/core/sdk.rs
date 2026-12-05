@@ -680,30 +680,42 @@ fn build_stream_fn<S: SettingsStorageKind>(
               context: &Context,
               options: Option<&SimpleStreamOptions>|
               -> AssistantMessageEventStream {
-            let http_idle_timeout_ms =
-                crate::core::agent_session::lock(&settings).get_http_idle_timeout_ms();
+            let (http_idle_timeout_ms, websocket_connect_timeout_ms, provider_retry) = {
+                let guard = crate::core::agent_session::lock(&settings);
+                (
+                    guard.get_http_idle_timeout_ms(),
+                    guard.get_websocket_connect_timeout_ms(),
+                    guard.get_provider_retry_settings(),
+                )
+            };
             let http_idle_timeout_ms = match http_idle_timeout_ms {
                 Ok(value) => value,
                 Err(message) => {
                     return pi_ai::api::wire_common::setup_error_stream(model, &message);
                 }
             };
-            let websocket_connect_timeout_ms =
-                crate::core::agent_session::lock(&settings).get_websocket_connect_timeout_ms();
             let websocket_connect_timeout_ms = match websocket_connect_timeout_ms {
                 Ok(value) => value,
                 Err(message) => {
                     return pi_ai::api::wire_common::setup_error_stream(model, &message);
                 }
             };
-            let provider_retry =
-                crate::core::agent_session::lock(&settings).get_provider_retry_settings();
 
-            // `httpIdleTimeoutMs` governs per-read inactivity: HTTP/SSE streams
-            // use reqwest's `read_timeout`, while WebSocket adapters read
-            // `websocket_idle_timeout_ms`. `owned.timeout_ms` stays reserved
-            // for explicit request or `retry.provider.timeoutMs` deadlines.
+            // `httpIdleTimeoutMs` governs per-read inactivity on both
+            // transports: HTTP/SSE requests receive a scoped
+            // `HttpReadIdleTimeout` when the caller left it `Inherit`, while
+            // WebSocket adapters read `websocket_idle_timeout_ms`.
+            // `owned.timeout_ms` stays reserved for explicit request or
+            // `retry.provider.timeoutMs` total deadlines.
             let mut owned = options.cloned().unwrap_or_default();
+            let http_idle_ms = non_negative_u64(http_idle_timeout_ms);
+            if owned.transport_options.read_idle_timeout
+                == pi_ai::http::HttpReadIdleTimeout::Inherit
+                && let Some(ms) = http_idle_ms
+            {
+                owned.transport_options.read_idle_timeout =
+                    pi_ai::http::HttpReadIdleTimeout::from_ms(ms);
+            }
             owned.timeout_ms = options
                 .and_then(|options| options.timeout_ms)
                 .or_else(|| non_negative_u64(provider_retry.timeout_ms.unwrap_or(-1)));
@@ -712,7 +724,7 @@ fn build_stream_fn<S: SettingsStorageKind>(
                 .or_else(|| websocket_connect_timeout_ms.and_then(non_negative_u64));
             owned.websocket_idle_timeout_ms = options
                 .and_then(|options| options.websocket_idle_timeout_ms)
-                .or_else(|| non_negative_u64(http_idle_timeout_ms));
+                .or(http_idle_ms);
             owned.max_retries = options
                 .and_then(|options| options.max_retries)
                 .or_else(|| provider_retry.max_retries.and_then(non_negative_u32));
