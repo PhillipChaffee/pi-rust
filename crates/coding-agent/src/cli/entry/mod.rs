@@ -111,7 +111,6 @@ impl std::fmt::Debug for EntryOptions {
     }
 }
 
-/// RAII cleanup guard stopping any active theme watcher on exit.
 struct ThemeWatcherGuard;
 
 impl Drop for ThemeWatcherGuard {

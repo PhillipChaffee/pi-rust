@@ -1000,13 +1000,7 @@ struct CommandTrustRequest<'a> {
     extension_factories: Vec<InlineExtension>,
 }
 
-/// Resolve project trust for a package or config command, upstream's
-/// `createCommandSettingsManager`.
-///
-/// `update` checks saved trust only (`use_saved_only`). Other commands load
-/// pre-trust extensions (including inline factories), consult `project_trust`
-/// handlers, then saved trust, default posture, and the interactive selector
-/// when a TTY is available.
+/// Upstream's `createCommandSettingsManager`.
 async fn resolve_command_project_trust(request: CommandTrustRequest<'_>) -> (bool, Vec<String>) {
     let CommandTrustRequest {
         global_settings,

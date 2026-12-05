@@ -22,8 +22,6 @@ use crate::config::{APP_NAME, get_bin_dir};
 use crate::utils::child_process::{SpawnSyncOptions, spawn_process_sync};
 use crate::utils::management_http::{FetchRetryOptions, fetch_with_retry};
 
-/// The process probe client, sharing the configured proxy and inactivity
-/// timeout with the process-default client while refusing redirects.
 fn probe_client() -> Arc<dyn HttpClient> {
     pi_ai::http::default_no_redirect_http_client()
 }

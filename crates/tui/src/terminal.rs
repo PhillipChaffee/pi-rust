@@ -953,9 +953,6 @@ impl Terminal for ProcessTerminal {
         // See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
         self.query_and_enable_kitty_protocol();
 
-        // Stop any previous reader before spawning a fresh one so restarting
-        // or handing stdin off from a startup TUI never leaves two threads
-        // racing on stdin.
         self.stop_reader_thread();
         let stop_flag = Arc::new(AtomicBool::new(false));
         self.stop_flag = Arc::clone(&stop_flag);

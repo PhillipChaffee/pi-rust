@@ -1,5 +1,3 @@
-//! Trust-aware session runtime factory for the CLI entry coordinator.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};

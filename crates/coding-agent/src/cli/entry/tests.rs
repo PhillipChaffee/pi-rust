@@ -1,6 +1,3 @@
-//! Unit tests for CLI entry dispatch helpers, trust adapter, theme validation,
-//! and session/option projection.
-
 #![expect(
     clippy::unwrap_used,
     reason = "unit tests unwrap fixture setup and JSON assertions directly"
@@ -846,7 +843,6 @@ async fn auth_command_dispatch_covers_help_errors_print_and_check_paths() {
         Some(1)
     );
 
-    // Corrupt auth.json triggers Invalid exit 2 in auth check.
     std::fs::write(agent_dir.join("auth.json"), "{broken-json").unwrap();
     assert_eq!(
         run_auth_command(
@@ -903,7 +899,6 @@ async fn session_manager_error_paths_and_entry_helpers_cover_remaining_branches(
         SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
     let _global = seed_flushed_session(&cwd_b, &sdir_str, "global-only", "Global");
 
-    // Global session in non-interactive stdin (EOF) aborts cleanly with exit 0.
     assert!(matches!(
         create_session_manager(
             &parse_args(&["--session", "global-only"]),
@@ -914,7 +909,6 @@ async fn session_manager_error_paths_and_entry_helpers_cover_remaining_branches(
         .await,
         SessionSelection::Exit(0)
     ));
-    // Invalid session_id / bad paths hit error branches cleanly.
     assert!(matches!(
         create_session_manager(
             &parse_args(&["--no-session", "--session-id", "bad/id"]),

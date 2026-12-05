@@ -56,7 +56,6 @@ pub struct PrintModeOptions {
     pub initial_images: Vec<ImageContent>,
 }
 
-/// The live subscriptions a replacement rebinds.
 #[derive(Default)]
 struct Subscriptions {
     unsubscribe: Option<Box<dyn FnOnce() + Send>>,
