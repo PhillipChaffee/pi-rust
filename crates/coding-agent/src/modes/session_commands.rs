@@ -195,9 +195,11 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         session: &Arc<AgentSession<S>>,
     ) -> CommandContextActionsFactory {
         let handle = self.clone();
-        let captured_session = Arc::clone(session);
+        // Hold a weak session ref so the factory stored back on the session
+        // cannot form a strong self-cycle that retains replaced loaders/children.
+        let captured_session = Arc::downgrade(session);
         Arc::new(move |origin: AssertActiveFn| {
-            let wait_session = Arc::clone(&captured_session);
+            let wait_session = captured_session.clone();
             let new_handle = handle.clone();
             let new_origin = Arc::clone(&origin);
             let fork_handle = handle.clone();
@@ -211,9 +213,11 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
 
             CommandContextActions {
                 wait_for_idle: Arc::new(move || {
-                    let session = Arc::clone(&wait_session);
+                    let session = wait_session.clone();
                     Box::pin(async move {
-                        session.wait_for_idle().await;
+                        if let Some(session) = session.upgrade() {
+                            session.wait_for_idle().await;
+                        }
                         Ok(())
                     })
                 }),

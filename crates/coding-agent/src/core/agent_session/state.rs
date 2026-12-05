@@ -77,6 +77,8 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             unsubscribe();
         }
         lock(&self.event_listeners).clear();
+        lock(&self.extension_command_context_factory).take();
+        lock(&self.extension_command_context_actions).take();
     }
 
     pub(crate) async fn handle_agent_event(&self, event: AgentEvent) {
