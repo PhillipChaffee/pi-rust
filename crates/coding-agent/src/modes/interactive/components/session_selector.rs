@@ -1244,10 +1244,8 @@ impl SessionSelectorComponent {
         }
     }
 
-    /// Reports a failed load for `scope`; the status line names the failure
-    /// and a late answer for another scope is dropped. An initial
-    /// current-folder failure also clears the list through
-    /// [`SessionSelectorComponent::set_current_sessions`].
+    /// Ends loading for `scope` and retains its session list. The failure
+    /// appears in the status line only when that scope is visible.
     pub fn set_load_error(&self, scope: SessionScope, message: &str) {
         match scope {
             SessionScope::Current => self.current_loading.set(false),

@@ -244,7 +244,7 @@ async fn selection_and_cancel_settle_once_but_exit_is_unconditional() {
         let fixture = fixture(&[]);
         let picker = Picker::new(&fixture.ui);
         let list = picker.selector.get_session_list();
-        let terminal = StartupTerminal(&fixture.ui);
+        let terminal = StartupTerminalGuard(&fixture.ui);
         fixture.ui.start();
         let expected = first.clone();
         match first {

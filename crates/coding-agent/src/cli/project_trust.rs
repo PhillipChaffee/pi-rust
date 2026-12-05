@@ -1,6 +1,3 @@
-//! Startup trust prompts at upstream pin
-//! `60e7e76bd7ea25cad1dd6f3f1ce0d18814a42759` (#184).
-
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
@@ -187,8 +184,6 @@ impl ProjectTrustSelector for ProjectTrustContext {
             return Box::pin(async { None });
         }
         let ui = Arc::clone(&self.ui);
-        // The resolver requires a Send future; the TUI owns Rc components and
-        // must stay on one thread for its entire lifetime.
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(ui.select(&prompt, options))

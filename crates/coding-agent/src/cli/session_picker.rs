@@ -1,9 +1,3 @@
-//! The `--resume` startup adapter at upstream pin
-//! `60e7e76bd7ea25cad1dd6f3f1ce0d18814a42759` (#184).
-//!
-//! Loaders run on the TUI's calling thread. Unlike upstream's promise-owning
-//! selector, the Rust selector receives snapshots from this host.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -11,7 +5,7 @@ use std::time::Duration;
 use futures_util::future::LocalBoxFuture;
 use pi_tui::tui::{Component, Tui};
 
-use super::startup_ui::{StartupTerminal, create_startup_tui, start_startup_tui};
+use super::startup_ui::{StartupTerminalGuard, create_startup_tui, start_startup_tui};
 use crate::modes::interactive::components::session_selector::{
     SessionScope, SessionSelectorComponent, SessionSelectorOptions,
 };
@@ -72,7 +66,7 @@ async fn select_session_on<S: SettingsStorage>(
         load_all,
         refresh,
     } = Picker::new(ui);
-    let _terminal = StartupTerminal(ui);
+    let _terminal = StartupTerminalGuard(ui);
     start_startup_tui(ui, settings);
 
     let mut current = Some(load_scope(
