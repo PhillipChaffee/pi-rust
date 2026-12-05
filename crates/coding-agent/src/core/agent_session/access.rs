@@ -48,10 +48,22 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         lock(&self.session_manager).reset_leaf();
     }
 
-    /// The current model.
+    /// The current model, returning `None` when the underlying agent holds
+    /// its unset `unknown` placeholder model.
     #[must_use]
     pub fn model(&self) -> Option<Model> {
-        Some(self.agent.state().model.clone())
+        let model = self.agent.state().model.clone();
+        if is_unset_placeholder_model(&model) {
+            None
+        } else {
+            Some(model)
+        }
+    }
+
+    /// Whether [`Self::dispose`] has torn this session down.
+    #[must_use]
+    pub fn is_disposed(&self) -> bool {
+        self.disposed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The current thinking level.
@@ -117,4 +129,16 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             .map(|tool| tool.name().to_owned())
             .collect()
     }
+}
+
+/// Detect `pi_agent_core::Agent`'s default placeholder model inserted when
+/// `AgentInitialState::model` is `None`.
+fn is_unset_placeholder_model(model: &Model) -> bool {
+    model.id == "unknown"
+        && model.name == "unknown"
+        && model.provider.0 == "unknown"
+        && model.api.0 == "unknown"
+        && model.base_url.is_empty()
+        && model.context_window == 0
+        && model.max_tokens == 0
 }

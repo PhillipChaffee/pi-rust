@@ -727,6 +727,7 @@ fn result_fixtures() -> Vec<(&'static str, HandlerResult)> {
             "project_trust",
             HandlerResult::ProjectTrust(ProjectTrustResult {
                 trusted: Some(ProjectTrustDecision::Yes),
+                remember: Some(true),
             }),
         ),
         (
@@ -897,12 +898,14 @@ fn result_shapes_pin_upstream_field_names() {
 
     let undecided = result_to_wire(&HandlerResult::ProjectTrust(ProjectTrustResult {
         trusted: None,
+        remember: None,
     }))
     .unwrap();
     assert_eq!(undecided, json!({}));
 
     let undecided_decision = result_to_wire(&HandlerResult::ProjectTrust(ProjectTrustResult {
         trusted: Some(ProjectTrustDecision::Undecided),
+        remember: None,
     }))
     .unwrap();
     assert_eq!(undecided_decision, json!({"trusted": "undecided"}));

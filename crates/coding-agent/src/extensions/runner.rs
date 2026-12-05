@@ -63,14 +63,112 @@ impl SessionReplaceOutcome {
     }
 }
 
-/// The session-replacement handler's setup callback, upstream's
-/// `options.setup`: runs against the replacement session manager.
-pub type SetupSessionFn =
-    Arc<dyn Fn(crate::session_manager::SessionManager) -> BoxedFuture<'static, ()> + Send + Sync>;
+/// The session-replacement handler's setup callback, upstream's `options.setup`.
+///
+/// Runs against the replacement session manager, returning the mutated manager
+/// so setup writes persist or propagating a setup error.
+pub type SetupSessionFn = Arc<
+    dyn Fn(
+            crate::session_manager::SessionManager,
+        ) -> BoxedFuture<'static, Result<crate::session_manager::SessionManager, String>>
+        + Send
+        + Sync,
+>;
+
+/// The awaited custom-message sender on [`ReplacedSessionContext`].
+pub type AsyncSendMessageHandler = Arc<
+    dyn Fn(
+            CustomMessagePayload,
+            Option<SendMessageOptions>,
+        ) -> BoxedFuture<'static, Result<(), String>>
+        + Send
+        + Sync,
+>;
+
+/// The awaited user-message sender on [`ReplacedSessionContext`].
+pub type AsyncSendUserMessageHandler = Arc<
+    dyn Fn(UserContent, Option<SendUserMessageOptions>) -> BoxedFuture<'static, Result<(), String>>
+        + Send
+        + Sync,
+>;
+
+/// Fresh command-capable context bound to a replacement session, upstream's
+/// `ReplacedSessionContext`.
+///
+/// Derefs to [`ExtensionCommandContext`] and carries awaited `send_message`
+/// and `send_user_message` methods with stale checks.
+pub struct ReplacedSessionContext {
+    command_context: ExtensionCommandContext,
+    send_message: AsyncSendMessageHandler,
+    send_user_message: AsyncSendUserMessageHandler,
+}
+
+impl std::fmt::Debug for ReplacedSessionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplacedSessionContext")
+            .field("command_context", &self.command_context)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::ops::Deref for ReplacedSessionContext {
+    type Target = ExtensionCommandContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.command_context
+    }
+}
+
+impl ReplacedSessionContext {
+    /// Build a replacement context over a command context and awaited send
+    /// handlers bound to the replacement session.
+    #[must_use]
+    pub fn new(
+        command_context: ExtensionCommandContext,
+        send_message: AsyncSendMessageHandler,
+        send_user_message: AsyncSendUserMessageHandler,
+    ) -> Self {
+        Self {
+            command_context,
+            send_message,
+            send_user_message,
+        }
+    }
+
+    /// Send a custom message to the replacement session, awaiting completion,
+    /// upstream's `ReplacedSessionContext.sendMessage`.
+    ///
+    /// # Errors
+    /// When the replacement session context is stale or delivery fails.
+    pub async fn send_message(
+        &self,
+        message: CustomMessagePayload,
+        options: Option<SendMessageOptions>,
+    ) -> Result<(), String> {
+        self.command_context.assert_active()?;
+        (self.send_message)(message, options).await
+    }
+
+    /// Send a user message to the replacement session, awaiting completion,
+    /// upstream's `ReplacedSessionContext.sendUserMessage`.
+    ///
+    /// # Errors
+    /// When the replacement session context is stale or delivery fails.
+    pub async fn send_user_message(
+        &self,
+        content: UserContent,
+        options: Option<SendUserMessageOptions>,
+    ) -> Result<(), String> {
+        self.command_context.assert_active()?;
+        (self.send_user_message)(content, options).await
+    }
+}
 
 /// The session-replacement handler's post-replacement callback,
-/// upstream's `options.withSession`: runs with the replacement's context.
-pub type WithSessionFn = Arc<dyn Fn(HandlerContext) -> BoxedFuture<'static, ()> + Send + Sync>;
+/// upstream's `options.withSession`: runs with the replacement's command-capable
+/// context outside the lifecycle mutation owner.
+pub type WithSessionFn =
+    Arc<dyn Fn(ReplacedSessionContext) -> BoxedFuture<'static, Result<(), String>> + Send + Sync>;
 
 /// The options `ctx.newSession()` re-arms its handler with, upstream's
 /// `newSession` options.
@@ -158,17 +256,26 @@ impl std::fmt::Debug for SwitchSessionOptions {
 
 /// The handler `ctx.newSession()` invokes, upstream's `NewSessionHandler`
 /// with its options collapsed to the owned type.
-pub type NewSessionHandler =
-    Arc<dyn Fn(NewSessionOptions) -> BoxedFuture<'static, SessionReplaceOutcome> + Send + Sync>;
+pub type NewSessionHandler = Arc<
+    dyn Fn(NewSessionOptions) -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>>
+        + Send
+        + Sync,
+>;
 
 /// The handler `ctx.fork()` invokes, upstream's `ForkHandler`.
-pub type ForkHandler =
-    Arc<dyn Fn(String, ForkOptions) -> BoxedFuture<'static, SessionReplaceOutcome> + Send + Sync>;
+pub type ForkHandler = Arc<
+    dyn Fn(String, ForkOptions) -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>>
+        + Send
+        + Sync,
+>;
 
 /// The handler `ctx.navigateTree()` invokes, upstream's
 /// `NavigateTreeHandler`.
 pub type NavigateTreeHandler = Arc<
-    dyn Fn(String, NavigateTreeOptions) -> BoxedFuture<'static, SessionReplaceOutcome>
+    dyn Fn(
+            String,
+            NavigateTreeOptions,
+        ) -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>>
         + Send
         + Sync,
 >;
@@ -176,17 +283,27 @@ pub type NavigateTreeHandler = Arc<
 /// The handler `ctx.switchSession()` invokes, upstream's
 /// `SwitchSessionHandler`.
 pub type SwitchSessionHandler = Arc<
-    dyn Fn(String, SwitchSessionOptions) -> BoxedFuture<'static, SessionReplaceOutcome>
+    dyn Fn(
+            String,
+            SwitchSessionOptions,
+        ) -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>>
         + Send
         + Sync,
 >;
 
 /// The handler `ctx.reload()` invokes, upstream's `ReloadHandler`.
-pub type ReloadHandler = Arc<dyn Fn() -> BoxedFuture<'static, ()> + Send + Sync>;
+pub type ReloadHandler = Arc<dyn Fn() -> BoxedFuture<'static, Result<(), String>> + Send + Sync>;
 
 /// The idle-wait the command context resolves, upstream's
 /// `waitForIdle`.
-pub type WaitForIdleHandler = Arc<dyn Fn() -> BoxedFuture<'static, ()> + Send + Sync>;
+pub type WaitForIdleHandler =
+    Arc<dyn Fn() -> BoxedFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// Per-runner factory building [`CommandContextActions`] bound to the exact
+/// [`AssertActiveFn`] of that [`ExtensionRunner`], so in-place reloads rebind
+/// fresh staleness guards automatically.
+pub type CommandContextActionsFactory =
+    Arc<dyn Fn(AssertActiveFn) -> CommandContextActions + Send + Sync>;
 
 /// The command-context handler bundle, upstream's
 /// `ExtensionCommandContextActions`: the six replace/reload actions the
@@ -220,29 +337,32 @@ impl std::fmt::Debug for CommandContextActions {
 impl CommandContextActions {
     /// The unbound actions: an immediate idle wait and no-op replacements.
     pub(crate) fn no_ops() -> Self {
-        let noop = Arc::new(|| -> BoxedFuture<'static, ()> { Box::pin(async {}) });
+        let noop =
+            Arc::new(|| -> BoxedFuture<'static, Result<(), String>> { Box::pin(async { Ok(()) }) });
         let proceed = Arc::new(
-            |_options: NewSessionOptions| -> BoxedFuture<'static, SessionReplaceOutcome> {
-                Box::pin(async { SessionReplaceOutcome::proceeded() })
+            |_options: NewSessionOptions| -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>> {
+                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             },
         );
         let fork = Arc::new(
-            |_id: String, _options: ForkOptions| -> BoxedFuture<'static, SessionReplaceOutcome> {
-                Box::pin(async { SessionReplaceOutcome::proceeded() })
+            |_id: String,
+             _options: ForkOptions|
+             -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>> {
+                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             },
         );
         let navigate = Arc::new(
             |_id: String,
              _options: NavigateTreeOptions|
-             -> BoxedFuture<'static, SessionReplaceOutcome> {
-                Box::pin(async { SessionReplaceOutcome::proceeded() })
+             -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>> {
+                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             },
         );
         let switch = Arc::new(
             |_path: String,
              _options: SwitchSessionOptions|
-             -> BoxedFuture<'static, SessionReplaceOutcome> {
-                Box::pin(async { SessionReplaceOutcome::proceeded() })
+             -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>> {
+                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             },
         );
         Self {
@@ -251,7 +371,9 @@ impl CommandContextActions {
             fork,
             navigate_tree: navigate,
             switch_session: switch,
-            reload: Arc::new(|| -> BoxedFuture<'static, ()> { Box::pin(async {}) }),
+            reload: Arc::new(|| -> BoxedFuture<'static, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }),
         }
     }
 }
@@ -562,20 +684,20 @@ impl CommandHandlers {
     /// The no-op defaults, upstream's runner field initializers.
     fn no_ops() -> Self {
         Self {
-            wait_for_idle: Arc::new(|| Box::pin(async {})),
+            wait_for_idle: Arc::new(|| Box::pin(async { Ok(()) })),
             new_session: Arc::new(|_options: NewSessionOptions| {
-                Box::pin(async { SessionReplaceOutcome::proceeded() })
+                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             }),
             fork: Arc::new(|_entry_id: String, _options: ForkOptions| {
-                Box::pin(async { SessionReplaceOutcome::proceeded() })
+                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             }),
             navigate_tree: Arc::new(|_target_id: String, _options: NavigateTreeOptions| {
-                Box::pin(async { SessionReplaceOutcome::proceeded() })
+                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             }),
             switch_session: Arc::new(|_session_path: String, _options: SwitchSessionOptions| {
-                Box::pin(async { SessionReplaceOutcome::proceeded() })
+                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             }),
-            reload: Arc::new(|| Box::pin(async {})),
+            reload: Arc::new(|| Box::pin(async { Ok(()) })),
         }
     }
 }
@@ -790,6 +912,13 @@ impl ExtensionRunner {
         (self.assert_active)()?;
         Ok((self.active_tools)())
     }
+    /// The runner's staleness assertion handle, shared with every context the
+    /// runner creates and invalidated on replacement or reload.
+    #[must_use]
+    pub fn assert_active_fn(&self) -> AssertActiveFn {
+        Arc::clone(&self.assert_active)
+    }
+
     /// The context handlers and commands resolve through, upstream's
     /// `createContext`: values resolve at call time through the bound
     /// actions, and every accessor asserts the runtime is current first.
@@ -1168,72 +1297,76 @@ impl ExtensionCommandContext {
     /// Wait until the session is idle, upstream's `ctx.waitForIdle()`.
     ///
     /// # Errors
-    /// When the runtime was invalidated by session replacement or reload.
+    /// When the runtime was invalidated by session replacement or reload, or
+    /// the bound handler fails.
     pub async fn wait_for_idle(&self) -> Result<(), String> {
         self.context.assert_active()?;
-        (self.wait_for_idle)().await;
-        Ok(())
+        (self.wait_for_idle)().await
     }
 
     /// Replace the session, upstream's `ctx.newSession()`.
     ///
     /// # Errors
-    /// When the runtime was invalidated by session replacement or reload.
+    /// When the runtime was invalidated by session replacement or reload, or
+    /// session creation, setup, or `withSession` fails.
     pub async fn new_session(
         &self,
         options: NewSessionOptions,
     ) -> Result<SessionReplaceOutcome, String> {
         self.context.assert_active()?;
-        Ok((self.new_session)(options).await)
+        (self.new_session)(options).await
     }
 
     /// Fork at or before an entry, upstream's `ctx.fork()`.
     ///
     /// # Errors
-    /// When the runtime was invalidated by session replacement or reload.
+    /// When the runtime was invalidated by session replacement or reload, or
+    /// forking or `withSession` fails.
     pub async fn fork(
         &self,
         entry_id: String,
         options: ForkOptions,
     ) -> Result<SessionReplaceOutcome, String> {
         self.context.assert_active()?;
-        Ok((self.fork)(entry_id, options).await)
+        (self.fork)(entry_id, options).await
     }
 
     /// Navigate the branch tree, upstream's `ctx.navigateTree()`.
     ///
     /// # Errors
-    /// When the runtime was invalidated by session replacement or reload.
+    /// When the runtime was invalidated by session replacement or reload, or
+    /// tree navigation fails.
     pub async fn navigate_tree(
         &self,
         target_id: String,
         options: NavigateTreeOptions,
     ) -> Result<SessionReplaceOutcome, String> {
         self.context.assert_active()?;
-        Ok((self.navigate_tree)(target_id, options).await)
+        (self.navigate_tree)(target_id, options).await
     }
 
     /// Switch to another session file, upstream's `ctx.switchSession()`.
     ///
     /// # Errors
-    /// When the runtime was invalidated by session replacement or reload.
+    /// When the runtime was invalidated by session replacement or reload, or
+    /// switching or `withSession` fails.
     pub async fn switch_session(
         &self,
         session_path: String,
         options: SwitchSessionOptions,
     ) -> Result<SessionReplaceOutcome, String> {
         self.context.assert_active()?;
-        Ok((self.switch_session)(session_path, options).await)
+        (self.switch_session)(session_path, options).await
     }
 
     /// Reload the extensions, upstream's `ctx.reload()`.
     ///
     /// # Errors
-    /// When the runtime was invalidated by session replacement or reload.
+    /// When the runtime was invalidated by session replacement or reload, or
+    /// reloading fails.
     pub async fn reload(&self) -> Result<(), String> {
         self.context.assert_active()?;
-        (self.reload)().await;
-        Ok(())
+        (self.reload)().await
     }
 }
 

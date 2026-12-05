@@ -89,6 +89,7 @@ fn all_handler_results() -> Vec<HandlerResult> {
         HandlerResult::UserBash(UserBashResult { handled: true }),
         HandlerResult::ProjectTrust(ProjectTrustResult {
             trusted: Some(ProjectTrustDecision::No),
+            remember: Some(true),
         }),
         HandlerResult::None,
     ]

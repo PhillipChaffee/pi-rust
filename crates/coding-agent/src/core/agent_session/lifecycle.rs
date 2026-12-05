@@ -44,6 +44,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             runner.set_flag_value(&name, value);
         }
         let has_bindings = lock(&self.extension_command_context_actions).is_some()
+            || lock(&self.extension_command_context_factory).is_some()
             || lock(&self.extension_shutdown_handler).is_some()
             || lock(&self.extension_error_listener).is_some();
         if has_bindings {
@@ -61,13 +62,39 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         }
     }
 
-    /// The command context plus the session send methods, upstream's
+    /// The command context plus awaited session send methods, upstream's
     /// `createReplacedSessionContext`.
     #[must_use]
     pub fn create_replaced_session_context(
         &self,
-    ) -> crate::extensions::runner::ExtensionCommandContext {
-        self.extension_runner().command_context()
+    ) -> crate::extensions::runner::ReplacedSessionContext {
+        let weak_message = self.self_weak();
+        let weak_user = weak_message.clone();
+        let send_message: crate::extensions::runner::AsyncSendMessageHandler =
+            std::sync::Arc::new(move |message, options| {
+                let weak = weak_message.clone();
+                Box::pin(async move {
+                    let Some(session) = weak.upgrade() else {
+                        return Err("Replacement session is no longer active".to_owned());
+                    };
+                    session.send_custom_message(message, options).await
+                })
+            });
+        let send_user_message: crate::extensions::runner::AsyncSendUserMessageHandler =
+            std::sync::Arc::new(move |content, options| {
+                let weak = weak_user.clone();
+                Box::pin(async move {
+                    let Some(session) = weak.upgrade() else {
+                        return Err("Replacement session is no longer active".to_owned());
+                    };
+                    session.send_user_message(content, options).await
+                })
+            });
+        crate::extensions::runner::ReplacedSessionContext::new(
+            self.extension_runner().command_context(),
+            send_message,
+            send_user_message,
+        )
     }
 
     /// Every user message with its entry id, for the fork selector.

@@ -161,6 +161,8 @@ pub enum ProjectTrustDecision {
 pub struct ProjectTrustResult {
     /// The decision; `None` reads as undecided.
     pub trusted: Option<ProjectTrustDecision>,
+    /// Whether to persist the decision to the trust store, upstream's `remember`.
+    pub remember: Option<bool>,
 }
 
 /// The per-event handler result, upstream's handler return union. The

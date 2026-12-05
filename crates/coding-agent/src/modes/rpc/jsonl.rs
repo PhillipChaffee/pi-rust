@@ -82,3 +82,45 @@ where
         let _ = sender.send(line);
     }
 }
+
+/// Read strict LF-delimited JSONL lines from a blocking `Read` source on a
+/// detached OS thread, closing the returned receiver at EOF or read error.
+///
+/// Using a process-owned OS thread instead of `tokio::io::stdin()` ensures an
+/// open stdin stream never pins Tokio runtime shutdown when RPC mode exits on
+/// a signal or extension shutdown request.
+#[must_use]
+pub fn spawn_sync_jsonl_reader<R>(mut reader: R) -> mpsc::UnboundedReceiver<String>
+where
+    R: std::io::Read + Send + 'static,
+{
+    let (sender, receiver) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let mut decoder = JsonlLineDecoder::default();
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    for line in decoder.feed(&chunk[..read]) {
+                        if sender.send(line).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if let Some(line) = decoder.finish() {
+            let _ = sender.send(line);
+        }
+    });
+    receiver
+}
+
+/// Spawn [`spawn_sync_jsonl_reader`] over process stdin.
+#[must_use]
+pub fn spawn_stdin_jsonl_reader() -> mpsc::UnboundedReceiver<String> {
+    spawn_sync_jsonl_reader(std::io::stdin())
+}

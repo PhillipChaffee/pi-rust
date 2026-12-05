@@ -161,11 +161,18 @@ pub fn result_to_wire(result: &HandlerResult) -> Result<Value, WireError> {
         // Upstream's operations/result members carry a BashResult the port's
         // seam (#149) owns; the wire crosses the handled decision alone.
         HandlerResult::UserBash(UserBashResult { handled }) => Ok(json!({ "handled": handled })),
-        HandlerResult::ProjectTrust(ProjectTrustResult { trusted }) => {
-            trusted.as_ref().map_or_else(
-                || Ok(json!({})),
-                |decision| Ok(json!({ "trusted": decision_to_wire(*decision) })),
-            )
+        HandlerResult::ProjectTrust(ProjectTrustResult { trusted, remember }) => {
+            let mut wire = serde_json::Map::new();
+            if let Some(decision) = trusted {
+                wire.insert(
+                    "trusted".to_string(),
+                    Value::String(decision_to_wire(*decision).to_string()),
+                );
+            }
+            if let Some(remember) = remember {
+                wire.insert("remember".to_string(), Value::Bool(*remember));
+            }
+            Ok(Value::Object(wire))
         }
         // The generic emit and the session_before absence ride the same
         // wire value: the handler returned nothing.
@@ -373,16 +380,20 @@ pub fn result_from_wire(channel: &str, result: &Value) -> Result<HandlerResult, 
         "user_bash" => Ok(HandlerResult::UserBash(UserBashResult {
             handled: required_bool(fields(result, channel)?, "handled", channel)?,
         })),
-        "project_trust" => Ok(HandlerResult::ProjectTrust(ProjectTrustResult {
-            trusted: match fields(result, channel)?.get("trusted") {
-                None | Some(Value::Null) => None,
-                Some(decision) => {
-                    Some(decision_from_wire(decision.as_str().ok_or_else(|| {
-                        payload_error("project_trust's trusted must be a string")
-                    })?)?)
-                }
-            },
-        })),
+        "project_trust" => {
+            let fields = fields(result, channel)?;
+            Ok(HandlerResult::ProjectTrust(ProjectTrustResult {
+                trusted: match fields.get("trusted") {
+                    None | Some(Value::Null) => None,
+                    Some(decision) => {
+                        Some(decision_from_wire(decision.as_str().ok_or_else(|| {
+                            payload_error("project_trust's trusted must be a string")
+                        })?)?)
+                    }
+                },
+                remember: optional_bool(fields, "remember", channel)?,
+            }))
+        }
         unknown => Err(WireError::new(format!(
             "unknown result channel `{unknown}`"
         ))),

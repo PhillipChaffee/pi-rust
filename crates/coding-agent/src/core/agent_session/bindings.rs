@@ -79,7 +79,11 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             extensions_result.runtime,
         );
         runner.bind_core(self.extension_actions(), Some(self.provider_actions()));
-        runner.bind_command_context(lock(&self.extension_command_context_actions).clone());
+        let command_actions = lock(&self.extension_command_context_factory)
+            .as_ref()
+            .map(|factory| factory(runner.assert_active_fn()))
+            .or_else(|| lock(&self.extension_command_context_actions).clone());
+        runner.bind_command_context(command_actions);
         runner.set_mode(mode);
         let error_listener = lock(&self.extension_error_listener).clone();
         if let Some(listener) = error_listener.clone() {
@@ -122,6 +126,9 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         }
         if let Some(actions) = bindings.command_context_actions {
             *lock(&self.extension_command_context_actions) = Some(actions);
+        }
+        if let Some(factory) = bindings.command_context_actions_factory {
+            *lock(&self.extension_command_context_factory) = Some(factory);
         }
         if let Some(handler) = bindings.abort_handler {
             *lock(&self.extension_abort_handler) = Some(handler);

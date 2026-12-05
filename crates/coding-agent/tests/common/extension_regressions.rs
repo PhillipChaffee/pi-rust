@@ -320,36 +320,40 @@ pub fn command_actions(
     let wait_session = Arc::clone(session);
     let wait_for_idle = Arc::new(move || {
         let session = Arc::clone(&wait_session);
-        let future: pi_ai::types::BoxedFuture<'static, ()> =
-            Box::pin(async move { session.wait_for_idle().await });
+        let future: pi_ai::types::BoxedFuture<'static, Result<(), String>> = Box::pin(async move {
+            session.wait_for_idle().await;
+            Ok(())
+        });
         future
     });
-    let noop = Arc::new(|| -> pi_ai::types::BoxedFuture<'static, ()> { Box::pin(async {}) });
+    let noop = Arc::new(
+        || -> pi_ai::types::BoxedFuture<'static, Result<(), String>> { Box::pin(async { Ok(()) }) },
+    );
     let proceed = Arc::new(
         |_options: pi_coding_agent::extensions::runner::NewSessionOptions| -> pi_ai::types::BoxedFuture<
             'static,
-            SessionReplaceOutcome,
-        > { Box::pin(async { SessionReplaceOutcome::proceeded() }) },
+            Result<SessionReplaceOutcome, String>,
+        > { Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) }) },
     );
     let fork = Arc::new(
         |_id: String,
          _options: pi_coding_agent::extensions::runner::ForkOptions|
-         -> pi_ai::types::BoxedFuture<'static, SessionReplaceOutcome> {
-            Box::pin(async { SessionReplaceOutcome::proceeded() })
+         -> pi_ai::types::BoxedFuture<'static, Result<SessionReplaceOutcome, String>> {
+            Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
         },
     );
     let navigate = Arc::new(
         |_id: String,
          _options: pi_coding_agent::extensions::runner::NavigateTreeOptions|
-         -> pi_ai::types::BoxedFuture<'static, SessionReplaceOutcome> {
-            Box::pin(async { SessionReplaceOutcome::proceeded() })
+         -> pi_ai::types::BoxedFuture<'static, Result<SessionReplaceOutcome, String>> {
+            Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
         },
     );
     let switch = Arc::new(
         |_path: String,
          _options: pi_coding_agent::extensions::runner::SwitchSessionOptions|
-         -> pi_ai::types::BoxedFuture<'static, SessionReplaceOutcome> {
-            Box::pin(async { SessionReplaceOutcome::proceeded() })
+         -> pi_ai::types::BoxedFuture<'static, Result<SessionReplaceOutcome, String>> {
+            Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
         },
     );
     CommandContextActions {

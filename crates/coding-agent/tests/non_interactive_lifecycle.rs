@@ -1,0 +1,657 @@
+//! Hermetic non-interactive lifecycle tests for print mode, RPC mode, and
+//! [`SessionCommandHandle`]: all six command-context actions, setup
+//! persistence and error propagation, nested `with_session` continuation,
+//! stale-context checks after replacement and in-place reload, teardown
+//! failure isolation, and RPC UI dialogs during active replacement.
+
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "lifecycle tests assert exact outcomes and panic on setup failures"
+)]
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use pi_ai::types::UserContent;
+use pi_coding_agent::core::agent_session_runtime::{
+    AgentSessionRuntime, CreateAgentSessionRuntimeOptions, create_agent_session_runtime,
+};
+use pi_coding_agent::core::output_guard::{
+    RawStdoutWriter, set_raw_writer_for_test, take_over_stdout,
+};
+use pi_coding_agent::core::sdk::CreateAgentSessionError;
+use pi_coding_agent::extensions::api::{ExtensionApi, InlineExtension};
+use pi_coding_agent::extensions::reasons::CustomMessagePayload;
+use pi_coding_agent::extensions::results::{HandlerResult, SessionBeforeResult};
+use pi_coding_agent::extensions::runner::{
+    ForkOptions, ForkPosition, NavigateTreeOptions, NewSessionOptions, SwitchSessionOptions,
+};
+use pi_coding_agent::modes::print_mode::{PrintModeKind, PrintModeOptions, run_print_mode};
+use pi_coding_agent::modes::rpc::jsonl::{serialize_json_line, spawn_sync_jsonl_reader};
+use pi_coding_agent::modes::rpc::rpc_mode::{RpcUiContext, run_rpc_mode};
+use pi_coding_agent::modes::session_commands::{RuntimeSessionState, SessionCommandHandle};
+use pi_coding_agent::session_manager::SessionManager;
+use pi_coding_agent::settings_manager::InMemorySettingsStorage;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use common::agent_session::{RuntimeFactoryOptions, runtime_factory};
+use common::sdk_fixture::{Fixture, faux_model, registry_with_faux};
+
+struct CapturedStdout {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    previous: Option<RawStdoutWriter>,
+}
+
+impl CapturedStdout {
+    fn new() -> Self {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&buffer);
+        let previous = set_raw_writer_for_test(Some(Arc::new(move |text: &str| {
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(text.as_bytes());
+            Ok(())
+        })));
+        Self { buffer, previous }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(
+            self.buffer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("utf8 stdout")
+    }
+
+    fn parsed(&self) -> Vec<Value> {
+        self.text()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect()
+    }
+}
+
+impl Drop for CapturedStdout {
+    fn drop(&mut self) {
+        set_raw_writer_for_test(self.previous.take());
+    }
+}
+
+async fn build_runtime(
+    fixture: &Fixture,
+    persisted: bool,
+    extensions: Arc<dyn Fn() -> Vec<InlineExtension> + Send + Sync>,
+) -> AgentSessionRuntime<InMemorySettingsStorage> {
+    let registry = registry_with_faux().await;
+    let factory = runtime_factory(RuntimeFactoryOptions {
+        runtime: registry.runtime().clone(),
+        model: faux_model(),
+        extensions,
+        no_extensions: true,
+        tools: None,
+    });
+    let session_manager = if persisted {
+        let session_dir = format!("{}/sessions", fixture.agent_dir);
+        SessionManager::create(&fixture.cwd, Some(&session_dir), None).expect("persisted manager")
+    } else {
+        SessionManager::in_memory(Some(&fixture.cwd), None, None).expect("in-memory manager")
+    };
+    create_agent_session_runtime(
+        factory,
+        CreateAgentSessionRuntimeOptions {
+            cwd: fixture.cwd.clone(),
+            agent_dir: fixture.agent_dir.clone(),
+            session_manager,
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("runtime")
+}
+
+fn lifecycle_exercise_extension(
+    log: Arc<Mutex<Vec<String>>>,
+    switch_path: String,
+) -> Arc<dyn Fn() -> Vec<InlineExtension> + Send + Sync> {
+    Arc::new(move || {
+        let log = Arc::clone(&log);
+        let switch_path = switch_path.clone();
+        vec![InlineExtension {
+            name: Some("lifecycle-exercise".to_owned()),
+            hidden: false,
+            factory: Arc::new(move |api: Arc<ExtensionApi>| {
+                let log = Arc::clone(&log);
+                let switch_path = switch_path.clone();
+                Box::pin(async move {
+                    register_exercise_commands(&api, log, switch_path);
+                    Ok(())
+                })
+            }),
+        }]
+    })
+}
+
+fn register_exercise_commands(
+    api: &ExtensionApi,
+    log: Arc<Mutex<Vec<String>>>,
+    switch_path: String,
+) {
+    let log_exercise = Arc::clone(&log);
+    api.register_command(
+        "exercise".to_owned(),
+        Some("exercise idle wait and reload".to_owned()),
+        Arc::new(move |_args, ctx| {
+            let log = Arc::clone(&log_exercise);
+            Box::pin(async move {
+                ctx.wait_for_idle().await.expect("wait_for_idle");
+                log.lock().unwrap().push("idle:ok".to_owned());
+                ctx.reload().await.expect("reload");
+                assert!(ctx.reload().await.is_err(), "old ctx stale after reload");
+                log.lock().unwrap().push("reload:stale-checked".to_owned());
+            })
+        }),
+    )
+    .expect("register exercise");
+
+    api.register_command(
+        "replace".to_owned(),
+        Some("exercise setup, nested with_session, fork, navigate, switch".to_owned()),
+        Arc::new(move |_args, ctx| {
+            let log = Arc::clone(&log);
+            let switch_path = switch_path.clone();
+            Box::pin(async move {
+                let outcome = ctx
+                    .new_session(build_nested_new_session_options(
+                        Arc::clone(&log),
+                        switch_path,
+                    ))
+                    .await
+                    .expect("new_session chain succeeds");
+                assert!(!outcome.cancelled);
+                assert!(ctx.new_session(NewSessionOptions::default()).await.is_err());
+                log.lock().unwrap().push("replace:done".to_owned());
+            })
+        }),
+    )
+    .expect("register replace");
+}
+
+fn build_nested_new_session_options(
+    log: Arc<Mutex<Vec<String>>>,
+    switch_path: String,
+) -> NewSessionOptions {
+    NewSessionOptions {
+        parent_session: None,
+        setup: Some(Arc::new(|mut manager| {
+            Box::pin(async move {
+                manager
+                    .append_session_info("setup-persisted")
+                    .map_err(|err| err.to_string())?;
+                Ok(manager)
+            })
+        })),
+        with_session: Some(Arc::new(move |replaced_ctx| {
+            let log = Arc::clone(&log);
+            let switch_path = switch_path.clone();
+            Box::pin(async move {
+                let name = replaced_ctx.session_manager()?.get_session_name();
+                log.lock()
+                    .unwrap()
+                    .push(format!("setup-name:{}", name.unwrap_or_default()));
+
+                replaced_ctx
+                    .send_message(
+                        CustomMessagePayload {
+                            custom_type: "note".to_owned(),
+                            content: vec![pi_ai::types::UserBlock::Text(
+                                pi_ai::types::TextContent {
+                                    text: "seeded".to_owned(),
+                                    text_signature: None,
+                                },
+                            )],
+                            display: true,
+                            details: None,
+                        },
+                        None,
+                    )
+                    .await?;
+                replaced_ctx
+                    .send_user_message(UserContent::Text("nested turn".to_owned()), None)
+                    .await?;
+                let leaf = replaced_ctx
+                    .session_manager()?
+                    .get_leaf_id()
+                    .map(str::to_owned)
+                    .expect("leaf after turn");
+
+                let nav = replaced_ctx
+                    .navigate_tree(leaf.clone(), NavigateTreeOptions::default())
+                    .await?;
+                assert!(!nav.cancelled);
+                log.lock().unwrap().push("navigate:ok".to_owned());
+
+                let fork_outcome = replaced_ctx
+                    .fork(
+                        leaf,
+                        build_nested_fork_options(Arc::clone(&log), switch_path),
+                    )
+                    .await?;
+                assert!(!fork_outcome.cancelled);
+                assert!(replaced_ctx.get_model().is_err());
+                Ok(())
+            })
+        })),
+    }
+}
+
+fn build_nested_fork_options(log: Arc<Mutex<Vec<String>>>, switch_path: String) -> ForkOptions {
+    ForkOptions {
+        position: Some(ForkPosition::At),
+        with_session: Some(Arc::new(move |forked_ctx| {
+            let log = Arc::clone(&log);
+            let switch_path = switch_path.clone();
+            Box::pin(async move {
+                log.lock().unwrap().push("fork:ok".to_owned());
+                let sw_log = Arc::clone(&log);
+                let switched = forked_ctx
+                    .switch_session(
+                        switch_path,
+                        SwitchSessionOptions {
+                            with_session: Some(Arc::new(move |switched_ctx| {
+                                let log = Arc::clone(&sw_log);
+                                Box::pin(async move {
+                                    let switched_name = switched_ctx
+                                        .session_manager()?
+                                        .get_session_name()
+                                        .unwrap_or_default();
+                                    log.lock().unwrap().push(format!("switch:{switched_name}"));
+                                    Ok(())
+                                })
+                            })),
+                        },
+                    )
+                    .await?;
+                assert!(!switched.cancelled);
+                assert!(
+                    forked_ctx
+                        .send_user_message(UserContent::Text("stale".to_owned()), None)
+                        .await
+                        .is_err()
+                );
+                Ok(())
+            })
+        })),
+    }
+}
+
+#[tokio::test]
+async fn print_mode_exercises_all_six_actions_setup_persistence_nested_continuation_and_stale_guards()
+ {
+    let fixture = Fixture::new();
+    let other_session_dir = format!("{}/sessions", fixture.agent_dir);
+    let mut other_manager =
+        SessionManager::create(&fixture.cwd, Some(&other_session_dir), None).expect("other");
+    other_manager
+        .append_session_info("switched-target")
+        .expect("name");
+    let other_path = other_manager.session_file().expect("path").to_owned();
+
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let extensions = lifecycle_exercise_extension(Arc::clone(&log), other_path);
+    let runtime = build_runtime(&fixture, true, extensions).await;
+    let captured = CapturedStdout::new();
+    let code = Box::pin(run_print_mode(
+        runtime,
+        PrintModeOptions {
+            mode: PrintModeKind::Json,
+            messages: vec![
+                "/exercise".to_owned(),
+                "/replace".to_owned(),
+                "after-switch".to_owned(),
+            ],
+            ..PrintModeOptions::default()
+        },
+    ))
+    .await;
+
+    assert_eq!(code, 0);
+    let recorded = log.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "idle:ok",
+            "reload:stale-checked",
+            "setup-name:setup-persisted",
+            "navigate:ok",
+            "fork:ok",
+            "switch:switched-target",
+            "replace:done",
+        ]
+    );
+    let events = captured.parsed();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "message_end" && event["message"]["role"] == "assistant")
+    );
+}
+
+#[tokio::test]
+async fn setup_and_teardown_failures_propagate_as_errors_and_never_publish_disposed_sessions() {
+    let fixture = Fixture::new();
+
+    // 1. Setup error propagates and closes the controller without publishing a disposed session.
+    let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
+    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let err = handle
+        .new_session(NewSessionOptions {
+            parent_session: None,
+            setup: Some(Arc::new(|_manager| {
+                Box::pin(async { Err("setup exploded".to_owned()) })
+            })),
+            with_session: None,
+        })
+        .await
+        .expect_err("setup failure must return Err, not cancelled");
+    assert!(err.contains("setup exploded"), "{err}");
+    assert!(matches!(
+        handle.state_snapshot(),
+        RuntimeSessionState::Closed
+    ));
+    assert!(handle.current_session().await.is_err());
+
+    // 2. Factory failure after teardown transitions to Closed and never publishes disposed session.
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_next);
+    let registry = registry_with_faux().await;
+    let base_factory = runtime_factory(RuntimeFactoryOptions {
+        runtime: registry.runtime().clone(),
+        model: faux_model(),
+        extensions: Arc::new(Vec::new),
+        no_extensions: true,
+        tools: None,
+    });
+    let flaky_factory: pi_coding_agent::core::agent_session_runtime::CreateAgentSessionRuntimeFactory<
+        InMemorySettingsStorage,
+    > = Arc::new(move |opts| {
+        if fail_flag.load(Ordering::SeqCst) {
+            Box::pin(async {
+                Err(CreateAgentSessionError::ModelRuntime(
+                    "factory boom".to_owned(),
+                ))
+            })
+        } else {
+            base_factory(opts)
+        }
+    });
+    let runtime = create_agent_session_runtime(
+        flaky_factory,
+        CreateAgentSessionRuntimeOptions {
+            cwd: fixture.cwd.clone(),
+            agent_dir: fixture.agent_dir.clone(),
+            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
+                .expect("manager"),
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("initial runtime");
+    let initial_session = Arc::clone(runtime.session());
+    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+
+    // Pre-teardown failure (bad fork entry) keeps the active session intact and Ready.
+    let fork_err = handle
+        .fork("nonexistent-entry".to_owned(), None, None)
+        .await
+        .expect_err("invalid fork id must error");
+    assert!(fork_err.contains("Invalid entry ID"), "{fork_err}");
+    assert!(!initial_session.is_disposed());
+    assert!(matches!(
+        handle.state_snapshot(),
+        RuntimeSessionState::Ready(_)
+    ));
+
+    // Post-teardown factory failure must NOT publish the disposed initial_session.
+    fail_next.store(true, Ordering::SeqCst);
+    let replace_err = handle
+        .new_session(NewSessionOptions::default())
+        .await
+        .expect_err("factory boom must error");
+    assert!(replace_err.contains("factory boom"), "{replace_err}");
+    assert!(initial_session.is_disposed());
+    assert!(matches!(
+        handle.state_snapshot(),
+        RuntimeSessionState::Closed
+    ));
+    assert!(handle.current_session().await.is_err());
+
+    // Repeated dispose is idempotent.
+    handle.dispose().await;
+    handle.dispose().await;
+}
+
+#[tokio::test]
+async fn queued_mutation_from_pre_reload_runner_is_rejected_as_stale_at_dequeue() {
+    let fixture = Fixture::new();
+    let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
+    let initial_session = Arc::clone(runtime.session());
+    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let runner_active = initial_session.extension_runner().assert_active_fn();
+    let actions = handle.command_context_factory(&initial_session)(runner_active);
+
+    // Queue reload and a second reload from the SAME runner concurrently before dequeue.
+    let first = (actions.reload)();
+    let second = (actions.reload)();
+    let (res1, res2) = tokio::join!(first, second);
+    assert!(res1.is_ok(), "first reload succeeds: {res1:?}");
+    let stale_err = res2.expect_err("queued second reload must fail stale check at dequeue");
+    assert!(stale_err.contains("stale"), "{stale_err}");
+
+    handle.dispose().await;
+}
+
+#[tokio::test]
+async fn real_cancellation_is_distinct_from_failure() {
+    let fixture = Fixture::new();
+    let extensions: Arc<dyn Fn() -> Vec<InlineExtension> + Send + Sync> = Arc::new(|| {
+        vec![InlineExtension {
+            name: Some("canceller".to_owned()),
+            hidden: false,
+            factory: Arc::new(|api: Arc<ExtensionApi>| {
+                Box::pin(async move {
+                    api.on(
+                        "session_before_switch",
+                        Arc::new(|_event, _ctx| {
+                            Box::pin(async {
+                                HandlerResult::SessionBefore(SessionBeforeResult::Switch {
+                                    cancel: true,
+                                })
+                            })
+                        }),
+                    )
+                    .expect("hook");
+                    Ok(())
+                })
+            }),
+        }]
+    });
+    let runtime = build_runtime(&fixture, false, extensions).await;
+    let initial = Arc::clone(runtime.session());
+    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+
+    let outcome = handle
+        .new_session(NewSessionOptions::default())
+        .await
+        .expect("cancellation returns Ok(cancelled: true)");
+    assert!(outcome.cancelled);
+    assert!(!initial.is_disposed());
+    assert!(Arc::ptr_eq(
+        &handle.current_session().await.expect("still active"),
+        &initial
+    ));
+    handle.dispose().await;
+}
+
+fn rpc_confirm_before_switch_extension(
+    prompt_calls: Arc<AtomicUsize>,
+) -> Arc<dyn Fn() -> Vec<InlineExtension> + Send + Sync> {
+    Arc::new(move || {
+        let prompt_counter = Arc::clone(&prompt_calls);
+        vec![InlineExtension {
+            name: Some("rpc-ui-before-switch".to_owned()),
+            hidden: false,
+            factory: Arc::new(move |api: Arc<ExtensionApi>| {
+                let prompt_counter = Arc::clone(&prompt_counter);
+                Box::pin(async move {
+                    api.on(
+                        "session_before_switch",
+                        Arc::new(move |_event, ctx| {
+                            let prompt_counter = Arc::clone(&prompt_counter);
+                            Box::pin(async move {
+                                prompt_counter.fetch_add(1, Ordering::SeqCst);
+                                let ui = ctx
+                                    .ui()
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|any| any.downcast::<RpcUiContext>().ok())
+                                    .expect("RpcUiContext bound");
+                                let confirmed = ui
+                                    .confirm(
+                                        "Confirm switch".to_owned(),
+                                        "Allow new session?".to_owned(),
+                                        None,
+                                    )
+                                    .await;
+                                HandlerResult::SessionBefore(SessionBeforeResult::Switch {
+                                    cancel: !confirmed,
+                                })
+                            })
+                        }),
+                    )
+                    .expect("register before_switch");
+                    Ok(())
+                })
+            }),
+        }]
+    })
+}
+
+#[tokio::test]
+async fn rpc_input_demux_delivers_ui_response_during_replacement_while_get_state_is_queued() {
+    let fixture = Fixture::new();
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let extensions = rpc_confirm_before_switch_extension(Arc::clone(&prompt_calls));
+
+    let runtime = build_runtime(&fixture, false, extensions).await;
+    let initial_id = runtime.session().session_id();
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mode_task = tokio::spawn(async move { run_rpc_mode(runtime, rx).await });
+
+    tx.send(serialize_json_line(&json!({
+        "id": "new-1",
+        "type": "new_session"
+    })))
+    .expect("send new_session");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ui_request_id = loop {
+        if let Some(id) = captured.parsed().iter().find_map(|line| {
+            (line["type"] == "extension_ui_request" && line["method"] == "confirm")
+                .then(|| line["id"].as_str().map(str::to_owned))
+                .flatten()
+        }) {
+            break id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for confirm request"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    tx.send(serialize_json_line(&json!({
+        "id": "state-after",
+        "type": "get_state"
+    })))
+    .expect("send get_state");
+    tx.send(serialize_json_line(&json!({
+        "type": "extension_ui_response",
+        "id": ui_request_id,
+        "confirmed": true
+    })))
+    .expect("send ui response");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let lines = loop {
+        let lines = captured.parsed();
+        if lines.iter().any(|l| l["id"] == "new-1")
+            && lines.iter().any(|l| l["id"] == "state-after")
+        {
+            break lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for responses; saw {lines:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    drop(tx);
+    let exit_code = mode_task.await.expect("rpc task");
+    assert_eq!(exit_code, 0);
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+
+    let new_resp = lines
+        .iter()
+        .find(|l| l["id"] == "new-1")
+        .expect("new_session resp");
+    assert_eq!(new_resp["success"], true);
+    assert_eq!(new_resp["data"]["cancelled"], false);
+
+    let state_resp = lines
+        .iter()
+        .find(|l| l["id"] == "state-after")
+        .expect("get_state resp");
+    assert_eq!(state_resp["success"], true);
+    assert_ne!(
+        state_resp["data"]["sessionId"].as_str(),
+        Some(initial_id.as_str()),
+        "get_state after confirmed replacement must observe the new session"
+    );
+}
+
+#[tokio::test]
+async fn rpc_ui_cancel_pending_unwinds_waiters_and_sync_jsonl_reader_frames_lf_only() {
+    let ui = RpcUiContext::new();
+    let _captured = CapturedStdout::new();
+    let ui_wait = Arc::clone(&ui);
+    let waiter =
+        tokio::spawn(async move { ui_wait.confirm("t".to_owned(), "m".to_owned(), None).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    ui.cancel_pending();
+    assert!(!waiter.await.expect("waiter resolves cleanly"));
+
+    // Process-owned sync JSONL reader preserves U+2028/U+2029 inside lines and strips trailing \r.
+    let payload = "{\"a\":\"x\u{2028}y\"}\r\n{\"b\":2}\n{\"tail\":3}";
+    let mut rx = spawn_sync_jsonl_reader(std::io::Cursor::new(payload.as_bytes().to_vec()));
+    let mut decoded = Vec::new();
+    while let Some(line) = rx.recv().await {
+        decoded.push(line);
+    }
+    assert_eq!(
+        decoded,
+        vec!["{\"a\":\"x\u{2028}y\"}", "{\"b\":2}", "{\"tail\":3}"]
+    );
+}

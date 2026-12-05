@@ -340,7 +340,7 @@ async fn new_session_runs_setup_before_loading_messages() {
         Box::new(|mut manager: SessionManager| {
             Box::pin(async move {
                 let _ = manager.append_session_info("renamed");
-                manager
+                Ok(manager)
             })
         });
     let outcome = harness
@@ -540,6 +540,7 @@ async fn replacement_callbacks_run_in_order() {
                     log.lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .push("with".to_owned());
+                    Ok(())
                 })
             })),
         })

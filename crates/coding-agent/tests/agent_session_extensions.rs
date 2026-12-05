@@ -76,57 +76,54 @@ async fn build_session(
 }
 
 fn command_actions() -> CommandContextActions {
-    let noop = Arc::new(|| -> BoxedFuture<'static, ()> { Box::pin(async {}) });
-    let proceed =
-        Arc::new(
-            |_options: pi_coding_agent::extensions::runner::NewSessionOptions| -> BoxedFuture<
-                'static,
-                pi_coding_agent::extensions::runner::SessionReplaceOutcome,
-            > {
-                Box::pin(async {
-                    pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded()
-                })
-            },
-        );
-    let fork =
-        Arc::new(
-            |_id: String,
-             _options: pi_coding_agent::extensions::runner::ForkOptions|
-             -> BoxedFuture<
-                'static,
-                pi_coding_agent::extensions::runner::SessionReplaceOutcome,
-            > {
-                Box::pin(async {
-                    pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded()
-                })
-            },
-        );
-    let navigate =
-        Arc::new(
-            |_id: String,
-             _options: pi_coding_agent::extensions::runner::NavigateTreeOptions|
-             -> BoxedFuture<
-                'static,
-                pi_coding_agent::extensions::runner::SessionReplaceOutcome,
-            > {
-                Box::pin(async {
-                    pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded()
-                })
-            },
-        );
-    let switch =
-        Arc::new(
-            |_path: String,
-             _options: pi_coding_agent::extensions::runner::SwitchSessionOptions|
-             -> BoxedFuture<
-                'static,
-                pi_coding_agent::extensions::runner::SessionReplaceOutcome,
-            > {
-                Box::pin(async {
-                    pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded()
-                })
-            },
-        );
+    let noop =
+        Arc::new(|| -> BoxedFuture<'static, Result<(), String>> { Box::pin(async { Ok(()) }) });
+    let proceed = Arc::new(
+        |_options: pi_coding_agent::extensions::runner::NewSessionOptions| -> BoxedFuture<
+            'static,
+            Result<pi_coding_agent::extensions::runner::SessionReplaceOutcome, String>,
+        > {
+            Box::pin(async {
+                Ok(pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded())
+            })
+        },
+    );
+    let fork = Arc::new(
+        |_id: String,
+         _options: pi_coding_agent::extensions::runner::ForkOptions|
+         -> BoxedFuture<
+            'static,
+            Result<pi_coding_agent::extensions::runner::SessionReplaceOutcome, String>,
+        > {
+            Box::pin(async {
+                Ok(pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded())
+            })
+        },
+    );
+    let navigate = Arc::new(
+        |_id: String,
+         _options: pi_coding_agent::extensions::runner::NavigateTreeOptions|
+         -> BoxedFuture<
+            'static,
+            Result<pi_coding_agent::extensions::runner::SessionReplaceOutcome, String>,
+        > {
+            Box::pin(async {
+                Ok(pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded())
+            })
+        },
+    );
+    let switch = Arc::new(
+        |_path: String,
+         _options: pi_coding_agent::extensions::runner::SwitchSessionOptions|
+         -> BoxedFuture<
+            'static,
+            Result<pi_coding_agent::extensions::runner::SessionReplaceOutcome, String>,
+        > {
+            Box::pin(async {
+                Ok(pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded())
+            })
+        },
+    );
     CommandContextActions {
         wait_for_idle: noop.clone(),
         new_session: proceed,
@@ -153,6 +150,7 @@ async fn bound_actions_drive_the_session() {
             mode: Some(ExtensionMode::Rpc),
             ui_context: None,
             command_context_actions: Some(command_actions()),
+            command_context_actions_factory: None,
             abort_handler: Some(Arc::new(|| {})),
             shutdown_handler: Some(Arc::new(|| {})),
             on_error: Some(Arc::new(move |_error| {
