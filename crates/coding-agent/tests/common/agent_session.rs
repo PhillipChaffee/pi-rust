@@ -402,6 +402,7 @@ pub fn runtime_factory(
                         ..DefaultResourceLoaderOptions::default()
                     }),
                     resource_loader_reload_options: None,
+                    offline: false,
                 },
             )
             .await

@@ -1325,11 +1325,16 @@ impl CommandRunner for ProcessCommandRunner {
         let command = command.to_string();
         let args = args.to_vec();
         let options = options.clone();
+        let redirect_stdout_to_stderr = crate::core::output_guard::stdout_is_taken_over();
         Box::pin(async move {
             let mut cmd = tokio::process::Command::new(&command);
             cmd.args(&args)
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::inherit())
+                .stdout(if redirect_stdout_to_stderr {
+                    std::process::Stdio::piped()
+                } else {
+                    std::process::Stdio::inherit()
+                })
                 .stderr(std::process::Stdio::inherit());
             if let Some(cwd) = options.cwd.as_deref() {
                 cmd.current_dir(cwd);
@@ -1340,10 +1345,31 @@ impl CommandRunner for ProcessCommandRunner {
             let mut child = cmd
                 .spawn()
                 .map_err(|error| PackageManagerError(error.to_string()))?;
+            let drain_task = child.stdout.take().map(|mut stdout_pipe| {
+                tokio::spawn(async move {
+                    use std::io::Write as _;
+                    use tokio::io::AsyncReadExt as _;
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        match stdout_pipe.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                let mut stderr = std::io::stderr().lock();
+                                let _ = stderr.write_all(&buf[..count]);
+                                let _ = stderr.flush();
+                            }
+                        }
+                    }
+                    let _ = std::io::stderr().flush();
+                })
+            });
             let status = child
                 .wait()
                 .await
                 .map_err(|error| PackageManagerError(error.to_string()))?;
+            if let Some(drain_task) = drain_task {
+                let _ = drain_task.await;
+            }
             match status.code() {
                 Some(0) => Ok(()),
                 Some(code) => Err(PackageManagerError(format!(

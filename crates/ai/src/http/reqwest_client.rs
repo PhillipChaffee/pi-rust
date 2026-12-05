@@ -1,7 +1,9 @@
 //! The process-default [`HttpClient`]: reqwest 0.12 + rustls, the stack
 //! decision's wire client behind the seam.
 
+use std::collections::BTreeMap;
 use std::task::Poll;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
@@ -12,6 +14,166 @@ use crate::http::client::{
 };
 use crate::utils::abort::{RaceError, race_with_abort_signal};
 
+/// Explicit proxy and inactivity-timeout configuration for [`ReqwestHttpClient`].
+///
+/// Proxy resolution follows environment conventions without mutating process
+/// environment variables: lowercase `*_proxy`/`no_proxy` take precedence over
+/// uppercase `*_PROXY`/`NO_PROXY`, explicit empty values disable proxying
+/// rather than falling back, `settings_proxy` fills unset uppercase
+/// `HTTP_PROXY`/`HTTPS_PROXY` (matching upstream's `??=`), and unset HTTPS
+/// proxy falls back to HTTP proxy.
+///
+/// Restatement: `reqwest` forwards plain HTTP proxy requests in standard
+/// absolute-form rather than Undici's CONNECT-for-plain-HTTP tunnel; HTTPS
+/// targets tunnel with `CONNECT` as usual.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HttpDispatcherConfig {
+    /// Fallback proxy URL from settings (`httpProxy`), applied when
+    /// `HTTP_PROXY` / `HTTPS_PROXY` are unset.
+    pub settings_proxy: Option<String>,
+    /// Inactivity read timeout in milliseconds (`reqwest::ClientBuilder::read_timeout`),
+    /// distinct from per-request total deadlines ([`HttpRequest::timeout_ms`]).
+    /// `None` or `Some(0)` disables the inactivity timeout.
+    pub idle_timeout_ms: Option<u64>,
+    /// Optional explicit environment map used instead of reading the process
+    /// environment, keeping proxy resolution tests hermetic without `set_var`.
+    pub proxy_env: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedProxyConfig {
+    http: Option<reqwest::Url>,
+    https: Option<reqwest::Url>,
+    bypass: String,
+}
+
+impl ResolvedProxyConfig {
+    fn from_dispatcher(config: &HttpDispatcherConfig) -> Self {
+        let lookup = |key: &str| -> Option<String> {
+            config
+                .proxy_env
+                .as_ref()
+                .map_or_else(|| std::env::var(key).ok(), |env| env.get(key).cloned())
+        };
+        let settings_proxy = config
+            .settings_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+
+        let upper_http = lookup("HTTP_PROXY").or_else(|| settings_proxy.clone());
+        let upper_https = lookup("HTTPS_PROXY").or(settings_proxy);
+
+        let raw_http = lookup("http_proxy").or(upper_http);
+        let raw_https = lookup("https_proxy")
+            .or(upper_https)
+            .or_else(|| raw_http.clone());
+        let raw_all = lookup("all_proxy").or_else(|| lookup("ALL_PROXY"));
+        let raw_no_proxy = lookup("no_proxy").or_else(|| lookup("NO_PROXY"));
+
+        let effective_http = raw_http.or_else(|| raw_all.clone());
+        let effective_https = raw_https.or(raw_all);
+
+        Self {
+            http: parse_proxy_url(effective_http.as_deref(), "http"),
+            https: parse_proxy_url(effective_https.as_deref(), "http"),
+            bypass: raw_no_proxy.unwrap_or_default().to_ascii_lowercase(),
+        }
+    }
+
+    fn proxy_for(&self, target: &reqwest::Url) -> Option<reqwest::Url> {
+        let host = target.host_str()?;
+        let port = target.port_or_known_default().unwrap_or(0);
+        if is_no_proxy_match(host, port, &self.bypass) {
+            return None;
+        }
+        match target.scheme() {
+            "http" => self.http.clone(),
+            "https" => self.https.clone(),
+            _ => None,
+        }
+    }
+
+    const fn has_any_proxy(&self) -> bool {
+        self.http.is_some() || self.https.is_some()
+    }
+}
+
+fn parse_proxy_url(raw: Option<&str>, default_scheme: &str) -> Option<reqwest::Url> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("{default_scheme}://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&with_scheme).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then_some(parsed)
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn parse_no_proxy_entry(entry: &str) -> Option<(String, u16)> {
+    let trimmed = entry.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(closing) = rest.find(']')
+    {
+        let host = rest[..closing].to_owned();
+        let port = rest[closing + 1..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .unwrap_or(0);
+        return Some((host, port));
+    }
+    if trimmed.matches(':').count() == 1
+        && let Some((host, port_str)) = trimmed.split_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Some((host.to_owned(), port));
+    }
+    Some((trimmed, 0))
+}
+
+fn is_no_proxy_match(hostname: &str, port: u16, no_proxy: &str) -> bool {
+    if no_proxy.is_empty() {
+        return false;
+    }
+    if no_proxy.trim() == "*" {
+        return true;
+    }
+    let target_host = strip_ipv6_brackets(&hostname.to_ascii_lowercase()).to_owned();
+    no_proxy
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .any(|entry| {
+            let Some((raw_host, entry_port)) = parse_no_proxy_entry(entry) else {
+                return false;
+            };
+            if entry_port != 0 && entry_port != port {
+                return false;
+            }
+            let domain = strip_ipv6_brackets(&raw_host);
+            let domain = domain
+                .strip_prefix("*.")
+                .or_else(|| domain.strip_prefix('.'))
+                .or_else(|| domain.strip_prefix('*'))
+                .unwrap_or(domain);
+            if domain.is_empty() {
+                return false;
+            }
+            target_host == domain || target_host.ends_with(&format!(".{domain}"))
+        })
+}
+
 /// The reqwest-backed [`HttpClient`], the port of `globalThis.fetch` as the
 /// ambient default (`packages/ai/src/types.ts:115`).
 #[derive(Debug, Clone)]
@@ -20,15 +182,50 @@ pub struct ReqwestHttpClient {
 }
 
 impl ReqwestHttpClient {
-    /// Build the client with rustls, webpki trust roots, and env proxy
+    /// Build the client with rustls, webpki trust roots, and explicit env proxy
     /// support.
     ///
     /// # Errors
     /// Returns the builder's error when the TLS backend or the proxy
     /// configuration the environment describes cannot initialize.
     pub fn new() -> Result<Self, reqwest::Error> {
+        Self::with_config(&HttpDispatcherConfig::default())
+    }
+
+    /// Build the client from explicit proxy and inactivity-timeout settings.
+    ///
+    /// # Errors
+    /// Returns the builder's error when the TLS backend cannot initialize.
+    pub fn with_config(config: &HttpDispatcherConfig) -> Result<Self, reqwest::Error> {
+        Self::with_config_and_redirect(config, true)
+    }
+
+    /// Build the client from explicit proxy and inactivity-timeout settings,
+    /// optionally refusing redirects (used by managed-tool release probes).
+    ///
+    /// # Errors
+    /// Returns the builder's error when the TLS backend cannot initialize.
+    pub fn with_config_and_redirect(
+        config: &HttpDispatcherConfig,
+        follow_redirects: bool,
+    ) -> Result<Self, reqwest::Error> {
+        let proxy_config = ResolvedProxyConfig::from_dispatcher(config);
+        let mut builder = reqwest::Client::builder().no_proxy();
+        if !follow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if proxy_config.has_any_proxy() {
+            builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+                proxy_config.proxy_for(url)
+            }));
+        }
+        if let Some(idle_timeout_ms) = config.idle_timeout_ms
+            && idle_timeout_ms > 0
+        {
+            builder = builder.read_timeout(Duration::from_millis(idle_timeout_ms));
+        }
         Ok(Self {
-            client: reqwest::Client::builder().build()?,
+            client: builder.build()?,
         })
     }
 }
@@ -126,8 +323,7 @@ impl HttpClient for ReqwestHttpClient {
                 .request(method, &request.url)
                 .headers(header_map(&request.headers)?);
             if let Some(timeout_ms) = request.timeout_ms {
-                request_builder =
-                    request_builder.timeout(std::time::Duration::from_millis(timeout_ms));
+                request_builder = request_builder.timeout(Duration::from_millis(timeout_ms));
             }
             if let Some(body) = request.body {
                 request_builder = request_builder.body(body.to_vec());

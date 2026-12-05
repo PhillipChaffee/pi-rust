@@ -16,89 +16,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pi_ai::http::HttpClient;
-use pi_ai::http::client::{BoxHttpFuture, HttpByteStream, HttpError, HttpRequest, HttpResponse};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{APP_NAME, get_bin_dir};
 use crate::utils::child_process::{SpawnSyncOptions, spawn_process_sync};
 use crate::utils::management_http::{FetchRetryOptions, fetch_with_retry};
 
-/// The no-redirect probe client, upstream's `redirect: "manual"` fetch:
-/// the process-default client follows redirects, so the version probe
-/// refuses them to read the `Location` header the release page answers
-/// with.
-#[derive(Debug)]
-struct NoRedirectProbeClient {
-    client: reqwest::Client,
-}
-
-impl NoRedirectProbeClient {
-    fn new() -> Result<Self, reqwest::Error> {
-        Ok(Self {
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-        })
-    }
-}
-
-impl HttpClient for NoRedirectProbeClient {
-    fn execute(&self, request: HttpRequest) -> BoxHttpFuture<Result<HttpResponse, HttpError>> {
-        use futures_util::StreamExt as _;
-
-        let client = self.client.clone();
-        Box::pin(async move {
-            if request.signal.is_cancelled() {
-                return Err(HttpError::Aborted);
-            }
-            let mut builder = client.get(&request.url);
-            for (name, value) in &request.headers {
-                builder = builder.header(name, value);
-            }
-            if let Some(timeout_ms) = request.timeout_ms {
-                builder = builder.timeout(std::time::Duration::from_millis(timeout_ms));
-            }
-            let response = tokio::select! {
-                () = request.signal.cancelled() => return Err(HttpError::Aborted),
-                response = builder.send() => response.map_err(|error| HttpError::Transport(error.to_string()))?,
-            };
-            let status = response.status().as_u16();
-            let headers: Vec<(String, String)> = response
-                .headers()
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        name.as_str().to_owned(),
-                        value.to_str().unwrap_or_default().to_owned(),
-                    )
-                })
-                .collect();
-            let stream = response
-                .bytes_stream()
-                .map(|chunk| chunk.map_err(|error| HttpError::Transport(error.to_string())));
-            Ok(HttpResponse {
-                status,
-                headers,
-                body: HttpByteStream::new(stream),
-            })
-        })
-    }
-}
-
-/// The process probe client, shared like the process-default one.
-fn probe_client() -> Result<Arc<dyn HttpClient>, String> {
-    static CLIENT: std::sync::OnceLock<Result<Arc<dyn HttpClient>, String>> =
-        std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            fn probe_http_client(client: NoRedirectProbeClient) -> Arc<dyn HttpClient> {
-                Arc::new(client)
-            }
-            NoRedirectProbeClient::new()
-                .map(probe_http_client)
-                .map_err(|error| error.to_string())
-        })
-        .clone()
+/// The process probe client, sharing the configured proxy and inactivity
+/// timeout with the process-default client while refusing redirects.
+fn probe_client() -> Arc<dyn HttpClient> {
+    pi_ai::http::default_no_redirect_http_client()
 }
 
 /// The network timeout, upstream's `NETWORK_TIMEOUT_MS`.
@@ -266,7 +193,7 @@ pub fn get_tool_path(tool: ManagedTool) -> Option<String> {
 /// The two resolution failures, upstream's throws: a non-redirect response
 /// and an unexpected redirect target.
 pub async fn get_latest_version(repo: &str) -> Result<String, String> {
-    let probe_client = probe_client()?;
+    let probe_client = probe_client();
     get_latest_version_with(&probe_client, repo).await
 }
 

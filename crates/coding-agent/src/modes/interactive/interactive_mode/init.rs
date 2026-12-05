@@ -99,19 +99,35 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 mode.show_managed_tool_status(status);
             }
         };
-        let tools_offline = self.options.borrow().skip_managed_tool_setup;
+        let (skip_tools, offline) = {
+            let options = self.options.borrow();
+            (options.skip_managed_tool_setup, options.offline)
+        };
         let client = pi_ai::http::default_http_client();
-        if !tools_offline {
-            let fd = crate::utils::tools_manager::ensure_tool(
+        if !skip_tools {
+            let tool_env: crate::config::EnvLookup = if offline {
+                Box::new(|key| {
+                    if key == "PI_OFFLINE" || key == "PI_SKIP_VERSION_CHECK" {
+                        Some("1".to_owned())
+                    } else {
+                        std::env::var(key).ok()
+                    }
+                })
+            } else {
+                crate::config::default_env_lookup()
+            };
+            let fd = crate::utils::tools_manager::ensure_tool_with(
                 &client,
                 crate::utils::tools_manager::ManagedTool::Fd,
                 Some(&on_status),
+                &tool_env,
             )
             .await;
-            let _ = crate::utils::tools_manager::ensure_tool(
+            let _ = crate::utils::tools_manager::ensure_tool_with(
                 &client,
                 crate::utils::tools_manager::ManagedTool::Rg,
                 Some(&on_status),
+                &tool_env,
             )
             .await;
             *self.fd_path.borrow_mut() = fd.map(std::path::PathBuf::from);

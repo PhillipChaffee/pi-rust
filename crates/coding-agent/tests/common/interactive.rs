@@ -659,6 +659,7 @@ impl Harness {
                         extension_flag_values: None,
                         resource_loader_options: Some(loader),
                         resource_loader_reload_options: None,
+                        offline: false,
                     },
                 )
                 .await
