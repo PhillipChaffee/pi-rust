@@ -33,6 +33,7 @@ use pi_agent_core::harness::context::AbortSignal;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -141,6 +142,7 @@ struct RpcUiState {
 #[derive(Clone, Debug, Default)]
 pub struct RpcUiContext {
     state: Arc<Mutex<RpcUiState>>,
+    closed_dialog_cancelled: Arc<Notify>,
 }
 
 impl crate::extensions::host::UiCallHandler for RpcUiContext {
@@ -262,6 +264,7 @@ impl RpcUiContext {
         {
             let mut state = lock_map(&self.state);
             if state.closed {
+                self.closed_dialog_cancelled.notify_one();
                 return default;
             }
             state.pending.insert(id.clone(), sender);
@@ -698,6 +701,9 @@ where
                 }
             }
             Some(_) = control_tasks.join_next(), if !control_tasks.is_empty() => {}
+            () = ui.closed_dialog_cancelled.notified(), if input_closed && eof_deadline.is_none() => {
+                eof_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+            }
             () = async {
                 match eof_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,

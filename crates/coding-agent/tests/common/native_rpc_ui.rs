@@ -352,6 +352,54 @@ async fn native_startup_dialog_eof_is_bounded() {
     pending_shutdown(None, true, false).await;
 }
 
+async fn immediate_eof(startup: bool) {
+    let fixture = Fixture::new();
+    let (path, cleanup) = write_peer(std::path::Path::new(&fixture.cwd), startup, true, true);
+    let runtime = native_runtime(&fixture, path).await;
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    if !startup {
+        tx.send(serialize_json_line(&json!({"type":"new_session"})))
+            .expect("queue replacement");
+    }
+    drop(tx);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), run_rpc_mode(runtime, rx))
+            .await
+            .expect("bounded immediate EOF"),
+        0
+    );
+    assert_retired(&cleanup, 1).await;
+    assert!(
+        captured
+            .parsed()
+            .iter()
+            .all(|line| line["type"] != "extension_ui_request"),
+        "EOF must close the UI before the dialog"
+    );
+    let log = records(&fixture);
+    assert!(
+        log.iter()
+            .any(|record| record["method"] == "confirm" && record["answer"]["value"] == false),
+        "{log:?}"
+    );
+    assert!(
+        log.iter().any(|record| record["stubborn"] == true),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_immediate_eof_before_startup_dialog_reaps_stubborn_child() {
+    immediate_eof(true).await;
+}
+
+#[tokio::test]
+async fn native_immediate_eof_before_replacement_dialog_reaps_stubborn_child() {
+    immediate_eof(false).await;
+}
+
 #[tokio::test]
 async fn native_unbound_ui_reports_absent_and_unsupported() {
     use pi_coding_agent::core::agent_session::ExtensionBindings;
