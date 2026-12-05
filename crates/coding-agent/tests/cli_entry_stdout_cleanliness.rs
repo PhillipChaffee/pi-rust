@@ -1007,3 +1007,366 @@ fn real_binary_covers_proxy_timeout_session_dir_env_and_online_rpc_refresh() {
     assert!(online_rpc.stdout.contains("demo-skill"));
     assert!(online_rpc.stdout.contains("\"name\":\"demo\""));
 }
+
+async fn write_chunked_sse_frame(socket: &mut tokio::net::TcpStream, frame: &str) {
+    let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+    let _ = socket.write_all(chunk.as_bytes()).await;
+    let _ = socket.flush().await;
+}
+
+async fn spawn_streaming_openai_server(stall_after_first: bool) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+
+                if stall_after_first {
+                    let first = json!({
+                        "id": "chatcmpl-stall",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "loopback-1",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "role": "assistant", "content": "partial" },
+                            "finish_reason": null
+                        }]
+                    });
+                    write_chunked_sse_frame(&mut socket, &format!("data: {first}\n\n")).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+
+                for piece in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+                    tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+                    let delta = json!({
+                        "id": "chatcmpl-drip",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "loopback-1",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "role": "assistant", "content": piece },
+                            "finish_reason": null
+                        }]
+                    });
+                    write_chunked_sse_frame(&mut socket, &format!("data: {delta}\n\n")).await;
+                }
+                let stop = json!({
+                    "id": "chatcmpl-drip",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "loopback-1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "stop"
+                    }]
+                });
+                write_chunked_sse_frame(&mut socket, &format!("data: {stop}\n\ndata: [DONE]\n\n"))
+                    .await;
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    format!("http://{addr}/v1")
+}
+
+async fn run_loopback_prompt(project_dir: &Path, agent_dir: &Path, prompt: &str) -> CliOutput {
+    let project_owned = project_dir.to_path_buf();
+    let agent_owned = agent_dir.to_path_buf();
+    let prompt_owned = prompt.to_owned();
+    tokio::task::spawn_blocking(move || {
+        run_pi(
+            &project_owned,
+            &agent_owned,
+            &[
+                "--offline",
+                "--no-session",
+                "--model",
+                "loopback/loopback-1",
+                "-p",
+                &prompt_owned,
+            ],
+            &[],
+        )
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn real_binary_http_idle_timeout_allows_continuous_sse_drip_and_rejects_mid_stream_stall() {
+    let drip_url = spawn_streaming_openai_server(false).await;
+    let stall_url = spawn_streaming_openai_server(true).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    write_loopback_models_json(&agent_dir, &drip_url);
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "httpIdleTimeoutMs": 350,
+            "retry": { "enabled": false, "provider": { "maxRetries": 0 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let drip_out = run_loopback_prompt(&project_dir, &agent_dir, "drip").await;
+    assert_eq!(
+        drip_out.code, 0,
+        "healthy SSE drip longer than httpIdleTimeoutMs must succeed; stderr: {}",
+        drip_out.stderr
+    );
+    assert_eq!(drip_out.stdout.trim(), "abcdefghij");
+
+    write_loopback_models_json(&agent_dir, &stall_url);
+    let stall_started = std::time::Instant::now();
+    let stall_out = run_loopback_prompt(&project_dir, &agent_dir, "stall").await;
+    assert_ne!(
+        stall_out.code, 0,
+        "mid-stream stall past httpIdleTimeoutMs must fail; stdout: {}",
+        stall_out.stdout
+    );
+    assert!(
+        stall_started.elapsed() < std::time::Duration::from_secs(3),
+        "stalled response must fail promptly on inactivity"
+    );
+
+    write_loopback_models_json(&agent_dir, &drip_url);
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "httpIdleTimeoutMs": 5_000,
+            "retry": {
+                "enabled": false,
+                "provider": { "timeoutMs": 250, "maxRetries": 0 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let deadline_out = run_loopback_prompt(&project_dir, &agent_dir, "deadline").await;
+    assert_ne!(
+        deadline_out.code, 0,
+        "explicit retry.provider.timeoutMs total request deadline must still expire on a slower drip"
+    );
+}
+
+#[cfg(unix)]
+fn run_pi_with_pty_stdin(
+    cwd: &Path,
+    agent_dir: &Path,
+    args: &[&str],
+    wait_marker: &str,
+    input_bytes_hex: &str,
+) -> CliOutput {
+    let script = r#"
+import fcntl, json, os, pty, select, subprocess, sys, termios, time, tty
+
+wait_marker = sys.argv[1].encode("utf-8")
+input_bytes = bytes.fromhex(sys.argv[2])
+cmd = sys.argv[3:]
+
+master_fd, slave_fd = pty.openpty()
+tty.setraw(slave_fd)
+proc = subprocess.Popen(
+    cmd,
+    stdin=slave_fd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+os.close(slave_fd)
+
+for pipe in (proc.stdout, proc.stderr):
+    flags = fcntl.fcntl(pipe.fileno(), fcntl.F_GETFL)
+    fcntl.fcntl(pipe.fileno(), fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+stdout_buf = bytearray()
+stderr_buf = bytearray()
+sent = False
+start = time.monotonic()
+deadline = start + 8.0
+
+while time.monotonic() < deadline:
+    fds = []
+    if not proc.stdout.closed:
+        fds.append(proc.stdout)
+    if not proc.stderr.closed:
+        fds.append(proc.stderr)
+    if fds:
+        ready, _, _ = select.select(fds, [], [], 0.05)
+        for fd in ready:
+            chunk = os.read(fd.fileno(), 4096)
+            if not chunk:
+                fd.close()
+            elif fd is proc.stdout:
+                stdout_buf.extend(chunk)
+            else:
+                stderr_buf.extend(chunk)
+    else:
+        time.sleep(0.02)
+
+    if not sent and (
+        wait_marker in stdout_buf
+        or wait_marker in stderr_buf
+        or time.monotonic() - start > 3.0
+    ):
+        os.write(master_fd, input_bytes)
+        sent = True
+
+    if proc.poll() is not None and proc.stdout.closed and proc.stderr.closed:
+        break
+
+if proc.poll() is None:
+    proc.kill()
+    proc.wait()
+
+os.close(master_fd)
+print(json.dumps({
+    "code": proc.returncode,
+    "stdout": stdout_buf.decode("utf-8", errors="replace"),
+    "stderr": stderr_buf.decode("utf-8", errors="replace"),
+}))
+"#;
+    let mut cmd = Command::new("python3");
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for var in STRIPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env(ENV_AGENT_DIR, agent_dir);
+    cmd.arg("-c")
+        .arg(script)
+        .arg(wait_marker)
+        .arg(input_bytes_hex)
+        .arg(PI_BIN)
+        .args(args);
+    let output = cmd.output().expect("spawn python3 pty driver");
+    assert!(
+        output.status.success(),
+        "pty driver failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("pty driver json payload");
+    CliOutput {
+        code: i32::try_from(payload["code"].as_i64().unwrap_or(-1)).unwrap_or(-1),
+        stdout: payload["stdout"].as_str().unwrap_or_default().to_owned(),
+        stderr: payload["stderr"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_binary_resume_picker_under_reserved_stdout_keeps_stdout_clean_on_cancel_and_select() {
+    let (base_url, _recorded) = spawn_loopback_openai_server("resumed-ok").await;
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let project_dir = temp.path().join("project");
+    let session_dir = temp.path().join("sessions");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    write_loopback_models_json(&agent_dir, &base_url);
+    seed_session(&project_dir, &session_dir, "resume-sess-1", "Resume Target");
+
+    let session_dir_str = session_dir.display().to_string();
+    let project_cancel = project_dir.clone();
+    let agent_cancel = agent_dir.clone();
+    let dir_cancel = session_dir_str.clone();
+    let cancel_out = tokio::task::spawn_blocking(move || {
+        run_pi_with_pty_stdin(
+            &project_cancel,
+            &agent_cancel,
+            &[
+                "--offline",
+                "--session-dir",
+                &dir_cancel,
+                "--model",
+                "loopback/loopback-1",
+                "--mode",
+                "json",
+                "--resume",
+            ],
+            "Resume Target",
+            "1b",
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(cancel_out.code, 0, "stderr: {}", cancel_out.stderr);
+    assert!(
+        cancel_out.stdout.is_empty(),
+        "cancelling --mode json --resume must keep stdout empty; got stdout={:?}",
+        cancel_out.stdout
+    );
+    assert!(
+        cancel_out.stderr.contains("No session selected"),
+        "expected cancellation notice on stderr; got stderr={:?}",
+        cancel_out.stderr
+    );
+
+    let select_out = tokio::task::spawn_blocking(move || {
+        run_pi_with_pty_stdin(
+            &project_dir,
+            &agent_dir,
+            &[
+                "--offline",
+                "--session-dir",
+                &session_dir_str,
+                "--model",
+                "loopback/loopback-1",
+                "--mode",
+                "json",
+                "--resume",
+                "hello",
+            ],
+            "Resume Target",
+            "0d",
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(select_out.code, 0, "stderr: {}", select_out.stderr);
+    assert!(
+        !select_out.stdout.contains('\x1b'),
+        "selecting --mode json --resume must not write terminal escapes to stdout; got stdout={:?}",
+        select_out.stdout
+    );
+    let json_lines: Vec<Value> = select_out
+        .stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .expect("every stdout line after --mode json --resume must be valid JSON")
+        })
+        .collect();
+    assert!(
+        json_lines.iter().any(|line| {
+            line["type"] == "message_end"
+                && line["message"]["role"] == "assistant"
+                && line["message"]["content"][0]["text"] == "resumed-ok"
+        }),
+        "expected resumed assistant reply in JSON stdout: {json_lines:?}"
+    );
+}

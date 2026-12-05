@@ -1027,3 +1027,707 @@ async fn new_session_setup_restores_messages_on_replacement_before_rebind() {
     assert_eq!(runtime.session().agent().state().messages.len(), 1);
     runtime.dispose().await;
 }
+
+fn rpc_shutdown_dialog_extension(
+    quit_shutdowns: Arc<AtomicUsize>,
+    late_dialog_calls: Arc<AtomicUsize>,
+) -> Arc<dyn Fn() -> Vec<InlineExtension> + Send + Sync> {
+    use pi_coding_agent::extensions::events::ExtensionEvent;
+    use pi_coding_agent::extensions::reasons::SessionShutdownReason;
+
+    Arc::new(move || {
+        let quit_shutdowns = Arc::clone(&quit_shutdowns);
+        let late_dialog_calls = Arc::clone(&late_dialog_calls);
+        vec![InlineExtension {
+            name: Some("rpc-shutdown-dialog".to_owned()),
+            hidden: false,
+            factory: Arc::new(move |api: Arc<ExtensionApi>| {
+                let quit_shutdowns = Arc::clone(&quit_shutdowns);
+                let late_dialog_calls = Arc::clone(&late_dialog_calls);
+                Box::pin(async move {
+                    let switch_late = Arc::clone(&late_dialog_calls);
+                    api.on(
+                        "session_before_switch",
+                        Arc::new(move |_event, ctx| {
+                            let switch_late = Arc::clone(&switch_late);
+                            Box::pin(async move {
+                                let ui = ctx
+                                    .ui()
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|any| any.downcast::<RpcUiContext>().ok())
+                                    .expect("RpcUiContext bound");
+                                let confirmed = ui
+                                    .confirm(
+                                        "Confirm switch".to_owned(),
+                                        "Allow new session?".to_owned(),
+                                        None,
+                                    )
+                                    .await;
+                                if !confirmed {
+                                    switch_late.fetch_add(1, Ordering::SeqCst);
+                                    let _ = ui
+                                        .confirm(
+                                            "Follow-up switch".to_owned(),
+                                            "Second dialog during unwind".to_owned(),
+                                            None,
+                                        )
+                                        .await;
+                                }
+                                HandlerResult::SessionBefore(SessionBeforeResult::Switch {
+                                    cancel: !confirmed,
+                                })
+                            })
+                        }),
+                    )
+                    .expect("register before_switch");
+
+                    api.on(
+                        "session_shutdown",
+                        Arc::new(move |event, ctx| {
+                            let quit_shutdowns = Arc::clone(&quit_shutdowns);
+                            let late_dialog_calls = Arc::clone(&late_dialog_calls);
+                            Box::pin(async move {
+                                if matches!(
+                                    event,
+                                    ExtensionEvent::SessionShutdown {
+                                        reason: SessionShutdownReason::Quit,
+                                        ..
+                                    }
+                                ) {
+                                    quit_shutdowns.fetch_add(1, Ordering::SeqCst);
+                                    if let Some(ui) = ctx
+                                        .ui()
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|any| any.downcast::<RpcUiContext>().ok())
+                                    {
+                                        late_dialog_calls.fetch_add(1, Ordering::SeqCst);
+                                        let _ = ui
+                                            .confirm(
+                                                "Cleanup confirm".to_owned(),
+                                                "Cleanup dialog on quit".to_owned(),
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                }
+                                HandlerResult::None
+                            })
+                        }),
+                    )
+                    .expect("register shutdown");
+                    Ok(())
+                })
+            }),
+        }]
+    })
+}
+
+async fn wait_for_confirm_request_id(captured: &CapturedStdout, title: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(id) = captured.parsed().iter().find_map(|line| {
+            (line["type"] == "extension_ui_request"
+                && line["method"] == "confirm"
+                && line["title"] == title)
+                .then(|| line["id"].as_str().map(str::to_owned))
+                .flatten()
+        }) {
+            return id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for confirm request {title:?}; saw {:?}",
+            captured.parsed()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn rpc_eof_with_outstanding_confirmation_cancels_dialog_and_exits_boundedly() {
+    let fixture = Fixture::new();
+    let quit_shutdowns = Arc::new(AtomicUsize::new(0));
+    let late_dialog_calls = Arc::new(AtomicUsize::new(0));
+    let runtime = build_runtime(
+        &fixture,
+        false,
+        rpc_shutdown_dialog_extension(Arc::clone(&quit_shutdowns), Arc::clone(&late_dialog_calls)),
+    )
+    .await;
+
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mode_task = tokio::spawn(async move { run_rpc_mode(runtime, rx).await });
+
+    tx.send(serialize_json_line(&json!({
+        "id": "new-eof",
+        "type": "new_session"
+    })))
+    .expect("send new_session");
+
+    let _request_id = wait_for_confirm_request_id(&captured, "Confirm switch").await;
+    drop(tx);
+
+    let exit_code = tokio::time::timeout(Duration::from_secs(3), mode_task)
+        .await
+        .expect("RPC EOF must unwind outstanding confirmation without hanging")
+        .expect("rpc task");
+    assert_eq!(exit_code, 0);
+    assert_eq!(quit_shutdowns.load(Ordering::SeqCst), 1);
+    assert!(late_dialog_calls.load(Ordering::SeqCst) >= 2);
+    assert!(
+        captured
+            .parsed()
+            .iter()
+            .all(|line| line["title"] != "Follow-up switch" && line["title"] != "Cleanup confirm"),
+        "closed UI must reject late dialogs without emitting new prompts: {:?}",
+        captured.parsed()
+    );
+}
+
+#[cfg(unix)]
+async fn assert_rpc_signal_exits_with_late_dialogs(
+    signal: nix::sys::signal::Signal,
+    expected_code: i32,
+) {
+    let fixture = Fixture::new();
+    let quit_shutdowns = Arc::new(AtomicUsize::new(0));
+    let late_dialog_calls = Arc::new(AtomicUsize::new(0));
+    let runtime = build_runtime(
+        &fixture,
+        false,
+        rpc_shutdown_dialog_extension(Arc::clone(&quit_shutdowns), Arc::clone(&late_dialog_calls)),
+    )
+    .await;
+
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mode_task = tokio::spawn(async move { run_rpc_mode(runtime, rx).await });
+
+    tx.send(serialize_json_line(&json!({
+        "id": "new-signal",
+        "type": "new_session"
+    })))
+    .expect("send new_session");
+
+    let _request_id = wait_for_confirm_request_id(&captured, "Confirm switch").await;
+    nix::sys::signal::raise(signal).expect("deliver signal");
+
+    let exit_code = tokio::time::timeout(Duration::from_secs(3), mode_task)
+        .await
+        .expect("RPC signal shutdown must reject late cleanup dialogs without hanging")
+        .expect("rpc task");
+    drop(tx);
+    assert_eq!(exit_code, expected_code);
+    assert_eq!(quit_shutdowns.load(Ordering::SeqCst), 1);
+    assert!(late_dialog_calls.load(Ordering::SeqCst) >= 1);
+    assert!(
+        captured
+            .parsed()
+            .iter()
+            .all(|line| line["title"] != "Follow-up switch" && line["title"] != "Cleanup confirm"),
+        "closed UI must reject late dialogs during signal shutdown: {:?}",
+        captured.parsed()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_sigterm_with_open_stdin_rejects_late_cleanup_dialogs_and_disposes_once() {
+    assert_rpc_signal_exits_with_late_dialogs(nix::sys::signal::Signal::SIGTERM, 143).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_sighup_with_open_stdin_rejects_late_cleanup_dialogs_and_disposes_once() {
+    assert_rpc_signal_exits_with_late_dialogs(nix::sys::signal::Signal::SIGHUP, 129).await;
+}
+
+#[tokio::test]
+async fn rpc_session_replacement_releases_previous_session_while_runtime_is_live() {
+    use std::sync::Weak;
+
+    let fixture = Fixture::new();
+    let registry = registry_with_faux().await;
+    let base_factory = runtime_factory(RuntimeFactoryOptions {
+        runtime: registry.runtime().clone(),
+        model: faux_model(),
+        extensions: Arc::new(Vec::new),
+        no_extensions: true,
+        tools: None,
+    });
+    let created_weaks: Arc<
+        Mutex<
+            Vec<Weak<pi_coding_agent::core::agent_session::AgentSession<InMemorySettingsStorage>>>,
+        >,
+    > = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&created_weaks);
+    let observing_factory: pi_coding_agent::core::agent_session_runtime::CreateAgentSessionRuntimeFactory<
+        InMemorySettingsStorage,
+    > = Arc::new(move |opts| {
+        let recorded = Arc::clone(&recorded);
+        let fut = base_factory(opts);
+        Box::pin(async move {
+            let result = fut.await?;
+            recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::downgrade(&result.session));
+            Ok(result)
+        })
+    });
+    let runtime = create_agent_session_runtime(
+        observing_factory,
+        CreateAgentSessionRuntimeOptions {
+            cwd: fixture.cwd.clone(),
+            agent_dir: fixture.agent_dir.clone(),
+            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
+                .expect("manager"),
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("initial runtime");
+
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mode_task = tokio::spawn(async move { run_rpc_mode(runtime, rx).await });
+
+    for (idx, req_id) in ["rep-1", "rep-2"].into_iter().enumerate() {
+        send_new_session_and_wait(&tx, &captured, req_id).await;
+        let release_deadline = Instant::now() + Duration::from_secs(2);
+        let released = loop {
+            let is_gone = created_weaks.lock().unwrap_or_else(PoisonError::into_inner)[idx]
+                .upgrade()
+                .is_none();
+            if is_gone {
+                break true;
+            }
+            if Instant::now() >= release_deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(
+            released,
+            "replaced session #{idx} must drop while RPC runtime remains live"
+        );
+    }
+
+    assert!(
+        created_weaks.lock().unwrap_or_else(PoisonError::into_inner)[2]
+            .upgrade()
+            .is_some(),
+        "active session must remain alive before shutdown"
+    );
+
+    drop(tx);
+    let exit_code = tokio::time::timeout(Duration::from_secs(3), mode_task)
+        .await
+        .expect("rpc exits cleanly")
+        .expect("rpc task");
+    assert_eq!(exit_code, 0);
+}
+
+#[cfg(unix)]
+struct NativeChildCleanup {
+    pid_file: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl NativeChildCleanup {
+    fn recorded_pids(&self) -> Vec<i32> {
+        std::fs::read_to_string(&self.pid_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse::<i32>().ok())
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NativeChildCleanup {
+    fn drop(&mut self) {
+        for pid in self.recorded_pids() {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_native_retire_script(root: &std::path::Path) -> (std::path::PathBuf, NativeChildCleanup) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use pi_coding_agent::extensions::host::{
+        EXTENSION_PROTOCOL_VERSION, ExtensionIdentity, Frame, encode_frame,
+    };
+
+    let hello_path = root.join("native-hello.bin");
+    let reg_path = root.join("native-reg.bin");
+    let ready_path = root.join("native-ready.bin");
+    let pid_file = root.join("native-pids.log");
+    let script_path = root.join("native-ext.sh");
+
+    std::fs::write(
+        &hello_path,
+        encode_frame(&Frame::Hello {
+            protocol_version: EXTENSION_PROTOCOL_VERSION,
+            extension: ExtensionIdentity {
+                name: "retire-probe".to_owned(),
+                version: "0.1.0".to_owned(),
+            },
+        })
+        .expect("hello frame"),
+    )
+    .expect("write hello");
+    std::fs::write(
+        &reg_path,
+        encode_frame(&Frame::RegisterEvent {
+            channel: "agent_start".to_owned(),
+        })
+        .expect("reg frame"),
+    )
+    .expect("write reg");
+    std::fs::write(
+        &ready_path,
+        encode_frame(&Frame::Ready).expect("ready frame"),
+    )
+    .expect("write ready");
+    let body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> '{pids}'\ncat '{hello}' '{reg}' '{ready}'\nwhile IFS= read -r _; do :; done\n",
+        pids = pid_file.display(),
+        hello = hello_path.display(),
+        reg = reg_path.display(),
+        ready = ready_path.display(),
+    );
+    std::fs::write(&script_path, body).expect("write native script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod native script");
+    (script_path, NativeChildCleanup { pid_file })
+}
+
+#[cfg(unix)]
+fn native_extension_runtime_factory(
+    model_runtime: pi_coding_agent::model_runtime::ModelRuntime,
+    ext_path: String,
+) -> pi_coding_agent::core::agent_session_runtime::CreateAgentSessionRuntimeFactory<
+    InMemorySettingsStorage,
+> {
+    use pi_coding_agent::core::agent_session_runtime::CreateAgentSessionRuntimeResult;
+    use pi_coding_agent::core::agent_session_services::{
+        CreateAgentSessionFromServicesOptions, CreateAgentSessionServicesOptions,
+        create_agent_session_from_services, create_agent_session_services,
+    };
+    use pi_coding_agent::resource_loader::DefaultResourceLoaderOptions;
+
+    Arc::new(move |options: CreateAgentSessionRuntimeOptions| {
+        let model_runtime = model_runtime.clone();
+        let ext_path = ext_path.clone();
+        Box::pin(async move {
+            let services = create_agent_session_services::<InMemorySettingsStorage>(
+                CreateAgentSessionServicesOptions {
+                    cwd: options.cwd.clone(),
+                    agent_dir: Some(options.agent_dir.clone()),
+                    settings_manager: None,
+                    model_runtime: Some(model_runtime),
+                    model_runtime_signal: None,
+                    extension_flag_values: None,
+                    resource_loader_options: Some(DefaultResourceLoaderOptions {
+                        cwd: options.cwd.clone(),
+                        agent_dir: options.agent_dir.clone(),
+                        additional_extension_paths: vec![ext_path],
+                        no_extensions: true,
+                        no_skills: true,
+                        no_prompt_templates: true,
+                        no_themes: true,
+                        no_context_files: true,
+                        ..DefaultResourceLoaderOptions::default()
+                    }),
+                    resource_loader_reload_options: None,
+                    offline: false,
+                },
+            )
+            .await
+            .map_err(CreateAgentSessionError::ModelRuntime)?;
+            let services_for_result = services.clone();
+            let diagnostics = services.diagnostics.clone();
+            let result =
+                create_agent_session_from_services(CreateAgentSessionFromServicesOptions {
+                    services,
+                    session_manager: options.session_manager,
+                    session_start_event: options.session_start_event,
+                    model: Some(faux_model()),
+                    thinking_level: None,
+                    scoped_models: None,
+                    tools: None,
+                    exclude_tools: None,
+                    no_tools: None,
+                    custom_tools: None,
+                })
+                .await?;
+            Ok(CreateAgentSessionRuntimeResult {
+                session: result.session,
+                extensions_result: result.extensions_result,
+                model_fallback_message: result.model_fallback_message,
+                services: services_for_result,
+                diagnostics,
+            })
+        })
+    })
+}
+
+async fn send_new_session_and_wait(
+    tx: &mpsc::UnboundedSender<String>,
+    captured: &CapturedStdout,
+    req_id: &str,
+) {
+    tx.send(serialize_json_line(&json!({
+        "id": req_id,
+        "type": "new_session"
+    })))
+    .expect("send new_session");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if captured
+            .parsed()
+            .iter()
+            .any(|line| line["id"] == req_id && line["success"] == true)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {req_id} response"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_session_replacement_retires_native_extension_children_while_live() {
+    let fixture = Fixture::new();
+    let root = std::path::PathBuf::from(&fixture.cwd);
+    let (script_path, cleanup) = write_native_retire_script(&root);
+
+    let registry = registry_with_faux().await;
+    let factory = native_extension_runtime_factory(
+        registry.runtime().clone(),
+        script_path.to_string_lossy().into_owned(),
+    );
+    let runtime = create_agent_session_runtime(
+        factory,
+        CreateAgentSessionRuntimeOptions {
+            cwd: fixture.cwd.clone(),
+            agent_dir: fixture.agent_dir.clone(),
+            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
+                .expect("manager"),
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("native runtime");
+
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mode_task = tokio::spawn(async move { run_rpc_mode(runtime, rx).await });
+
+    let pids = cleanup.recorded_pids();
+    assert_eq!(pids.len(), 1, "initial native child spawned: {pids:?}");
+
+    for (idx, req_id) in ["native-new-1", "native-new-2"].into_iter().enumerate() {
+        send_new_session_and_wait(&tx, &captured, req_id).await;
+
+        let pids = cleanup.recorded_pids();
+        assert_eq!(
+            pids.len(),
+            idx + 2,
+            "replacement {req_id} must spawn a fresh native child: {pids:?}"
+        );
+        let retired_pid = nix::unistd::Pid::from_raw(pids[idx]);
+        let retire_deadline = Instant::now() + Duration::from_secs(3);
+        let exited = loop {
+            if matches!(
+                nix::sys::signal::kill(retired_pid, None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                break true;
+            }
+            if Instant::now() >= retire_deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            exited,
+            "retired native child pid {} must exit after {req_id} while RPC stays live",
+            pids[idx]
+        );
+    }
+
+    drop(tx);
+    let exit_code = tokio::time::timeout(Duration::from_secs(3), mode_task)
+        .await
+        .expect("rpc exits cleanly")
+        .expect("rpc task");
+    assert_eq!(exit_code, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_abort_bash_cancels_running_bash_command_before_natural_exit() {
+    let fixture = Fixture::new();
+    let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mode_task = tokio::spawn(async move { run_rpc_mode(runtime, rx).await });
+
+    tx.send(serialize_json_line(&json!({
+        "id": "b-long",
+        "type": "bash",
+        "command": "echo started; sleep 5"
+    })))
+    .expect("send bash");
+
+    let start_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if captured.parsed().iter().any(|line| {
+            line["type"] == "bash_execution_update"
+                && line["id"] == "b-long"
+                && line["delta"]
+                    .as_str()
+                    .is_some_and(|delta| delta.contains("started"))
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < start_deadline,
+            "timed out waiting for bash_execution_update; saw {:?}",
+            captured.parsed()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let sent_abort = Instant::now();
+    tx.send(serialize_json_line(&json!({
+        "id": "ab-1",
+        "type": "abort_bash"
+    })))
+    .expect("send abort_bash");
+
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    let lines = loop {
+        let lines = captured.parsed();
+        if lines.iter().any(|l| l["id"] == "ab-1") && lines.iter().any(|l| l["id"] == "b-long") {
+            break lines;
+        }
+        assert!(
+            Instant::now() < cancel_deadline,
+            "abort_bash did not cancel running bash within 2s; saw {lines:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(sent_abort.elapsed() < Duration::from_secs(2));
+
+    let abort_resp = lines
+        .iter()
+        .find(|l| l["id"] == "ab-1")
+        .expect("abort_bash response");
+    assert_eq!(abort_resp["success"], true);
+
+    let bash_resp = lines
+        .iter()
+        .find(|l| l["id"] == "b-long")
+        .expect("bash response");
+    assert_eq!(bash_resp["success"], true);
+    assert_eq!(bash_resp["data"]["cancelled"], true);
+
+    drop(tx);
+    let exit_code = tokio::time::timeout(Duration::from_secs(3), mode_task)
+        .await
+        .expect("rpc exits cleanly")
+        .expect("rpc task");
+    assert_eq!(exit_code, 0);
+}
+
+#[tokio::test]
+async fn rpc_abort_bash_during_pending_ui_replacement_does_not_block_ui_response() {
+    let fixture = Fixture::new();
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let runtime = build_runtime(
+        &fixture,
+        false,
+        rpc_confirm_before_switch_extension(Arc::clone(&prompt_calls)),
+    )
+    .await;
+
+    take_over_stdout();
+    let captured = CapturedStdout::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mode_task = tokio::spawn(async move { run_rpc_mode(runtime, rx).await });
+
+    tx.send(serialize_json_line(&json!({
+        "id": "new-ui",
+        "type": "new_session"
+    })))
+    .expect("send new_session");
+
+    let ui_request_id = wait_for_confirm_request_id(&captured, "Confirm switch").await;
+
+    tx.send(serialize_json_line(&json!({
+        "id": "ab-mid",
+        "type": "abort_bash"
+    })))
+    .expect("send abort_bash while UI awaits");
+    tx.send(serialize_json_line(&json!({
+        "type": "extension_ui_response",
+        "id": ui_request_id,
+        "confirmed": true
+    })))
+    .expect("send extension_ui_response");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let lines = loop {
+        let lines = captured.parsed();
+        if lines.iter().any(|l| l["id"] == "new-ui") && lines.iter().any(|l| l["id"] == "ab-mid") {
+            break lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "abort_bash must not block demux on current_session while UI awaits; saw {lines:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    let new_resp = lines
+        .iter()
+        .find(|l| l["id"] == "new-ui")
+        .expect("new_session response");
+    assert_eq!(new_resp["success"], true);
+    assert_eq!(new_resp["data"]["cancelled"], false);
+
+    let abort_resp = lines
+        .iter()
+        .find(|l| l["id"] == "ab-mid")
+        .expect("abort_bash response");
+    assert_eq!(abort_resp["success"], true);
+
+    drop(tx);
+    let exit_code = tokio::time::timeout(Duration::from_secs(3), mode_task)
+        .await
+        .expect("rpc exits cleanly")
+        .expect("rpc task");
+    assert_eq!(exit_code, 0);
+}
