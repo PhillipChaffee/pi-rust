@@ -1689,11 +1689,14 @@ fn apply_http_idle_timeout_change<S: SettingsStorageKind>(
         reason = "HTTP idle timeouts are millisecond durations well within f64's exact integer range"
     )]
     let timeout_f64 = timeout as f64;
-    bridge.with(|settings| settings.set_http_idle_timeout_ms(timeout_f64))?;
-    crate::http_dispatcher::configure_http_dispatcher(Some(timeout))?;
+    let effective = bridge.with(|settings| {
+        settings.set_http_idle_timeout_ms(timeout_f64)?;
+        settings.get_http_idle_timeout_ms()
+    })?;
+    crate::http_dispatcher::configure_http_dispatcher(Some(effective))?;
     Ok(format!(
         "HTTP idle timeout: {}",
-        crate::http_dispatcher::format_http_idle_timeout_ms(timeout)
+        crate::http_dispatcher::format_http_idle_timeout_ms(effective)
     ))
 }
 
