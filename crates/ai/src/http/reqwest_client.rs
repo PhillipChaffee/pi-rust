@@ -2,7 +2,10 @@
 //! decision's wire client behind the seam.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
+use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -13,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 use crate::http::client::{
     BoxHttpFuture, HttpByteStream, HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse,
 };
-use crate::utils::abort::{RaceError, race_with_abort_signal};
 
 /// Explicit proxy and inactivity-timeout configuration for [`ReqwestHttpClient`].
 ///
@@ -32,9 +34,11 @@ pub struct HttpDispatcherConfig {
     /// Fallback proxy URL from settings (`httpProxy`), applied when
     /// `HTTP_PROXY` / `HTTPS_PROXY` are unset.
     pub settings_proxy: Option<String>,
-    /// Inactivity read timeout in milliseconds (`reqwest::ClientBuilder::read_timeout`),
-    /// distinct from per-request total deadlines ([`HttpRequest::timeout_ms`]).
-    /// `None` or `Some(0)` disables the inactivity timeout.
+    /// Ambient default response-header and inter-chunk read-idle timeout in
+    /// milliseconds, applied when [`HttpRequest::read_idle_timeout`] is
+    /// [`crate::http::HttpReadIdleTimeout::Inherit`]. Distinct from
+    /// per-request total deadlines ([`HttpRequest::timeout_ms`]).
+    /// `None` or `Some(0)` disables the ambient read-idle timeout.
     pub idle_timeout_ms: Option<u64>,
     /// Optional explicit environment map used instead of reading the process
     /// environment, keeping proxy resolution tests hermetic without `set_var`.
@@ -227,6 +231,7 @@ pub(crate) fn is_no_proxy_match(hostname: &str, port: u16, no_proxy: &str) -> bo
 #[derive(Debug, Clone)]
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
+    default_read_idle_timeout: Option<NonZeroU64>,
 }
 
 impl ReqwestHttpClient {
@@ -267,14 +272,26 @@ impl ReqwestHttpClient {
                 proxy_config.proxy_for(url)
             }));
         }
-        if let Some(idle_timeout_ms) = config.idle_timeout_ms
-            && idle_timeout_ms > 0
-        {
-            builder = builder.read_timeout(Duration::from_millis(idle_timeout_ms));
-        }
         Ok(Self {
             client: builder.build()?,
+            default_read_idle_timeout: config.idle_timeout_ms.and_then(NonZeroU64::new),
         })
+    }
+
+    /// Clone this client with an updated ambient read-idle default while
+    /// sharing the existing reqwest connection pool.
+    #[must_use]
+    pub(crate) fn with_idle_timeout(&self, idle_timeout_ms: Option<u64>) -> Self {
+        Self {
+            client: self.client.clone(),
+            default_read_idle_timeout: idle_timeout_ms.and_then(NonZeroU64::new),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn default_read_idle_timeout(&self) -> Option<NonZeroU64> {
+        self.default_read_idle_timeout
     }
 }
 
@@ -300,28 +317,79 @@ fn transport_error(error: &reqwest::Error) -> HttpError {
     }
 }
 
-/// Race a body read against the request's cancellation token, upstream's
-/// `signal` aborting body reads.
+/// Race awaiting response headers against request cancellation and an optional
+/// read-idle timer, giving cancellation highest priority.
+async fn send_with_policy(
+    send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    signal: &CancellationToken,
+    read_idle: Option<Duration>,
+) -> Result<reqwest::Response, HttpError> {
+    match read_idle {
+        None => {
+            tokio::select! {
+                biased;
+                () = signal.cancelled() => Err(HttpError::Aborted),
+                result = send => result.map_err(|error| transport_error(&error)),
+            }
+        }
+        Some(limit) => {
+            tokio::select! {
+                biased;
+                () = signal.cancelled() => Err(HttpError::Aborted),
+                result = send => result.map_err(|error| transport_error(&error)),
+                () = tokio::time::sleep(limit) => Err(HttpError::Timeout),
+            }
+        }
+    }
+}
+
+/// Race a body read against the request's cancellation token and optional
+/// inter-chunk read-idle timer, resetting on each successful chunk and fusing
+/// after any terminal error or EOF.
 fn raced_body(
     body: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
     signal: CancellationToken,
+    read_idle: Option<Duration>,
 ) -> HttpByteStream {
     let mut body = Box::pin(body);
     let mut cancelled = Box::pin(signal.cancelled_owned());
+    let mut idle_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut terminated = false;
     HttpByteStream::new(futures_util::stream::poll_fn(move |cx| {
+        if terminated {
+            return Poll::Ready(None);
+        }
+        if cancelled.as_mut().poll(cx).is_ready() {
+            terminated = true;
+            idle_sleep = None;
+            return Poll::Ready(Some(Err(HttpError::Aborted)));
+        }
         match body.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(transport_error(&error)))),
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Ok(chunk))) => {
+                idle_sleep = None;
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                terminated = true;
+                idle_sleep = None;
+                Poll::Ready(Some(Err(transport_error(&error))))
+            }
+            Poll::Ready(None) => {
+                terminated = true;
+                idle_sleep = None;
+                Poll::Ready(None)
+            }
             Poll::Pending => {
-                // Register the owned cancellation future so an abort during an
-                // idle read wakes this poll instead of waiting for the
-                // transport to move.
-                if cancelled.as_mut().poll(cx) == Poll::Ready(()) {
-                    Poll::Ready(Some(Err(HttpError::Aborted)))
-                } else {
-                    Poll::Pending
+                if let Some(limit) = read_idle {
+                    let sleep =
+                        idle_sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        terminated = true;
+                        idle_sleep = None;
+                        return Poll::Ready(Some(Err(HttpError::Timeout)));
+                    }
                 }
+                Poll::Pending
             }
         }
     }))
@@ -349,10 +417,12 @@ fn header_map(pairs: &[(String, String)]) -> Result<reqwest::header::HeaderMap, 
 impl HttpClient for ReqwestHttpClient {
     fn execute(&self, request: HttpRequest) -> BoxHttpFuture<Result<HttpResponse, HttpError>> {
         let client = self.client.clone();
+        let default_read_idle_timeout = self.default_read_idle_timeout;
         Box::pin(async move {
             if request.signal.is_cancelled() {
                 return Err(HttpError::Aborted);
             }
+            let read_idle = request.read_idle_timeout.resolve(default_read_idle_timeout);
 
             let method = match &request.method {
                 HttpMethod::Get => reqwest::Method::GET,
@@ -377,12 +447,8 @@ impl HttpClient for ReqwestHttpClient {
                 request_builder = request_builder.body(body.to_vec());
             }
 
-            let response = race_with_abort_signal(request_builder.send(), &request.signal)
-                .await
-                .map_err(|race| match race {
-                    RaceError::Aborted(_) => HttpError::Aborted,
-                    RaceError::Operation(error) => transport_error(&error),
-                })?;
+            let response =
+                send_with_policy(request_builder.send(), &request.signal, read_idle).await?;
 
             let status = response.status().as_u16();
             let headers = response
@@ -395,7 +461,7 @@ impl HttpClient for ReqwestHttpClient {
                     )
                 })
                 .collect::<Vec<(String, String)>>();
-            let body = raced_body(response.bytes_stream(), request.signal);
+            let body = raced_body(response.bytes_stream(), request.signal, read_idle);
 
             Ok(HttpResponse {
                 status,

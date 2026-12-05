@@ -637,6 +637,7 @@ async fn dispatch_stream_request(
         headers,
         body: Some(bytes::Bytes::from(JsonValue::Object(payload).to_string())),
         timeout_ms: options.timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: signal.clone(),
     };
     let retry_options = ProviderRetryOptions {

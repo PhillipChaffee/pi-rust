@@ -3,14 +3,17 @@
     reason = "unit tests assert exact state transitions and fail immediately on setup errors"
 )]
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use super::{
     DefaultHttpClientFacade, DefaultHttpClients, DefaultHttpStateCell, HttpClient,
-    HttpDispatcherConfig, HttpError, HttpMethod, HttpRequest, build_default_clients_transport,
+    HttpDispatcherConfig, HttpError, HttpMethod, HttpReadIdleTimeout, HttpRequest,
+    build_default_clients_transport,
 };
 
 fn test_request(url: &str) -> HttpRequest {
@@ -20,6 +23,7 @@ fn test_request(url: &str) -> HttpRequest {
         headers: Vec::new(),
         body: None,
         timeout_ms: None,
+        read_idle_timeout: HttpReadIdleTimeout::Inherit,
         signal: CancellationToken::new(),
     }
 }
@@ -192,4 +196,153 @@ fn no_proxy_matcher_handles_ipv4_ipv6_cidrs_ports_and_malformed_entries() {
         443,
         "*.example.com, 10.0.0.0/8"
     ));
+}
+
+#[test]
+fn http_read_idle_timeout_maps_resolves_and_projects_wire_values() {
+    let ms_200 = NonZeroU64::new(200).expect("non-zero");
+    let ms_500 = NonZeroU64::new(500).expect("non-zero");
+
+    assert_eq!(HttpReadIdleTimeout::default(), HttpReadIdleTimeout::Inherit);
+    assert_eq!(
+        HttpReadIdleTimeout::from_ms(0),
+        HttpReadIdleTimeout::Disabled
+    );
+    assert_eq!(
+        HttpReadIdleTimeout::from_ms(200),
+        HttpReadIdleTimeout::After(ms_200)
+    );
+
+    assert_eq!(HttpReadIdleTimeout::Inherit.resolve(None), None);
+    assert_eq!(
+        HttpReadIdleTimeout::Inherit.resolve(Some(ms_200)),
+        Some(Duration::from_millis(200))
+    );
+    assert_eq!(HttpReadIdleTimeout::Disabled.resolve(None), None);
+    assert_eq!(HttpReadIdleTimeout::Disabled.resolve(Some(ms_200)), None);
+    assert_eq!(
+        HttpReadIdleTimeout::After(ms_500).resolve(None),
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(
+        HttpReadIdleTimeout::After(ms_500).resolve(Some(ms_200)),
+        Some(Duration::from_millis(500))
+    );
+
+    assert_eq!(HttpReadIdleTimeout::Inherit.as_wire_ms(), None);
+    assert_eq!(HttpReadIdleTimeout::Disabled.as_wire_ms(), Some(0));
+    assert_eq!(HttpReadIdleTimeout::After(ms_500).as_wire_ms(), Some(500));
+}
+
+#[test]
+fn default_http_state_idle_only_updates_reuse_clients_and_preserve_proxy_atomically() {
+    static STATE: DefaultHttpStateCell = DefaultHttpStateCell::new();
+    static BUILD_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counting_build(config: &HttpDispatcherConfig) -> Result<DefaultHttpClients, HttpError> {
+        BUILD_CALLS.fetch_add(1, Ordering::SeqCst);
+        build_default_clients_transport(config)
+    }
+
+    // Updating idle timeout before first use keeps initialization lazy.
+    STATE.update_idle_timeout(Some(150));
+    assert_eq!(STATE.config().idle_timeout_ms, Some(150));
+    assert!(
+        STATE
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clients
+            .is_none()
+    );
+
+    let follow_facade = DefaultHttpClientFacade {
+        state: &STATE,
+        follow_redirects: true,
+        build: counting_build,
+    };
+    let no_redirect_facade = DefaultHttpClientFacade {
+        state: &STATE,
+        follow_redirects: false,
+        build: counting_build,
+    };
+
+    let initial_follow = follow_facade.snapshot().expect("initial follow");
+    let initial_probe = no_redirect_facade.snapshot().expect("initial probe");
+    assert_eq!(BUILD_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        initial_follow.default_read_idle_timeout(),
+        NonZeroU64::new(150)
+    );
+    assert_eq!(
+        initial_probe.default_read_idle_timeout(),
+        NonZeroU64::new(150)
+    );
+
+    // Proxy update preserves idle_timeout_ms and rebuilds once; failures roll back.
+    STATE
+        .update_proxy_with(Some("http://127.0.0.1:9191".to_owned()), counting_build)
+        .expect("proxy update succeeds");
+    assert_eq!(BUILD_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        STATE.config().settings_proxy.as_deref(),
+        Some("http://127.0.0.1:9191")
+    );
+    assert_eq!(STATE.config().idle_timeout_ms, Some(150));
+
+    assert_eq!(
+        STATE.update_proxy_with(
+            Some("http://127.0.0.1:9292".to_owned()),
+            failing_configure_build,
+        ),
+        Err("simulated reconfigure failure")
+    );
+    assert_eq!(
+        STATE.config().settings_proxy.as_deref(),
+        Some("http://127.0.0.1:9191")
+    );
+
+    let before_idle_update = follow_facade
+        .snapshot()
+        .expect("snapshot before idle update");
+    STATE.update_idle_timeout(Some(750));
+    assert_eq!(BUILD_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(STATE.config().idle_timeout_ms, Some(750));
+    assert_eq!(
+        STATE.config().settings_proxy.as_deref(),
+        Some("http://127.0.0.1:9191")
+    );
+    let after_idle_update = follow_facade
+        .snapshot()
+        .expect("snapshot after idle update");
+    assert_eq!(
+        before_idle_update.default_read_idle_timeout(),
+        NonZeroU64::new(150)
+    );
+    assert_eq!(
+        after_idle_update.default_read_idle_timeout(),
+        NonZeroU64::new(750)
+    );
+    assert_eq!(
+        no_redirect_facade
+            .snapshot()
+            .expect("probe after idle update")
+            .default_read_idle_timeout(),
+        NonZeroU64::new(750)
+    );
+
+    // configure_with with identical proxy config also avoids rebuilding.
+    let mut same_proxy_disabled = STATE.config();
+    same_proxy_disabled.idle_timeout_ms = None;
+    STATE
+        .configure_with(same_proxy_disabled, counting_build)
+        .expect("idle-only configure reuses existing clients");
+    assert_eq!(BUILD_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        follow_facade
+            .snapshot()
+            .expect("disabled snapshot")
+            .default_read_idle_timeout(),
+        None
+    );
 }

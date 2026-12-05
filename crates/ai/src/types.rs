@@ -17,7 +17,7 @@ use pi_telemetry::TelemetryHandle;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::http::client::HttpClient;
+use crate::http::client::{HttpClient, HttpReadIdleTimeout, ReadIdleHttpClient};
 
 /// A JSON value; upstream's recursive [`JsonValue`] type alias.
 pub type JsonValue = serde_json::Value;
@@ -774,6 +774,11 @@ pub struct TransportOptions {
     /// `HttpClient` seam; adapters that cannot take a custom client reject
     /// it instead of bypassing it. This does not affect WebSocket transports.
     pub http_client: Option<Arc<dyn HttpClient>>,
+    /// Per-request response-header and inter-chunk read-idle policy for HTTP
+    /// requests dispatched through [`Self::client`]. Distinct from whole-request
+    /// deadlines (`timeout_ms`) and WebSocket idle timeouts.
+    /// Defaults to [`HttpReadIdleTimeout::Inherit`].
+    pub read_idle_timeout: HttpReadIdleTimeout,
     /// Cancellation for the request and its streamed body, upstream's
     /// `signal: AbortSignal`.
     pub signal: Option<CancellationToken>,
@@ -785,11 +790,21 @@ pub struct TransportOptions {
 
 impl TransportOptions {
     /// The client to send on: the injected one, else the process default.
+    ///
+    /// Returns the underlying `Arc` unchanged when [`Self::read_idle_timeout`]
+    /// is [`HttpReadIdleTimeout::Inherit`]; otherwise wraps it so requests
+    /// still marked `Inherit` receive the scoped policy without modifying
+    /// [`Self::http_client`].
     #[must_use]
     pub fn client(&self) -> Arc<dyn HttpClient> {
-        self.http_client
+        let base = self
+            .http_client
             .clone()
-            .unwrap_or_else(crate::http::default_http_client)
+            .unwrap_or_else(crate::http::default_http_client);
+        match self.read_idle_timeout {
+            HttpReadIdleTimeout::Inherit => base,
+            policy => Arc::new(ReadIdleHttpClient::new(base, policy)),
+        }
     }
 
     /// The operation-local cancellation token: the caller's token when

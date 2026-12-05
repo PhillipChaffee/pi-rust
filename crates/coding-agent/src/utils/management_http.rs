@@ -81,6 +81,7 @@ pub async fn fetch_with_retry(
             headers: headers.clone(),
             body: None,
             timeout_ms: None,
+            read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
             signal: signal.clone(),
         };
         let response = tokio::select! {

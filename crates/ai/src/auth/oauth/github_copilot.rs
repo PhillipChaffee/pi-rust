@@ -698,6 +698,7 @@ async fn refresh_github_copilot_access_token(
         headers: copilot_request_headers(Some(format!("Bearer {refresh_token}")), None),
         body: None,
         timeout_ms: None,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: signal.clone(),
     };
     let raw = fetch_json(client, request).await?;
@@ -802,6 +803,7 @@ async fn fetch_github_copilot_models(
         headers,
         body: None,
         timeout_ms: None,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: signal.clone(),
     };
     let mut response =

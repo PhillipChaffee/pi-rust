@@ -94,6 +94,7 @@ fn get_request(url: String, timeout_ms: Option<u64>) -> HttpRequest {
         headers: Vec::new(),
         body: None,
         timeout_ms,
+        read_idle_timeout: pi_ai::http::HttpReadIdleTimeout::Inherit,
         signal: CancellationToken::new(),
     }
 }

@@ -376,6 +376,7 @@ async fn acquire_metadata_server_token(
         headers: vec![("Metadata-Flavor".to_owned(), "Google".to_owned())],
         body: None,
         timeout_ms: options.timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: options.transport_options.signal(),
     };
     let response = http_client
@@ -424,6 +425,7 @@ async fn token_request(
         ],
         body: Some(Bytes::from(body.to_owned())),
         timeout_ms: options.timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: options.transport_options.signal(),
     };
     let response = http_client

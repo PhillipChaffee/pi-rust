@@ -518,6 +518,7 @@ async fn perform_deferred_poll(
                 signal: request_signal(&admitted_context),
                 on_payload: Some(on_payload),
                 on_response: Some(on_response),
+                ..TransportOptions::default()
             },
             telemetry_context: Some(get_telemetry_context(&admitted_context)),
             headers: prepared.stream_options.headers.clone().map(|headers| {

@@ -1036,6 +1036,7 @@ pub(crate) async fn dispatch_google_stream(
         headers,
         body: Some(Bytes::from(to_wire_body(params).to_string())),
         timeout_ms: options.timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: signal.clone(),
     };
     let retry = retry_options(options.max_retries, options.max_retry_delay_ms, signal);

@@ -907,6 +907,7 @@ async fn dispatch_stream_request(
         headers,
         body: Some(Bytes::from(payload.to_string())),
         timeout_ms: options.timeout_ms,
+        read_idle_timeout: crate::http::HttpReadIdleTimeout::Inherit,
         signal: signal.clone(),
     };
     let retry = retry_options(options.max_retries, options.max_retry_delay_ms, signal);
