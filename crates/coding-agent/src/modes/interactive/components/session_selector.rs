@@ -561,6 +561,8 @@ pub struct SessionList {
     pub on_select: RefCell<Option<SessionPathCallback>>,
     /// Escape or the cancel binding.
     pub on_cancel: RefCell<Option<SessionListAction>>,
+    /// Host exit callback. No key invokes it at upstream pin `60e7e76`.
+    pub on_exit: RefCell<Option<SessionListAction>>,
     /// Tab switches between the current folder and all sessions.
     pub on_toggle_scope: RefCell<Option<SessionListAction>>,
     /// Sort mode cycles threaded, recent, relevance.
@@ -612,6 +614,7 @@ impl SessionList {
             parser: KeyParser::new(),
             on_select: RefCell::new(None),
             on_cancel: RefCell::new(None),
+            on_exit: RefCell::new(None),
             on_toggle_scope: RefCell::new(None),
             on_toggle_sort: RefCell::new(None),
             on_toggle_name_filter: RefCell::new(None),
@@ -1199,10 +1202,23 @@ impl SessionSelectorComponent {
 }
 
 impl SessionSelectorComponent {
+    pub(crate) const fn scope(&self) -> SessionScope {
+        self.scope.get()
+    }
+
+    pub(crate) fn begin_load(&self, scope: SessionScope) {
+        if self.scope.get() == scope {
+            self.header.load_progress.set(None);
+            self.header.set_loading(true);
+            (self.request_render)();
+        }
+    }
+
     /// Replaces the current-folder snapshot, typically after a host refresh.
     pub fn set_current_sessions(&self, sessions: Vec<SessionInfo>) {
         self.current_sessions.replace(sessions.clone());
         if self.scope.get() == SessionScope::Current {
+            self.header.set_loading(false);
             self.session_list.set_sessions(sessions, false);
             (self.request_render)();
         }
