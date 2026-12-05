@@ -18,6 +18,7 @@ env:
   # with SIGBUS on the sccache-miss cold build (#153). Panic source locations
   # come from std's own location metadata, so failures stay readable.
   RUSTFLAGS: -D warnings -Cdebuginfo=0
+  CARGO_INCREMENTAL: "0"
 
 # Workflow-level (not job-level): the three jobs below would queue and cancel
 # each other inside one run if they shared one job-level concurrency group
@@ -33,14 +34,6 @@ jobs:
     runs-on: ubuntu-latest
     # Leave room for the instrumented build and both coverage reports (#131).
     timeout-minutes: 45
-    env:
-      # sccache fronts rustc for the build-heavy steps below so repeated runs
-      # stop rebuilding the instrumented 57K-line tree from scratch. GitHub
-      # Actions is its cache backend; incremental compilation is disabled
-      # because it fights the wrapper (sccache guidance).
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       # The instrumented workspace build fills the runner's disk — the
@@ -56,13 +49,7 @@ jobs:
           df -h /
       # rustup reads rust-toolchain.toml (channel, components incl.
       # llvm-tools-preview) on the first cargo call; no toolchain step needed.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
-      # The compiler cache the env vars above point at; backed by the
-      # GITHUB_ACTIONS cache service, so a warm cache rides the runner for
-      # free and only changed crates recompile.
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
-        with:
-          version: "v0.18.0"
+      - uses: ./.github/actions/build-cache
       # cargo-llvm-cov is not preinstalled on the runner and a fresh repo has
       # no rust-cache entry for it; pinned download with embedded digest, the
       # same trust-anchor model as the hygiene installs below.
@@ -139,7 +126,9 @@ jobs:
       # Both percentage floors pass; the same headroom rule gives
       # 1,058 + 62 = 1,120 for the interactive frame's emitted instances.
       - name: Coverage gate (lines 95, regions 94; uncovered functions — 1120 max)
-        run: xvfb-run -a cargo llvm-cov nextest --workspace --no-fail-fast --ignore-filename-regex '(^|/)tests\.rs$' --fail-under-lines 95 --fail-under-regions 94 --fail-uncovered-functions 1120 --lcov --output-path lcov.info
+        run: xvfb-run -a cargo llvm-cov nextest --no-clean --workspace --no-fail-fast --ignore-filename-regex '(^|/)tests\.rs$' --fail-under-lines 95 --fail-under-regions 94 --fail-uncovered-functions 1120 --lcov --output-path lcov.info
+      - name: Save Cargo build products
+        run: python3 .github/actions/build-cache/snapshot.py save
       # The gate's thresholds are the only failure signal, and --lcov
       # suppresses the per-file table. Print the totals and the uncovered
       # function count on every run, pass or fail, so a red gate names the
@@ -205,9 +194,10 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
+      - uses: ./.github/actions/build-cache
       # The doc-quality lints are rustdoc's and fire under no other step.
       - run: cargo doc --workspace --no-deps
+      - run: python3 .github/actions/build-cache/snapshot.py save
 
   hygiene:
     runs-on: ubuntu-latest

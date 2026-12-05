@@ -22,7 +22,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       # rustup reads rust-toolchain.toml (pinned channel) on the first
       # cargo call; no toolchain step needed.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
+      - uses: ./.github/actions/build-cache
+      # Save the unmutated baseline before cargo-mutants edits the checkout.
+      - run: cargo test --no-run -p pi-rust
+      - run: python3 .github/actions/build-cache/snapshot.py save
       - name: Install cargo-mutants v27.1.0
         run: |
           mkdir /tmp/mutx && curl --connect-timeout 10 --max-time 300 -sSfL "https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/mutants.tar.gz
@@ -43,7 +46,8 @@ jobs:
       # ONLY exit 2 and fails on every other code.
       - name: Run cargo-mutants (survivors tolerated, errors fail)
         run: |
-          cargo mutants -p pi-rust || code=$?
+          code=0
+          cargo mutants --in-place -p pi-rust || code=$?
           if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then
             echo "cargo mutants failed with exit $code"
             exit "$code"

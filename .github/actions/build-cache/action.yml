@@ -1,0 +1,28 @@
+name: Cargo build snapshot
+description: Restore a compatible build and save only changes to its immutable base
+runs:
+  using: composite
+  steps:
+    - id: keys
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/snapshot.py" keys >> "$GITHUB_OUTPUT"
+    - id: base
+      if: steps.keys.outputs.base != ''
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+      with:
+        path: ${{ runner.temp }}/cargo-base
+        key: ${{ steps.keys.outputs.base }}
+    - id: prefix
+      if: steps.base.outputs.cache-hit == 'true'
+      shell: bash
+      run: echo "key=cargo-overlay-$(cat "$RUNNER_TEMP/cargo-base/id")-" >> "$GITHUB_OUTPUT"
+    - id: overlay
+      if: steps.prefix.outputs.key != ''
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+      with:
+        path: ${{ runner.temp }}/cargo-overlay
+        key: ${{ steps.prefix.outputs.key }}${{ steps.keys.outputs.tree }}
+        restore-keys: ${{ steps.prefix.outputs.key }}
+    - if: steps.keys.outputs.base != ''
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/snapshot.py" restore
