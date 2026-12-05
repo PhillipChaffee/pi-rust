@@ -939,8 +939,19 @@ fn real_binary_covers_list_models_settings_errors_benchmark_and_session_flags() 
         "stderr: {}",
         bad_session_dir.stderr
     );
+}
 
-    // Valid httpProxy exercises settings_http_proxy + apply_http_proxy_settings; negative timeout fails cleanly.
+#[test]
+fn real_binary_covers_proxy_timeout_session_dir_env_and_online_rpc_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let project_dir = temp.path().join("project");
+    let session_dir = temp.path().join("sessions");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    write_loopback_models_json(&agent_dir, "http://127.0.0.1:9/v1");
+    seed_session(&project_dir, &session_dir, "reuse-1", "Reuse");
+
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({ "httpProxy": "http://127.0.0.1:9999" }).to_string(),
@@ -957,7 +968,6 @@ fn real_binary_covers_list_models_settings_errors_benchmark_and_session_flags() 
     let bad_timeout = run_pi(&project_dir, &agent_dir, &["--no-session", "--help"], &[]);
     assert_eq!(bad_timeout.code, 1, "stderr: {}", bad_timeout.stderr);
 
-    // Valid settings + PI_SESSION_DIR + --name + --continue + --session-id coverage.
     std::fs::write(agent_dir.join("settings.json"), "{}").unwrap();
     let named_help = run_pi(
         &project_dir,
@@ -966,4 +976,19 @@ fn real_binary_covers_list_models_settings_errors_benchmark_and_session_flags() 
         &[(ENV_SESSION_DIR, &session_dir.display().to_string())],
     );
     assert_eq!(named_help.code, 0, "stderr: {}", named_help.stderr);
+
+    let online_rpc = run_pi_with_stdin(
+        &project_dir,
+        &agent_dir,
+        &[
+            "--no-session",
+            "--model",
+            "loopback/loopback-1",
+            "--mode",
+            "rpc",
+        ],
+        &[],
+        "{\"id\":\"r-online\",\"type\":\"get_state\"}\n",
+    );
+    assert_eq!(online_rpc.code, 0, "stderr: {}", online_rpc.stderr);
 }

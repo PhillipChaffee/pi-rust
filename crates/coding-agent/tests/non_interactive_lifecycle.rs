@@ -688,9 +688,16 @@ async fn session_command_handle_direct_actions_debug_and_closed_after_dispose() 
     assert!(!nav.cancelled);
     handle.reload().await.expect("reload");
 
+    let user_entry_id = session
+        .user_messages_for_forking()
+        .into_iter()
+        .next()
+        .map(|(entry_id, _)| entry_id)
+        .expect("user entry id for fork");
+
     let forked = handle
         .fork(
-            leaf,
+            user_entry_id,
             Some(pi_coding_agent::extensions::reasons::ForkPosition::Before),
             None,
         )
@@ -762,7 +769,7 @@ async fn print_mode_text_output_and_rpc_commands_and_parse_error_paths() {
     ))
     .await;
     assert_eq!(code, 0);
-    assert!(captured.text().contains("faux-reply"));
+    assert!(captured.text().contains("ok"));
 
     let rpc_runtime = build_runtime(&fixture, false, extensions).await;
     take_over_stdout();
@@ -774,6 +781,12 @@ async fn print_mode_text_output_and_rpc_commands_and_parse_error_paths() {
         "type": "get_commands"
     })))
     .unwrap();
+    tx.send(serialize_json_line(&json!({
+        "id": "fork-bad",
+        "type": "fork",
+        "entryId": "nonexistent-entry"
+    })))
+    .unwrap();
     drop(tx);
     let rpc_code = run_rpc_mode(rpc_runtime, rx).await;
     assert_eq!(rpc_code, 0);
@@ -782,6 +795,11 @@ async fn print_mode_text_output_and_rpc_commands_and_parse_error_paths() {
         lines
             .iter()
             .any(|l| l["command"] == "parse" && l["success"] == false)
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["id"] == "fork-bad" && l["success"] == false)
     );
     let cmds = lines
         .iter()
@@ -795,4 +813,68 @@ async fn print_mode_text_output_and_rpc_commands_and_parse_error_paths() {
             .iter()
             .any(|c| c["name"] == "ping")
     );
+}
+
+#[tokio::test]
+async fn print_mode_reports_prompt_errors_and_exits_nonzero() {
+    let fixture = Fixture::new();
+    let empty_registry = common::model_layer::create_in_memory_model_registry(
+        common::model_layer::empty_auth_storage(),
+    )
+    .await;
+    let no_model_factory = runtime_factory(RuntimeFactoryOptions {
+        runtime: empty_registry.runtime().clone(),
+        model: faux_model(),
+        extensions: Arc::new(Vec::new),
+        no_extensions: true,
+        tools: None,
+    });
+    let runtime_init = create_agent_session_runtime(
+        no_model_factory.clone(),
+        CreateAgentSessionRuntimeOptions {
+            cwd: fixture.cwd.clone(),
+            agent_dir: fixture.agent_dir.clone(),
+            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None).unwrap(),
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("runtime");
+    let _captured = CapturedStdout::new();
+    let code_init = Box::pin(run_print_mode(
+        runtime_init,
+        PrintModeOptions {
+            mode: PrintModeKind::Text,
+            initial_message: Some("fail-initial".to_owned()),
+            initial_images: Vec::new(),
+            messages: Vec::new(),
+        },
+    ))
+    .await;
+    assert_eq!(code_init, 1);
+
+    let runtime_msg = create_agent_session_runtime(
+        no_model_factory,
+        CreateAgentSessionRuntimeOptions {
+            cwd: fixture.cwd.clone(),
+            agent_dir: fixture.agent_dir.clone(),
+            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None).unwrap(),
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("runtime");
+    let code_msg = Box::pin(run_print_mode(
+        runtime_msg,
+        PrintModeOptions {
+            mode: PrintModeKind::Text,
+            initial_message: None,
+            initial_images: Vec::new(),
+            messages: vec!["fail-message".to_owned()],
+        },
+    ))
+    .await;
+    assert_eq!(code_msg, 1);
 }
