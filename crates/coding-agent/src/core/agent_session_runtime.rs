@@ -110,10 +110,13 @@ pub type WithSessionCallback =
 
 /// The setup callback a new session runs before its messages load.
 ///
-/// Restatement: upstream's callback mutates the manager in place; the port
-/// hands the manager over and takes it back so the future stays `'static`.
-pub type NewSessionSetup =
-    Box<dyn FnOnce(SessionManager) -> BoxedFuture<'static, Result<SessionManager, String>> + Send>;
+/// Setup mutates the installed replacement in place, including on failure.
+pub type NewSessionSetup = Box<
+    dyn FnOnce(
+            crate::session_manager::SetupSessionManager,
+        ) -> BoxedFuture<'static, Result<(), String>>
+        + Send,
+>;
 
 /// The rebind callback a replacement runs before `withSession`.
 pub type RebindSession<S> =
@@ -222,9 +225,9 @@ impl std::fmt::Debug for SwitchSessionOptions {
 pub struct NewSessionRequest {
     /// The session file the new one forks from.
     pub parent_session: Option<String>,
-    /// Work to run against the new manager before the session reads it.
+    /// Work on the installed manager before rebuilding the agent messages.
     pub setup: Option<NewSessionSetup>,
-    /// Work to run against the replacement session.
+    /// Work on the replacement after setup and rebinding succeed.
     pub with_session: Option<WithSessionCallback>,
 }
 
@@ -453,7 +456,8 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
     /// Start a fresh session in the current cwd, upstream's `newSession`.
     ///
     /// # Errors
-    /// The create or factory failure.
+    /// A create, factory, setup, or `withSession` failure. Setup failure leaves
+    /// the replacement current without rebuilding messages or running callbacks.
     pub async fn new_session(
         &mut self,
         options: NewSessionRequest,
@@ -494,22 +498,16 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
             project_trust_context: None,
         })
         .await?;
-        if let Some(setup) = options.setup {
-            let initial_manager =
-                super::agent_session::lock(&result.session.session_manager).clone();
-            match setup(initial_manager).await {
-                Ok(session_manager) => {
-                    let context = session_manager.build_session_context();
-                    *super::agent_session::lock(&result.session.session_manager) = session_manager;
-                    result.session.agent.set_messages(&context.messages);
-                }
-                Err(error) => {
-                    result.session.dispose();
-                    return Err(AgentSessionRuntimeError::Message(error));
-                }
-            }
-        }
         self.apply(result);
+        if let Some(setup) = options.setup {
+            setup(crate::session_manager::SetupSessionManager::new(
+                Arc::clone(&self.session.session_manager),
+            ))
+            .await
+            .map_err(AgentSessionRuntimeError::Message)?;
+            let context = self.session_manager().build_session_context();
+            self.session.agent.set_messages(&context.messages);
+        }
         self.finish_session_replacement(options.with_session)
             .await?;
         Ok(SwitchOutcome { cancelled: false })

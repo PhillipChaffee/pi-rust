@@ -337,10 +337,12 @@ async fn new_session_honors_before_switch_cancellation() {
 async fn new_session_runs_setup_before_loading_messages() {
     let mut harness = persisted_harness().await;
     let setup: pi_coding_agent::core::agent_session_runtime::NewSessionSetup =
-        Box::new(|mut manager: SessionManager| {
+        Box::new(|manager| {
             Box::pin(async move {
-                let _ = manager.append_session_info("renamed");
-                Ok(manager)
+                manager
+                    .with_manager(|manager| manager.append_session_info("renamed"))
+                    .map_err(|error| error.to_string())?;
+                Ok(())
             })
         });
     let outcome = harness
@@ -357,6 +359,71 @@ async fn new_session_runs_setup_before_loading_messages() {
         harness.runtime.session().session_name().as_deref(),
         Some("renamed")
     );
+    harness.runtime.dispose().await;
+}
+
+#[tokio::test]
+async fn setup_failure_preserves_persisted_mutations_without_start_or_message_rebuild() {
+    let mut harness = persisted_harness().await;
+    let original = Arc::clone(harness.runtime.session());
+    let parent = original.session_file().expect("parent file");
+    let error = harness
+        .runtime
+        .new_session(NewSessionRequest {
+            parent_session: Some(parent.clone()),
+            setup: Some(Box::new(|manager| {
+                Box::pin(async move {
+                    manager.with_manager(|manager| {
+                        manager.append_session_info("partial").expect("name");
+                        manager
+                            .append_custom_entry(
+                                "partial-entry",
+                                Some(serde_json::json!({"kept": true})),
+                            )
+                            .expect("entry");
+                        manager
+                            .append_message(common::sdk_fixture::user_message("partial user"))
+                            .expect("user message");
+                        manager
+                            .append_message(common::sdk_fixture::assistant_message(
+                                "partial assistant",
+                            ))
+                            .expect("flush session");
+                    });
+                    Err("setup failed after writes".to_owned())
+                })
+            })),
+            with_session: None,
+        })
+        .await
+        .expect_err("setup error");
+    assert!(error.to_string().contains("setup failed after writes"));
+    let replacement = harness.runtime.session();
+    assert!(original.is_disposed());
+    assert!(!replacement.is_disposed());
+    assert!(!Arc::ptr_eq(&original, replacement));
+    assert!(replacement.agent().state().messages.is_empty());
+    assert_eq!(replacement.session_name().as_deref(), Some("partial"));
+    assert_eq!(replacement.session_stats().total_messages, 2);
+    assert_eq!(
+        replacement.session_header().expect("header").parent_session,
+        Some(parent)
+    );
+    let file = replacement.session_file().expect("persisted replacement");
+    let reopened = SessionManager::open(&file, None, None).expect("reopen partial session");
+    assert_eq!(reopened.session_id(), replacement.session_id());
+    assert_eq!(reopened.get_session_name().as_deref(), Some("partial"));
+    assert_eq!(reopened.build_session_context().messages.len(), 2);
+    assert!(
+        std::fs::read_to_string(&file)
+            .expect("persisted entries")
+            .contains("partial-entry")
+    );
+    assert_eq!(entries_log(&harness.log), vec!["before_switch", "shutdown"]);
+    replacement
+        .prompt("continue".to_owned(), None)
+        .await
+        .expect("usable after setup failure");
     harness.runtime.dispose().await;
 }
 

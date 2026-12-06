@@ -97,7 +97,7 @@ impl std::fmt::Debug for ToolDefinitionEntry {
 /// The product session, upstream's `AgentSession`.
 pub struct AgentSession<S: SettingsStorage + 'static> {
     pub(crate) agent: pi_agent_core::Agent,
-    pub(crate) session_manager: Mutex<SessionManager>,
+    pub(crate) session_manager: Arc<Mutex<SessionManager>>,
     pub(crate) settings_manager: Arc<Mutex<SettingsManager<S>>>,
     pub(crate) resource_loader: crate::resource_loader::ResourceLoaderHandle<S>,
     pub(crate) cwd: String,
