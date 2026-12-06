@@ -1210,6 +1210,7 @@ impl Conversation {
         {
             let _ = replica.delivery.try_send(Ok(RawDelivery::Unavailable));
         }
+        self.replicas.retain(|_, replica| !affected(replica.owner));
         let sources = self
             .recorded
             .sources
@@ -1223,6 +1224,7 @@ impl Conversation {
             })
             .collect::<Vec<_>>();
         for source in sources {
+            self.recorded.sources.remove(&source);
             if let Some(queue) = self.deferred.remove(&source) {
                 for command in queue {
                     let _ = command.reply.send(Err(PluginError::Retired));
