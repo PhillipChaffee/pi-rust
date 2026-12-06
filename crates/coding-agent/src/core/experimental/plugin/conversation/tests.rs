@@ -730,6 +730,72 @@ impl Drop for RetiredCapture {
 }
 
 #[test]
+fn retirement_drops_preparation_snapshot_payloads_without_losing_cleanup_order() {
+    let mut conversation = Conversation::new();
+    let retired = Owner::Facet { facet: FacetId(1) };
+    let survivor = Owner::Facet { facet: FacetId(2) };
+    for owner in [retired, survivor] {
+        conversation.authority.owners.insert(owner, Life::Active);
+        conversation.recorded.plans.push(Plan {
+            facet: owner.facet(),
+            name: "fixture.snapshot-retention".into(),
+            declarations: vec![
+                Declaration::LocalState {
+                    source: SourceId(10 + owner.facet().0),
+                    snapshot: Snapshot {
+                        sequence: 0,
+                        ops: vec![Delta::Set {
+                            path: Vec::new(),
+                            value: json!({"initial":"payload"}),
+                        }],
+                    },
+                },
+                Declaration::Own {
+                    object: ObjectId(20 + owner.facet().0),
+                },
+            ],
+        });
+    }
+    conversation.authority.retire(retired);
+    conversation.fence(retired);
+    let declarations = conversation
+        .recorded
+        .plans
+        .iter()
+        .map(|plan| (plan.facet, plan.declarations.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        declarations,
+        vec![
+            (
+                retired.facet(),
+                vec![Declaration::Own {
+                    object: ObjectId(21)
+                }]
+            ),
+            (
+                survivor.facet(),
+                vec![
+                    Declaration::LocalState {
+                        source: SourceId(12),
+                        snapshot: Snapshot {
+                            sequence: 0,
+                            ops: vec![Delta::Set {
+                                path: Vec::new(),
+                                value: json!({"initial":"payload"})
+                            }]
+                        },
+                    },
+                    Declaration::Own {
+                        object: ObjectId(22)
+                    },
+                ]
+            ),
+        ]
+    );
+}
+
+#[test]
 fn retirement_drops_owned_method_and_object_captures_but_keeps_read_only_state() -> Result<()> {
     let retired = Owner::Facet { facet: FacetId(1) };
     let surviving = Owner::Facet { facet: FacetId(2) };

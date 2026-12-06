@@ -1322,6 +1322,19 @@ impl Conversation {
             matches!(object, Object::Own { .. } | Object::Deactivate { .. })
                 || !self.authority.contains(owner, object.owner())
         });
+        for plan in &mut self.recorded.plans {
+            if self
+                .authority
+                .contains(owner, Owner::Facet { facet: plan.facet })
+            {
+                plan.declarations.retain(|declaration| {
+                    !matches!(
+                        declaration,
+                        Declaration::State { .. } | Declaration::LocalState { .. }
+                    )
+                });
+            }
+        }
     }
     fn retire_observation(
         &mut self,
