@@ -3,6 +3,8 @@
 
 use crate::config::{EnvLookup, default_env_lookup};
 
+pub mod plugin;
+
 /// The opt-in variable, upstream's inline `PI_EXPERIMENTAL`.
 const ENV_EXPERIMENTAL: &str = "PI_EXPERIMENTAL";
 
