@@ -981,8 +981,9 @@ impl ExtensionRunner {
         let listeners = self
             .error_listeners
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for listener in listeners.iter() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for listener in listeners {
             listener(error);
         }
     }

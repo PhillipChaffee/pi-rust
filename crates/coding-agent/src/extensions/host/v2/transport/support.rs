@@ -14,6 +14,32 @@ impl LocalApplication for Application {
     }
 }
 
+pub(super) struct MessageApplication {
+    pub(super) application: Application,
+    pub(super) message:
+        Box<dyn Fn(RequestContext, AwaitedMessage) -> LocalFuture<'static, CallbackOutcome>>,
+}
+
+impl LocalApplication for MessageApplication {
+    fn begin(&self, request: ApplicationRequest) -> LocalFuture<'_, ApplicationCompletion> {
+        self.application.begin(request)
+    }
+
+    fn messages(&self) -> Option<&dyn LocalMessageApplication> {
+        Some(self)
+    }
+}
+
+impl LocalMessageApplication for MessageApplication {
+    fn begin_message(
+        &self,
+        context: RequestContext,
+        message: AwaitedMessage,
+    ) -> LocalFuture<'_, CallbackOutcome> {
+        (self.message)(context, message)
+    }
+}
+
 pub(super) fn quiet() -> Application {
     Application {
         begin: Box::new(|_| Box::pin(std::future::pending())),

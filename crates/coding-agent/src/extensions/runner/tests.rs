@@ -707,6 +707,54 @@ async fn on_error_unsubscribe_stops_listening() {
 }
 
 #[tokio::test]
+async fn error_listener_can_unregister_register_and_reenter_delivery() {
+    type Unsubscribe = Box<dyn Fn() + Send>;
+    let runner = Arc::new(runner_with(&[extension_with(Vec::new())], plain_actions()).await);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let unsubscribe: Arc<Mutex<Option<Unsubscribe>>> = Arc::new(Mutex::new(None));
+    let weak = Arc::downgrade(&runner);
+    let first_calls = calls.clone();
+    let first_unsubscribe = unsubscribe.clone();
+    let remove = runner.on_error(Arc::new(move |error| {
+        let runner = weak.upgrade().expect("runner retained");
+        assert!(
+            runner.error_listeners.try_lock().is_ok(),
+            "callbacks run outside listener lock"
+        );
+        first_calls.lock().expect("calls").push("first");
+        first_unsubscribe
+            .lock()
+            .expect("unsubscribe")
+            .take()
+            .expect("registered")();
+        let added_calls = first_calls.clone();
+        let _remove_added = runner.on_error(Arc::new(move |_| {
+            added_calls.lock().expect("calls").push("added");
+        }));
+        runner.emit_error(error);
+    }));
+    *unsubscribe.lock().expect("unsubscribe") = Some(Box::new(remove));
+    let second_calls = calls.clone();
+    let _remove_second = runner.on_error(Arc::new(move |_| {
+        second_calls.lock().expect("calls").push("second");
+    }));
+    let error = ExtensionError {
+        extension_path: "/ext/test.ts".into(),
+        event: "shutdown".into(),
+        error: "cleanup failed".into(),
+        stack: None,
+    };
+    runner.emit_error(&error);
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        ["first", "second", "added", "second"]
+    );
+    calls.lock().expect("calls").clear();
+    runner.emit_error(&error);
+    assert_eq!(*calls.lock().expect("calls"), ["second", "added"]);
+}
+
+#[tokio::test]
 async fn emit_session_shutdown_event_gates_on_registered_handlers() {
     let runner = runner_with(&[extension_with(Vec::new())], plain_actions()).await;
     let emitted = emit_session_shutdown_event(

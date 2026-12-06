@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+#[cfg(test)]
 use super::super::ContextSnapshot;
 use super::{
     Acceptance, Access, AwaitedMessage, CallId, CallbackAddress, CallbackOutcome, DeclarationKind,
@@ -426,13 +427,7 @@ impl ScopeCapability {
 pub(crate) struct RequestContext {
     endpoint: Endpoint,
     owner: RequestKey,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Retained transport metadata for prepared application integrations; native authority uses the actor-owned capability"
-        )
-    )]
+    #[cfg(test)]
     access: Access,
     capability: Option<ScopeCapability>,
 }
@@ -524,13 +519,7 @@ impl AppliedRequest {
         Ok(SetupCompletion { manager, outcome })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Prepared continuation transport remains outside the inactive new-session slice"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) async fn with_session(
         &self,
         context: ContextSnapshot,
@@ -558,21 +547,6 @@ pub(crate) enum ApplicationRequest {
         context: RequestContext,
         action: LifecycleAction,
     },
-    Message {
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "Prepared awaited-message transport is rejected by the inactive application"
-            )
-        )]
-        context: RequestContext,
-        #[expect(
-            dead_code,
-            reason = "Prepared awaited-message payload is retained for future application support"
-        )]
-        message: AwaitedMessage,
-    },
     Service {
         context: RequestContext,
         service: Service,
@@ -595,6 +569,26 @@ pub(crate) enum ApplicationCompletion {
 
 pub(crate) trait LocalApplication {
     fn begin(&self, request: ApplicationRequest) -> LocalFuture<'_, ApplicationCompletion>;
+
+    fn messages(&self) -> Option<&dyn LocalMessageApplication> {
+        None
+    }
+}
+
+pub(crate) trait LocalMessageApplication {
+    fn begin_message(
+        &self,
+        context: RequestContext,
+        message: AwaitedMessage,
+    ) -> LocalFuture<'_, CallbackOutcome>;
+}
+
+fn unsupported() -> RemoteError {
+    RemoteError {
+        code: "unsupported_inactive_slice".to_owned(),
+        message: "This operation is outside the inactive native new-session slice".to_owned(),
+        stack: None,
+    }
 }
 
 enum Intent {
@@ -617,13 +611,7 @@ enum Intent {
         manager: ManagerTransfer,
         reply: Reply<(ManagerTransfer, CallbackOutcome)>,
     },
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Prepared continuation transport remains outside the inactive new-session slice"
-        )
-    )]
+    #[cfg(test)]
     Continuation {
         owner: RequestKey,
         generation: Generation,
@@ -850,7 +838,7 @@ impl Driver<'_> {
     }
 }
 
-impl Driver<'_> {
+impl<'a> Driver<'a> {
     async fn pump(&mut self) -> Result<(), TransportError> {
         loop {
             if self.control.admission.load(Ordering::SeqCst) == 2 {
@@ -1017,11 +1005,22 @@ impl Driver<'_> {
                 outcome,
             } => {
                 let pending = self.callback(address)?;
+                #[cfg(not(test))]
+                let state::CallbackReply::Setup(reply) = pending.reply;
+                #[cfg(test)]
                 let state::CallbackReply::Setup(reply) = pending.reply else {
                     return Err(TransportError::Protocol("callback kind mismatch".into()));
                 };
                 let _ = reply.send(Ok(self.state.budget.charged((manager, outcome))?));
             }
+            #[cfg(not(test))]
+            Frame::WithSessionComplete { address, .. } => {
+                self.callback(address)?;
+                return Err(TransportError::Protocol(
+                    "unsupported continuation completion".into(),
+                ));
+            }
+            #[cfg(test)]
             Frame::WithSessionComplete { address, outcome } => {
                 let pending = self.callback(address)?;
                 let state::CallbackReply::Continuation(reply) = pending.reply else {
@@ -1042,15 +1041,19 @@ impl Driver<'_> {
                     scope: access.scope,
                     request,
                 };
-                let (setup, continuation) = action.offers();
+                let setup = action.offers().0;
+                #[cfg(test)]
+                let continuation = action.offers().1;
                 let context = self.context(owner, access);
+                let application = self.application;
                 self.begin(
                     owner,
                     access,
                     state::RequestKind::Lifecycle,
                     setup,
+                    #[cfg(test)]
                     continuation,
-                    ApplicationRequest::Lifecycle { context, action },
+                    move || application.begin(ApplicationRequest::Lifecycle { context, action }),
                     frame.charge,
                 )?;
             }
@@ -1064,13 +1067,23 @@ impl Driver<'_> {
                     request,
                 };
                 let context = self.context(owner, access);
+                let application = self.application;
                 self.begin(
                     owner,
                     access,
                     state::RequestKind::Message,
                     None,
+                    #[cfg(test)]
                     None,
-                    ApplicationRequest::Message { context, message },
+                    move || match application.messages() {
+                        Some(handler) => {
+                            let future = handler.begin_message(context, message);
+                            Box::pin(async move { ApplicationCompletion::Message(future.await) })
+                        }
+                        None => Box::pin(async {
+                            ApplicationCompletion::Message(CallbackOutcome::Error(unsupported()))
+                        }),
+                    },
                     frame.charge,
                 )?;
             }
@@ -1086,17 +1099,21 @@ impl Driver<'_> {
                     request,
                 };
                 let context = self.context(owner, access);
+                let application = self.application;
                 self.begin(
                     owner,
                     access,
                     state::RequestKind::Service,
                     None,
+                    #[cfg(test)]
                     None,
-                    ApplicationRequest::Service {
-                        context,
-                        service,
-                        method,
-                        params,
+                    move || {
+                        application.begin(ApplicationRequest::Service {
+                            context,
+                            service,
+                            method,
+                            params,
+                        })
                     },
                     frame.charge,
                 )?;
@@ -1110,6 +1127,7 @@ impl Driver<'_> {
         RequestContext {
             endpoint: self.endpoint.clone(),
             owner,
+            #[cfg(test)]
             access,
             capability: self
                 .state
@@ -1119,9 +1137,12 @@ impl Driver<'_> {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one accepted request installs one correlated local job"
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::too_many_arguments,
+            reason = "one accepted request installs one correlated local job"
+        )
     )]
     fn begin(
         &mut self,
@@ -1129,8 +1150,8 @@ impl Driver<'_> {
         access: Access,
         kind: state::RequestKind,
         setup: Option<RegistrationId>,
-        continuation: Option<RegistrationId>,
-        request: ApplicationRequest,
+        #[cfg(test)] continuation: Option<RegistrationId>,
+        start: impl FnOnce() -> LocalFuture<'a, ApplicationCompletion>,
         charge: OwnedSemaphorePermit,
     ) -> Result<(), TransportError> {
         if self.jobs.len() >= self.state.policy.jobs {
@@ -1143,12 +1164,13 @@ impl Driver<'_> {
                 access,
                 kind,
                 setup,
+                #[cfg(test)]
                 continuation,
                 generation: None,
                 abort,
             },
         );
-        let future = self.application.begin(request);
+        let future = start();
         self.jobs.push(Box::pin(async move {
             let result = Abortable::new(future, registration).await;
             (owner, result, charge)
@@ -1280,6 +1302,7 @@ impl Driver<'_> {
                         state::CallbackReply::Setup(reply) => {
                             let _ = reply.send(Err(TransportError::OwnershipInterrupted));
                         }
+                        #[cfg(test)]
                         state::CallbackReply::Continuation(reply) => {
                             let _ = reply.send(Err(TransportError::OwnershipInterrupted));
                         }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::{
     ApplicationCompletion, ApplicationRequest, CallbackOutcome, LifecycleAction, LifecycleValue,
-    LocalApplication, LocalFuture, RemoteError, ScopeCapability, ServiceReply,
+    LocalApplication, LocalFuture, RemoteError, ScopeCapability, ServiceReply, unsupported,
 };
 use crate::core::agent_session_runtime::AgentSessionRuntimeError;
 use crate::extensions::lifecycle::{NativeLifecycleRoute, NativeNewSessionRequest};
@@ -10,14 +10,6 @@ use crate::session_manager::ManagerAccessError;
 
 pub(super) struct NativeApplication {
     pub(super) connection: Arc<()>,
-}
-
-fn unsupported() -> RemoteError {
-    RemoteError {
-        code: "unsupported_inactive_slice".to_owned(),
-        message: "This operation is outside the inactive native new-session slice".to_owned(),
-        stack: None,
-    }
 }
 
 fn runtime_error(error: &AgentSessionRuntimeError) -> RemoteError {
@@ -65,9 +57,6 @@ impl LocalApplication for NativeApplication {
                         _ => Err(unsupported()),
                     };
                     ApplicationCompletion::Lifecycle(result)
-                }
-                ApplicationRequest::Message { .. } => {
-                    ApplicationCompletion::Message(CallbackOutcome::Error(unsupported()))
                 }
                 ApplicationRequest::Service {
                     context,

@@ -294,12 +294,17 @@ impl<S: crate::settings_manager::SettingsStorageKind> std::fmt::Debug for AgentS
 }
 
 impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
-    pub(crate) async fn force_shutdown(
-        &self,
-        reason: super::runtime_terminal::RuntimeStopReason,
-    ) -> super::runtime_terminal::CleanupReport {
+    pub(crate) async fn force_shutdown(&self, reason: super::runtime_terminal::RuntimeStopReason) {
+        let runner = self.session.extension_runner();
         self.session.lifecycle.begin_forced(reason);
-        self.session.lifecycle.finished().await
+        if let Err(error) = self.session.lifecycle.finished().await.ensure_reaped() {
+            runner.emit_error(&crate::extensions::runtime::ExtensionError {
+                extension_path: String::new(),
+                event: "shutdown".to_owned(),
+                error,
+                stack: None,
+            });
+        }
     }
 
     /// The cwd-bound services.

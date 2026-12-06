@@ -436,7 +436,7 @@ impl ExtensionLoader {
         Self::with_backend(NativeExtensionBackend::V1)
     }
 
-    /// Select the real loader backend without replacing its cleanup handle.
+    /// Installed children must carry receipts matching the selected backend's wire version.
     #[must_use]
     pub fn with_backend(backend: NativeExtensionBackend) -> Self {
         Self {

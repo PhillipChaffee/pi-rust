@@ -78,8 +78,9 @@ impl NativeHostRuntime {
     /// Poll the application and native drivers through final cancellation.
     ///
     /// # Errors
-    /// Returns an error when cleanup cannot start on the current executor or
-    /// child reaping fails or remains incomplete at the shutdown deadline.
+    /// Returns an error when cleanup cannot start on the current executor,
+    /// its coordinator is interrupted, or child reaping fails or remains
+    /// incomplete at the shutdown deadline.
     pub async fn run<F, Fut, T>(self, make: F) -> Result<T, String>
     where
         F: FnOnce(NativeHostClient) -> Fut,
@@ -141,10 +142,10 @@ impl NativeHostRuntime {
             incoming.close();
             while let Ok(attach) = incoming.try_recv() { drop(attach); }
             guard.0.begin_forced(RuntimeStopReason::Requested);
-            let report = guard.0.finished().await;
+            let completion = guard.0.finished().await;
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
-            report.ensure_reaped()?;
+            completion.ensure_reaped()?;
             Ok(output)
         }).await
     }

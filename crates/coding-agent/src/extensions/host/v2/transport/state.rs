@@ -24,6 +24,7 @@ pub(super) struct PendingRequest {
     pub(super) access: Access,
     pub(super) kind: RequestKind,
     pub(super) setup: Option<RegistrationId>,
+    #[cfg(test)]
     pub(super) continuation: Option<RegistrationId>,
     pub(super) generation: Option<Generation>,
     pub(super) abort: AbortHandle,
@@ -31,6 +32,7 @@ pub(super) struct PendingRequest {
 
 pub(super) enum CallbackReply {
     Setup(Reply<(ManagerTransfer, CallbackOutcome)>),
+    #[cfg(test)]
     Continuation(Reply<CallbackOutcome>),
 }
 
@@ -116,6 +118,7 @@ impl State {
                 CallbackReply::Setup(reply) => {
                     let _ = reply.send(Err(TransportError::OwnershipInterrupted));
                 }
+                #[cfg(test)]
                 CallbackReply::Continuation(reply) => {
                     let _ = reply.send(Err(TransportError::OwnershipInterrupted));
                 }
@@ -304,6 +307,7 @@ impl Driver<'_> {
                     },
                 );
             }
+            #[cfg(test)]
             Intent::Continuation {
                 owner,
                 generation,

@@ -83,7 +83,9 @@ async fn stopping_is_sticky_for_late_subscribers_and_cleanup_waiters() {
         RuntimeNoticeState::Stopping(RuntimeStopReason::ManagerOwnershipInterrupted)
     ));
 
-    let report = lifecycle.finished().await;
+    let super::CleanupCompletion::Completed(report) = lifecycle.finished().await else {
+        panic!("cleanup interrupted");
+    };
     assert_eq!(report.cancelled, 0);
     assert_eq!(report.reaped, 0);
     assert!(lifecycle.cleanup_report().is_some());
@@ -102,7 +104,9 @@ async fn forced_cleanup_cancels_live_dialogs_but_not_expired_registrations() {
     drop(expired);
 
     lifecycle.begin_forced(RuntimeStopReason::Requested);
-    let report = lifecycle.finished().await;
+    let super::CleanupCompletion::Completed(report) = lifecycle.finished().await else {
+        panic!("cleanup interrupted");
+    };
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(report.cancelled, 1);
 }
@@ -139,4 +143,140 @@ async fn concurrent_last_lifecycle_owners_signal_the_existing_coordinator() {
     first.join().expect("first owner drops");
     second.join().expect("second owner drops");
     cancelled.notified().await;
+}
+
+#[tokio::test]
+async fn completion_retains_actual_report_for_multiple_and_late_observers() {
+    let lifecycle = RuntimeLifecycle::new();
+    lifecycle.ensure_started().expect("coordinator starts");
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let calls = cancelled.clone();
+    let _registration = lifecycle.register_dialogs(Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+    }));
+    let first = lifecycle.finished();
+    let second = lifecycle.finished();
+    tokio::pin!(first, second);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    lifecycle.begin_forced(RuntimeStopReason::Requested);
+    let (first, second) = tokio::join!(first, second);
+    for completion in [first, second, lifecycle.finished().await] {
+        completion.ensure_reaped().expect("cleanup succeeded");
+        let super::CleanupCompletion::Completed(report) = completion else {
+            panic!("expected actual report");
+        };
+        assert_eq!(report.cancelled, cancelled.load(Ordering::SeqCst));
+        assert_eq!(report.cancelled, 1);
+        assert_eq!(report.reaped, 0);
+        assert_eq!(report.reap_failed, 0);
+        assert_eq!(report.reaping_incomplete, 0);
+    }
+    assert_eq!(
+        lifecycle
+            .cleanup_report()
+            .expect("retained report")
+            .cancelled,
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancelled_observer_does_not_consume_completion() {
+    let cell = Arc::new(super::CleanupCompletionCell::default());
+    let publisher = super::CleanupPublisher::new(cell.clone());
+    {
+        let cancelled = cell.wait();
+        tokio::pin!(cancelled);
+        assert!(futures_util::poll!(cancelled).is_pending());
+    }
+    drop(publisher);
+    for completion in [cell.wait().await, cell.wait().await] {
+        assert!(matches!(
+            completion,
+            super::CleanupCompletion::CoordinatorInterrupted
+        ));
+        assert!(
+            completion
+                .ensure_reaped()
+                .expect_err("not reaping proof")
+                .contains("unconfirmed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn producer_loss_before_first_poll_is_observable_without_a_report() {
+    let lifecycle = RuntimeLifecycle::new();
+    let publisher = super::CleanupPublisher::new(lifecycle.inner.finished.clone());
+    let unpolled = async move {
+        let _publisher = publisher;
+        std::future::pending::<()>().await;
+    };
+    drop(unpolled);
+    assert!(matches!(
+        lifecycle.finished().await,
+        super::CleanupCompletion::CoordinatorInterrupted
+    ));
+    assert!(lifecycle.cleanup_report().is_none());
+}
+
+#[tokio::test]
+async fn producer_loss_during_cleanup_wakes_registered_observers() {
+    let lifecycle = RuntimeLifecycle::new();
+    let publisher = super::CleanupPublisher::new(lifecycle.inner.finished.clone());
+    let mut producer = Box::pin(async move {
+        let _publisher = publisher;
+        std::future::pending::<()>().await;
+    });
+    assert!(futures_util::poll!(&mut producer).is_pending());
+    let observer = lifecycle.finished();
+    tokio::pin!(observer);
+    assert!(futures_util::poll!(&mut observer).is_pending());
+    drop(producer);
+    assert!(observer.await.ensure_reaped().is_err());
+    assert!(lifecycle.cleanup_report().is_none());
+}
+
+#[tokio::test]
+async fn coordinator_panic_reports_interruption_not_success() {
+    let lifecycle = RuntimeLifecycle::new();
+    lifecycle.ensure_started().expect("coordinator starts");
+    let _registration = lifecycle.register_dialogs(Arc::new(|| panic!("cleanup callback failed")));
+    lifecycle.begin_forced(RuntimeStopReason::Requested);
+    assert!(matches!(
+        lifecycle.finished().await,
+        super::CleanupCompletion::CoordinatorInterrupted
+    ));
+    assert!(lifecycle.cleanup_report().is_none());
+}
+
+#[tokio::test]
+async fn notification_between_creation_and_poll_is_retained() {
+    let cell = super::CleanupCompletionCell::default();
+    let notified = cell.changed.notified();
+    cell.publish(super::CleanupCompletion::CoordinatorInterrupted);
+    notified.await;
+    assert!(cell.wait().await.ensure_reaped().is_err());
+}
+
+#[tokio::test]
+async fn completed_cleanup_failures_are_retained_and_rejected() {
+    for report in [
+        super::CleanupReport {
+            reap_failed: 1,
+            ..Default::default()
+        },
+        super::CleanupReport {
+            reaping_incomplete: 1,
+            ..Default::default()
+        },
+    ] {
+        let lifecycle = RuntimeLifecycle::new();
+        super::CleanupPublisher::new(lifecycle.inner.finished.clone()).complete(report.clone());
+        assert!(lifecycle.finished().await.ensure_reaped().is_err());
+        let retained = lifecycle.cleanup_report().expect("actual failure report");
+        assert_eq!(retained.reap_failed, report.reap_failed);
+        assert_eq!(retained.reaping_incomplete, report.reaping_incomplete);
+    }
 }

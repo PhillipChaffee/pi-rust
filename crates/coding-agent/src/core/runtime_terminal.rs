@@ -1,7 +1,7 @@
 //! Manager-independent ownership notifications and shared runtime cleanup state.
 
 use crate::session_manager::ManagerAccessError;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +42,71 @@ impl CleanupReport {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum CleanupCompletion {
+    Completed(CleanupReport),
+    CoordinatorInterrupted,
+}
+
+impl CleanupCompletion {
+    pub(crate) fn ensure_reaped(&self) -> Result<(), String> {
+        match self {
+            Self::Completed(report) => report.ensure_reaped(),
+            Self::CoordinatorInterrupted => Err(
+                "Native host cleanup coordinator interrupted; child reaping is unconfirmed"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CleanupCompletionCell {
+    value: OnceLock<CleanupCompletion>,
+    changed: tokio::sync::Notify,
+}
+
+impl CleanupCompletionCell {
+    async fn wait(&self) -> CleanupCompletion {
+        loop {
+            let notified = self.changed.notified();
+            if let Some(completion) = self.value.get() {
+                return completion.clone();
+            }
+            notified.await;
+        }
+    }
+
+    fn publish(&self, completion: CleanupCompletion) {
+        self.value.get_or_init(|| completion);
+        self.changed.notify_waiters();
+    }
+}
+
+struct CleanupPublisher {
+    cell: Option<Arc<CleanupCompletionCell>>,
+}
+
+impl CleanupPublisher {
+    const fn new(cell: Arc<CleanupCompletionCell>) -> Self {
+        Self { cell: Some(cell) }
+    }
+
+    fn complete(mut self, report: CleanupReport) {
+        if let Some(cell) = self.cell.take() {
+            cell.publish(CleanupCompletion::Completed(report));
+        }
+    }
+}
+
+impl Drop for CleanupPublisher {
+    fn drop(&mut self) {
+        if let Some(cell) = self.cell.take() {
+            cell.publish(CleanupCompletion::CoordinatorInterrupted);
+        }
+    }
+}
+
 /// Shared terminal notification and cleanup ownership across replacements.
 #[derive(Clone)]
 pub struct RuntimeLifecycle {
@@ -61,7 +126,7 @@ struct LifecycleState {
     terminal: RuntimeTerminal,
     started: Mutex<bool>,
     cancellations: Mutex<Vec<Registration>>,
-    finished: tokio::sync::watch::Sender<Option<CleanupReport>>,
+    finished: Arc<CleanupCompletionCell>,
     processes: Mutex<ProcessRegistry>,
 }
 
@@ -93,7 +158,7 @@ impl RuntimeLifecycle {
                 terminal: terminal.clone(),
                 started: Mutex::new(false),
                 cancellations: Mutex::new(Vec::new()),
-                finished: tokio::sync::watch::channel(None).0,
+                finished: Arc::new(CleanupCompletionCell::default()),
                 processes: Mutex::new(ProcessRegistry::default()),
             }),
             _owner: Arc::new(LifecycleOwner(terminal)),
@@ -119,6 +184,7 @@ impl RuntimeLifecycle {
         let handle = tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?;
         let mut notices = self.inner.terminal.subscribe();
         let inner = self.inner.clone();
+        let publisher = CleanupPublisher::new(inner.finished.clone());
         handle.spawn(async move {
             loop {
                 let stopping = matches!(
@@ -165,7 +231,7 @@ impl RuntimeLifecycle {
                             Err(_) => report.reap_failed += 1,
                         }
                     }
-                    inner.finished.send_replace(Some(report));
+                    publisher.complete(report);
                     break;
                 }
                 if notices.changed().await.is_err() {
@@ -296,7 +362,10 @@ impl RuntimeLifecycle {
     /// Retained terminal cleanup result, when cancellation has completed.
     #[must_use]
     pub fn cleanup_report(&self) -> Option<CleanupReport> {
-        self.inner.finished.borrow().clone()
+        match self.inner.finished.value.get() {
+            Some(CleanupCompletion::Completed(report)) => Some(report.clone()),
+            Some(CleanupCompletion::CoordinatorInterrupted) | None => None,
+        }
     }
 
     pub(crate) fn admit_process<T>(
@@ -334,22 +403,8 @@ impl RuntimeLifecycle {
         self.inner.terminal.stop(reason);
     }
 
-    pub(crate) async fn finished(&self) -> CleanupReport {
-        let mut finished = self.inner.finished.subscribe();
-        loop {
-            let report = finished.borrow_and_update().clone();
-            if let Some(report) = report {
-                return report;
-            }
-            #[expect(
-                clippy::expect_used,
-                reason = "The borrowed lifecycle retains the report sender across this await"
-            )]
-            finished
-                .changed()
-                .await
-                .expect("lifecycle retains cleanup report sender");
-        }
+    pub(crate) async fn finished(&self) -> CleanupCompletion {
+        self.inner.finished.wait().await
     }
 }
 

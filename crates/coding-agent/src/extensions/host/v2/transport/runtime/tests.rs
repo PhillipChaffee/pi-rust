@@ -264,7 +264,12 @@ async fn rejected_attach_handoff_retains_the_supervised_child() {
             .contains("dropped during attach")
     );
     lifecycle.begin_forced(RuntimeStopReason::Requested);
-    let report = lifecycle.finished().await;
+    lifecycle
+        .finished()
+        .await
+        .ensure_reaped()
+        .expect("cleanup completed");
+    let report = lifecycle.cleanup_report().expect("actual cleanup report");
     assert_eq!(report.reaped, 1, "{report:?}");
     assert_eq!(report.reap_failed, 0);
     assert_eq!(report.reaping_incomplete, 0);

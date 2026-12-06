@@ -1,8 +1,4 @@
 //! Approved, inactive lifecycle contract. Production still speaks version one.
-//!
-//! The explicit inactive backend binds new-session commands to the runtime.
-//! Its caller-polled owner retains local drivers and independently supervised
-//! children. Production v1 and the installer defaults remain unchanged.
 
 mod callbacks;
 mod codec;
