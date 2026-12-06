@@ -32,6 +32,7 @@ pub mod manager;
 pub mod migrate;
 pub mod parse;
 mod setup;
+pub mod transfer;
 pub mod tree;
 pub mod types;
 

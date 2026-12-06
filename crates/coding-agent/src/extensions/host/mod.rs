@@ -23,6 +23,7 @@ mod session;
 pub mod spawn;
 #[cfg(test)]
 mod tests;
+pub mod v2;
 
 pub use bridge::{cbor_to_json, json_to_cbor};
 pub use codec::encode_frame;
