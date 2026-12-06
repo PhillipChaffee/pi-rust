@@ -1976,7 +1976,10 @@ impl Conversation {
                     .ok_or_else(|| protocol("unknown producer acknowledgement"))?
                     .1 = *sequence;
             }
-            (RequestMeta::Publish { source, .. }, Outcome::PublicationRejected { .. }) => {
+            (
+                RequestMeta::Publish { source, .. },
+                Outcome::PublicationRejected { .. } | Outcome::Error { .. } | Outcome::Cancelled,
+            ) => {
                 candidate
                     .sources
                     .get_mut(source)
