@@ -5,7 +5,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinSet, LocalSet};
 
 use super::{
-    Connection, Endpoint, SupervisedStdio, TransportPolicy, application::NativeApplication,
+    Connection, Endpoint, LocalApplication, SupervisedStdio, TransportPolicy,
+    application::NativeApplication,
 };
 use crate::core::runtime_terminal::{RuntimeLifecycle, RuntimeStopReason};
 
@@ -84,6 +85,28 @@ impl NativeHostRuntime {
         F: FnOnce(NativeHostClient) -> Fut,
         Fut: Future<Output = T>,
     {
+        self.run_with_application(make, || {
+            let connection = Arc::new(());
+            (
+                NativeApplication {
+                    connection: connection.clone(),
+                },
+                connection,
+            )
+        })
+        .await
+    }
+
+    async fn run_with_application<F, Fut, T, A>(
+        self,
+        make: F,
+        application: impl Fn() -> (A, Arc<()>),
+    ) -> Result<T, String>
+    where
+        F: FnOnce(NativeHostClient) -> Fut,
+        Fut: Future<Output = T>,
+        A: LocalApplication + 'static,
+    {
         self.lifecycle.ensure_started()?;
         let guard = HostGuard(self.lifecycle.clone());
         let (sender, mut incoming) = mpsc::channel::<Attach>(64);
@@ -99,11 +122,11 @@ impl NativeHostRuntime {
                 tokio::select! {
                     output = &mut work => break output,
                     Some(attach) = incoming.recv() => {
+                        let (application, connection_id) = application();
                         tasks.spawn_local(async move {
-                            let application = NativeApplication { connection: Arc::new(()) };
                             match Connection::supervised(attach.parts, TransportPolicy::default(), &application) {
                                 Ok(connection) => {
-                                    if attach.reply.send(Ok((connection.endpoint.clone(), application.connection.clone()))).is_err() {
+                                    if attach.reply.send(Ok((connection.endpoint.clone(), connection_id))).is_err() {
                                         connection.endpoint.shutdown();
                                     }
                                     let _ = connection.driver.run().await;
@@ -134,3 +157,6 @@ impl Drop for HostGuard {
         self.0.begin_forced(RuntimeStopReason::NativeHostDropped);
     }
 }
+
+#[cfg(test)]
+mod tests;

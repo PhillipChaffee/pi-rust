@@ -68,7 +68,11 @@ Explicit shutdown interrupts pending work independently of callbacks and pipe
 writes. A separate process supervisor retains reaping ownership after the
 shutdown deadline; the result reports whether reaping completed.
 Closed-root compaction preserves connection-wide allocation counters.
-There is no runtime binding or child SDK serve loop.
+The explicit inactive loader binds command-capable `new_session` requests
+with optional setup to the real runtime and retains independent cleanup
+ownership. It rejects continuations, other lifecycle actions, and unsupported
+declarations before session mutation.
+There is no v2 child SDK serve loop or production activation.
 These transport changes belong to
 [#224](https://github.com/PhillipChaffee/pi-rust/issues/224).
 [#225](https://github.com/PhillipChaffee/pi-rust/issues/225) owns runtime binding,

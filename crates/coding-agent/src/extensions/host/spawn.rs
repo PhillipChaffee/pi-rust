@@ -362,7 +362,7 @@ pub enum NativeExtensionBackend {
 }
 
 enum CachedProcess {
-    V1(ExtensionProcess),
+    V1(Box<ExtensionProcess>),
     V2 {
         endpoint: super::v2::transport::Endpoint,
         extension: Arc<Extension>,
@@ -652,6 +652,7 @@ impl ExtensionLoader {
         options.shutdown_grace = self.shutdown_grace;
         ExtensionProcess::spawn(options)
             .await
+            .map(Box::new)
             .map(CachedProcess::V1)
     }
 
