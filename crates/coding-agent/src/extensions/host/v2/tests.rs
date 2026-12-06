@@ -394,29 +394,30 @@ fn closed_schemas_and_integer_boundaries_reject_malformed_input() {
     ] {
         assert!(decode_frame(&wire(&value)).is_err(), "{value}");
     }
-    for id in [
-        json!(0),
-        json!(-1),
-        json!(1.5),
-        json!(9_007_199_254_740_992_u64),
-    ] {
+    for id in [json!(0), json!(-1), json!(1.5)] {
         let value = json!({"type":"dispatch","call":id,"generation":1,"operation":{"type":"command","name":"x","args":""}});
         assert!(decode_frame(&wire(&value)).is_err());
     }
     assert!(CallId::new(0).is_err());
     assert!(CallId::new(9_007_199_254_740_992).is_err());
+    let unsafe_integer = b"\x1b\x00\x20\x00\x00\x00\x00\x00\x00";
+    assert!(
+        decode_frame(unsafe_integer)
+            .expect_err("unsafe integer")
+            .message()
+            .contains("safe JavaScript integers")
+    );
     roundtrip(&Frame::Dispatch {
         call: call(9_007_199_254_740_991),
         generation: generation(1),
         operation: command(),
     });
-    let duplicate = pi_protocol::CborValue::Map(vec![
-        ("type".into(), pi_protocol::CborValue::Text("ready".into())),
-        ("type".into(), pi_protocol::CborValue::Text("ready".into())),
-    ]);
+    let duplicate = b"\xa2\x64type\x65ready\x64type\x65ready";
     assert!(
-        pi_protocol::encode_cbor(&duplicate, &pi_protocol::CborOptions::default())
-            .map_or(true, |bytes| decode_frame(&bytes).is_err())
+        decode_frame(duplicate)
+            .expect_err("duplicate key")
+            .message()
+            .contains("duplicate key")
     );
     let mut trailing = wire(&json!({"type":"ready"}));
     trailing.push(0);
