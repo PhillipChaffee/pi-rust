@@ -1,4 +1,3 @@
-//! Inactive wire and ownership acceptance fixtures.
 #![expect(clippy::expect_used, reason = "fixture failures must panic the test")]
 
 use std::sync::Arc;

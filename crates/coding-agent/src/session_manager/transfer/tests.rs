@@ -1,4 +1,3 @@
-//! Exact ownership-transfer fixtures.
 #![expect(clippy::expect_used, reason = "fixture failures must panic the test")]
 
 use super::*;
