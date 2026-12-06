@@ -609,15 +609,28 @@ impl Driver<'_> {
             let run = self.pump();
             tokio::pin!(run);
             tokio::select! {
-                result = &mut work => Ok(result),
-                result = &mut run => match result {
-                    Err(error) => Err(error),
-                    Ok(()) => work.as_mut().now_or_never().ok_or(TransportError::Closed),
-                },
+                result = &mut work => Ok(Some(result)),
+                result = &mut run => result.map(|()| None),
             }
         };
         self.control.shutdown();
-        let closed = self.finish().await;
+        let (outcome, closed) = if matches!(outcome, Ok(None)) {
+            let finish = self.finish();
+            tokio::pin!(finish);
+            tokio::select! {
+                output = &mut work => (Ok(output), finish.await),
+                closed = &mut finish => (
+                    work.as_mut().now_or_never().ok_or(TransportError::Closed),
+                    closed,
+                ),
+            }
+        } else {
+            let closed = self.finish().await;
+            (
+                outcome.and_then(|output| output.ok_or(TransportError::Closed)),
+                closed,
+            )
+        };
         outcome
             .map(|output| Driven { output, closed })
             .map_err(|error| {
