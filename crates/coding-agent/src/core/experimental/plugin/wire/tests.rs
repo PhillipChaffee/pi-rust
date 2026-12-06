@@ -2,6 +2,32 @@ use super::*;
 use pi_protocol::{FrameDecoder, FrameDecoderOptions};
 use serde_json::json;
 
+#[test]
+fn application_data_preserves_fractional_numbers_and_refuses_non_json_cbor() -> Result<()> {
+    let value = json!({"fraction": -0.25, "nested": [null, true, 1.5]});
+    assert_eq!(from_cbor(to_cbor(&value)?)?, value);
+    assert!(from_cbor(CborValue::Bytes(vec![1, 2])).is_err());
+    assert!(from_cbor(CborValue::Float(f64::NAN)).is_err());
+    assert!(from_cbor(CborValue::Float(f64::INFINITY)).is_err());
+    Ok(())
+}
+
+#[test]
+fn frame_limits_are_enforced_before_schema_decode_and_after_encoding() {
+    let oversized = vec![0; DEFAULT_MAX_FRAME_LENGTH + 1];
+    assert!(matches!(
+        decode(&oversized),
+        Err(super::super::PluginError::Limit)
+    ));
+    let message = Message::Fatal {
+        message: "x".repeat(DEFAULT_MAX_FRAME_LENGTH),
+    };
+    assert!(matches!(
+        encode(&message),
+        Err(super::super::PluginError::Limit)
+    ));
+}
+
 fn owner() -> Owner {
     Owner::Facet { facet: FacetId(1) }
 }

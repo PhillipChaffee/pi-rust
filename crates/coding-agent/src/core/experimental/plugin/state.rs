@@ -9,6 +9,9 @@ use serde_json::Value;
 
 use super::{PluginError, Result, codec, invalid, runtime::Invocation, wire};
 
+#[cfg(test)]
+mod tests;
+
 /// A safe state-edit path segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathSegment {
