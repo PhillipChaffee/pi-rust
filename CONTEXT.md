@@ -8,6 +8,9 @@ Rust port of pi, the minimal terminal coding harness.
 User-written Rust code that extends a running Rust pi with tools, providers, commands, hooks, or UI. Distinguished from a TypeScript extension, which a Rust pi cannot execute.
 _Avoid_: plugin (reserved for the upstream chord-facet plugin system)
 
+**Plugin**:
+Rust code that supplies chord facets to a session or presentation host. Third-party plugins run as native child processes, separately from extensions. Calls across a plugin process boundary use typed, awaitable interfaces rather than shared objects.
+
 **Extension receipt**:
 The hash-bound record that gates spawning an installed extension — artifact checksum, source inputs, and protocol version, recorded at enable time and re-verified fail-closed at every start. A Rust extension is a reviewed binary, not readable source; the receipt is what makes the review stick.
 

@@ -1,15 +1,15 @@
-# Native chord plugin contract
+# Native chord plugins use a host-owned graph and a process bridge
 
-**Status: proposed engineering contract, awaiting the complete-design checkpoint.**
+**Decision accepted. Runtime implementation remains pending.**
 
 The human-approved policies live on
 [Decide native chord plugin execution and artifact loading](https://github.com/PhillipChaffee/pi-rust/issues/227).
-This document joins those policies to a proposed implementation contract. It does
+This document joins those policies to the accepted implementation contract. It does
 not claim an implemented protocol, an executable plugin, or runtime verification.
 The parity target is upstream commit
 `60e7e76bd7ea25cad1dd6f3f1ce0d18814a42759`.
 
-## Approved policies
+## Policies
 
 - Third-party chord plugins run as native child processes through a chord-specific
   contract, separate from extensions. No JavaScript runtime, WebAssembly runtime,
@@ -36,6 +36,9 @@ Approval records cover the
 [sandbox and recovery](https://github.com/PhillipChaffee/pi-rust/issues/227#issuecomment-7448806946),
 and
 [native compatibility boundary](https://github.com/PhillipChaffee/pi-rust/issues/227#issuecomment-7449497935).
+The
+[complete design approval](https://github.com/PhillipChaffee/pi-rust/issues/227#issuecomment-7449688798)
+accepts the combined contract.
 
 ## Keep one host-owned facet graph
 
@@ -75,7 +78,7 @@ The public SDK belongs under `pi-coding-agent::experimental::plugin`. Process
 handles, frame types, generation identifiers, and consent storage remain private.
 Do not add an SDK crate or a shared-types crate.
 
-The proposed entry points are schematic, not existing APIs:
+The target entry points are schematic, not active APIs:
 
 ```text
 serve(PluginDefinition) -> Result<(), PluginError>
@@ -197,36 +200,40 @@ terminates and reaps the child. Startup failures own cleanup too.
 
 ## Why the host-owned design
 
-Two read-only sketches compared host-owned setup recording with child-owned
-graphs and a federated lifecycle coordinator. Prefer the host-owned design because
-it avoids a second graph coordinator and exported per-record kernel control.
+The host-owned design avoids the second graph coordinator and exported per-record
+kernel control that federated child-owned graphs require. Its acceptance cases
+still cover cross-boundary cycles, interleaved activation, reads through live old
+providers, unchanged-facet child lifetime, and partial distributed failure.
 
-Retain the alternative's acceptance cases for cross-boundary cycles, interleaved
-activation, reads through live old providers, unchanged-facet child lifetime, and
-partial distributed failure.
-
-Reject independent source-only hosts, blocking setup IPC, arbitrary local objects
-disguised as callback IDs, and a separate public SDK crate. Both sketches required
-the explicitly approved asynchronous native boundary. No cross-family judgment or
-runtime proof is claimed.
+Independent source-only hosts cannot validate the whole graph. Blocking setup IPC
+cannot preserve the local runtime contract. Arbitrary local objects cannot become
+cross-process values merely by assigning callback IDs. A separate public SDK crate
+would contradict ADR 0003's ownership. These alternatives are excluded.
 
 ## Sequence implementation behind CI evidence
 
-After the complete design checkpoint is confirmed, create these implementation
-children under the remote-stack parent:
+Implementation follows these reviewable units under the remote-stack parent:
 
-1. Add generic checked preparation and bridge/state-target support. Preserve
+1. [Native chord plugins: checked facet preparation and state bridges](https://github.com/PhillipChaffee/pi-rust/issues/230).
+   Add generic checked preparation and bridge/state-target support. Preserve
    in-process chord suites. Cover graph cycles, interleaved activation, setup
    rejection, and keyed lifecycle.
-2. Add the plugin codec, child SDK, and duplex host. Real native fixtures must
-   provide and consume a non-hardcoded service, replicate state, and exercise
-   reentry, cancellation, malformed frames, and stale identifiers.
-3. Add product UI and command adapters. Cover completion, listing, subscription,
+2. [Native chord plugins: protocol vocabulary and child SDK](https://github.com/PhillipChaffee/pi-rust/issues/231).
+   Add the plugin codec and child SDK. Cover complete synchronous setup recording,
+   frame rejection, and native API ownership through deterministic fixtures.
+3. [Native chord plugins: host dispatch and lifecycle proxies](https://github.com/PhillipChaffee/pi-rust/issues/232).
+   Add the duplex host and lifecycle proxies. Real native fixtures must provide
+   and consume a non-hardcoded service, replicate state, and exercise reentry,
+   cancellation, malformed frames, and stale identifiers.
+4. [Native chord plugins: presentation and command capability adapters](https://github.com/PhillipChaffee/pi-rust/issues/233).
+   Add product UI and command adapters. Cover completion, listing, subscription,
    cleanup, state ordering, stale generations, and refused local-value edges.
-4. Add artifact, explicit build, consent, and loader integration. Cover target
+5. [Native chord plugins: native artifacts, builds, and execution consent](https://github.com/PhillipChaffee/pi-rust/issues/234).
+   Add artifact, explicit build, consent, and loader integration. Cover target
    refusal, tampering, denied consent, changed-byte approval, cached origin, and
    the different manifest and hello failure stages.
-5. Integrate package selection, reload, and process ownership. Cover failed
+6. [Native chord plugins: package selection, reload, and native-child parity](https://github.com/PhillipChaffee/pi-rust/issues/235).
+   Integrate package selection, reload, and process ownership. Cover failed
    candidates, live-old-provider reads, stable consumers, surviving facets,
    partial reload, crash without replay, explicit recovery, and no orphan child.
 
