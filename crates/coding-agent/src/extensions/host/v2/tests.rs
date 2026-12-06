@@ -401,11 +401,11 @@ fn closed_schemas_and_integer_boundaries_reject_malformed_input() {
     assert!(CallId::new(0).is_err());
     assert!(CallId::new(9_007_199_254_740_992).is_err());
     let unsafe_integer = b"\x1b\x00\x20\x00\x00\x00\x00\x00\x00";
-    assert!(
+    assert_eq!(
         decode_frame(unsafe_integer)
             .expect_err("unsafe integer")
-            .message()
-            .contains("safe JavaScript integers")
+            .message(),
+        "Decoded CBOR integer or length is outside the safe range"
     );
     roundtrip(&Frame::Dispatch {
         call: call(9_007_199_254_740_991),
