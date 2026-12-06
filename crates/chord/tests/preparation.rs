@@ -1918,11 +1918,17 @@ async fn staged_candidates_read_live_old_providers_and_retained_sources_do_not_r
 async fn retained_facade_members_follow_replacement_but_direct_sources_do_not() {
     use pi_chord::consumer::{RemoteServiceBindingOptions, create_remote_service_binding};
     use pi_chord::services::loopback::create_loopback_service_transport;
+    use pi_chord::types::ReplicatedStateDeliveryKind::{Hydrate, Update};
 
     let stream = service("retention.remote");
+    let errors = Rc::new(RefCell::new(Vec::new()));
+    let report_error: pi_chord::handle::ErrorReporter = Rc::new({
+        let errors = errors.clone();
+        move |error| errors.borrow_mut().push(error.to_string())
+    });
     let old = Rc::new(
         scope()
-            .incoming_state(initial(70, "old"), no_error_reporter())
+            .incoming_state(initial(70, "old"), report_error.clone())
             .expect("old base"),
     );
     let provider =
@@ -1959,29 +1965,58 @@ async fn retained_facade_members_follow_replacement_but_direct_sources_do_not() 
         services: vec![stream.clone()],
         transport: create_loopback_service_transport(&provider),
         bound: true,
-        on_error: no_error_reporter(),
+        on_error: report_error.clone(),
         assert_access: None,
     })
     .expect("binding");
+    let view = binding.use_service(&stream).expect("facade");
+    let facade_member = view.state("value").expect("retain facade slot");
     binding
         .ready(background_context())
         .await
         .expect("snapshot ready");
-    let view = binding.use_service(&stream).expect("facade");
-    let facade_member = view.state("value").expect("retain facade slot");
+    assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+    assert_eq!(
+        facade_member.value().expect("initial facade snapshot"),
+        Some(text("old")),
+        "readiness must install the acquired service's base before its update"
+    );
+    assert_eq!(
+        direct_member.value().expect("initial direct source"),
+        Some(text("old"))
+    );
+    let deliveries = Rc::new(RefCell::new(Vec::new()));
+    let stop = facade_member
+        .subscribe(Rc::new({
+            let deliveries = deliveries.clone();
+            move |value, _, delivery| {
+                deliveries
+                    .borrow_mut()
+                    .push((delivery.kind, delivery.sequence, value.clone()));
+            }
+        }))
+        .expect("retain facade subscription");
+    assert_eq!(&*deliveries.borrow(), &[(Hydrate, 70, text("old"))]);
     view.call("update", vec![], background_context())
         .await
         .expect("causal publication");
+    assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+    assert_eq!(
+        &*deliveries.borrow(),
+        &[(Hydrate, 70, text("old")), (Update, 71, text("updated"))],
+        "the original producer revision must arrive before the method reply"
+    );
     assert_eq!(
         facade_member.value().expect("applied before method reply"),
         Some(text("updated"))
     );
     let new = scope()
-        .incoming_state(initial(90, "new"), no_error_reporter())
+        .incoming_state(initial(90, "new"), report_error)
         .expect("new base");
     let mut replacement = state_implementation(new.source());
     replacement.method("update", sync_method(|_, _| Ok(None)));
     provider.replace(&stream, replacement).expect("replacement");
+    assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
     assert_eq!(
         facade_member.value().expect("same facade slot"),
         Some(text("new"))
@@ -1998,6 +2033,17 @@ async fn retained_facade_members_follow_replacement_but_direct_sources_do_not() 
         &background_context(),
     )
     .expect("new input");
+    assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+    assert_eq!(
+        &*deliveries.borrow(),
+        &[
+            (Hydrate, 70, text("old")),
+            (Update, 71, text("updated")),
+            (Hydrate, 90, text("new")),
+            (Update, 91, text("latest")),
+        ],
+        "the retained facade subscription follows replacement without renumbering"
+    );
     assert_eq!(
         facade_member.value().expect("new publication"),
         Some(text("latest"))
@@ -2006,6 +2052,7 @@ async fn retained_facade_members_follow_replacement_but_direct_sources_do_not() 
         direct_member.value().expect("old source"),
         Some(text("updated"))
     );
+    stop();
     binding
         .dispose(background_context())
         .await
