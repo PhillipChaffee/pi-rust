@@ -63,7 +63,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         );
         let session = Arc::new(Self {
             agent,
-            session_manager: Mutex::new(session_manager),
+            session_manager: Arc::new(Mutex::new(session_manager)),
             settings_manager,
             resource_loader,
             cwd,

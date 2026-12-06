@@ -31,6 +31,7 @@ pub mod lifecycle;
 pub mod manager;
 pub mod migrate;
 pub mod parse;
+mod setup;
 pub mod tree;
 pub mod types;
 
@@ -50,6 +51,7 @@ pub use file_entry::{FileEntry, ReadSessionHeaderError, SessionManagerError};
 pub use manager::SessionManager;
 pub use migrate::{get_latest_compaction_entry, migrate_session_entries, parse_session_entries};
 pub use parse::{load_entries_from_file, read_session_header};
+pub use setup::SetupSessionManager;
 pub use tree::SessionTreeNode;
 pub use types::{
     CURRENT_SESSION_VERSION, MAX_SESSION_HEADER_SCAN_BYTES, NewSessionOptions, SessionHeader,

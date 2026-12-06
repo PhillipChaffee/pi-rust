@@ -65,12 +65,9 @@ impl SessionReplaceOutcome {
 
 /// The session-replacement handler's setup callback, upstream's `options.setup`.
 ///
-/// Runs against the replacement session manager, returning the mutated manager
-/// so setup writes persist or propagating a setup error.
+/// Mutations affect the installed replacement immediately and remain on error.
 pub type SetupSessionFn = Arc<
-    dyn Fn(
-            crate::session_manager::SessionManager,
-        ) -> BoxedFuture<'static, Result<crate::session_manager::SessionManager, String>>
+    dyn Fn(crate::session_manager::SetupSessionManager) -> BoxedFuture<'static, Result<(), String>>
         + Send
         + Sync,
 >;
@@ -178,7 +175,7 @@ pub struct NewSessionOptions {
     pub parent_session: Option<String>,
     /// The setup run against the replacement session manager.
     pub setup: Option<SetupSessionFn>,
-    /// The callback run post-replacement with the replacement context.
+    /// The callback run after setup and rebinding succeed.
     pub with_session: Option<WithSessionFn>,
 }
 
