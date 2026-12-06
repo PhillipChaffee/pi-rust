@@ -18,7 +18,7 @@ use pi_coding_agent::core::runtime_terminal::RuntimeLifecycle;
 use pi_coding_agent::extensions::host::v2::{LifecycleAction, NativeHostRuntime, RegistrationId};
 use pi_coding_agent::modes::print_mode::{PrintModeKind, PrintModeOptions};
 use pi_coding_agent::modes::rpc::jsonl::serialize_json_line;
-use pi_coding_agent::modes::rpc::rpc_mode::run_rpc_mode;
+use pi_coding_agent::modes::rpc::rpc_mode::{RpcUiContext, run_rpc_mode};
 use pi_coding_agent::session_manager::ManagerAccessError;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -644,12 +644,13 @@ async fn native_local_owner_drop_cancels_supported_pending_rpc_dialog() {
     package.config["dialog"] = json!(true);
     package.seal(2);
     let lifecycle = RuntimeLifecycle::new();
+    let created = sessions();
     take_over_stdout();
     let capture = Capture::new();
     let (tx, rx) = mpsc::unbounded_channel();
     let mut owner = Box::pin(
         NativeHostRuntime::new(lifecycle.clone()).run(|client| async {
-            let runtime = runtime(&package, client, lifecycle.clone(), sessions()).await;
+            let runtime = runtime(&package, client, lifecycle.clone(), created.clone()).await;
             run_rpc_mode(runtime, rx).await
         }),
     );
@@ -666,6 +667,13 @@ async fn native_local_owner_drop_cancels_supported_pending_rpc_dialog() {
             }).await.expect("dialog barrier");
         } => {}
     }
+    let context = created.lock().expect("sessions")[0]
+        .extension_runner()
+        .context();
+    let ui: Arc<dyn std::any::Any + Send + Sync> =
+        context.ui().expect("bound context").expect("RPC UI");
+    drop(context);
+    let ui = ui.downcast::<RpcUiContext>().expect("actual RPC UI");
     drop(owner);
     drop(tx);
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -675,6 +683,18 @@ async fn native_local_owner_drop_cancels_supported_pending_rpc_dialog() {
     })
     .await
     .expect("dialog cleanup");
+    assert!(
+        !tokio::time::timeout(
+            Duration::from_secs(30),
+            ui.confirm("C2 closed".to_owned(), "must not open".to_owned(), None),
+        )
+        .await
+        .expect("actual UI must close, not leave its pending map alive")
+    );
+    assert!(
+        !ui.cancel_pending(),
+        "cleanup must leave no pending dialogs"
+    );
     assert!(lifecycle.cleanup_report().expect("report").cancelled > 0);
     package.assert_reaped(&lifecycle, 1);
 }

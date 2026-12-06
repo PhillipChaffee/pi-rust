@@ -144,6 +144,14 @@ pub struct RpcUiContext {
     closed_dialog_cancelled: Arc<Notify>,
 }
 
+struct RpcUiOwner(Arc<RpcUiContext>);
+
+impl Drop for RpcUiOwner {
+    fn drop(&mut self) {
+        let _ = self.0.cancel_pending();
+    }
+}
+
 impl crate::extensions::host::UiCallHandler for RpcUiContext {
     fn call(
         &self,
@@ -611,6 +619,7 @@ where
 {
     take_over_stdout();
     let ui = RpcUiContext::new();
+    let _ui_owner = RpcUiOwner(Arc::clone(&ui));
     let cancel_ui = Arc::downgrade(&ui);
     let _dialogs = runtime
         .session()
