@@ -1117,7 +1117,7 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         let (load_extensions_fn, extension_loader) = options.load_extensions_fn.map_or_else(
             || {
                 let (function, loader) =
-                    default_load_extensions_fn(options.native_extension_backend);
+                    default_load_extensions_fn(options.native_extension_backend, lifecycle.clone());
                 (function, Some(loader))
             },
             |function| (function, None),
@@ -2272,8 +2272,11 @@ fn resolve_resource_path_for(cwd: &str, p: &str) -> String {
 /// through.
 fn default_load_extensions_fn(
     backend: crate::extensions::host::spawn::NativeExtensionBackend,
+    lifecycle: crate::core::runtime_terminal::RuntimeLifecycle,
 ) -> (LoadExtensionsFn, Arc<ExtensionLoader>) {
-    let loader = Arc::new(ExtensionLoader::with_backend(backend));
+    let loader = Arc::new(ExtensionLoader::with_backend_for_lifecycle(
+        backend, lifecycle,
+    ));
     let handle = Arc::clone(&loader);
     let function: LoadExtensionsFn = Arc::new(
         move |extension_paths: Vec<String>,

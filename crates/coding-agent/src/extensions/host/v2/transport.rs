@@ -259,6 +259,12 @@ pub(crate) struct ProcessHandle {
 }
 
 impl ProcessHandle {
+    pub(crate) fn supervise(child: tokio::process::Child, grace: Duration) -> Self {
+        let control = control(grace);
+        let state = io::supervise(child, control.closing.subscribe());
+        Self { control, state }
+    }
+
     pub(crate) fn shutdown(&self) {
         self.control.shutdown();
     }
@@ -303,9 +309,7 @@ impl SupervisedStdio {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let piped_stderr = child.stderr.is_some();
-        let control = control(grace);
-        let state = io::supervise(child, control.closing.subscribe());
-        let process = ProcessHandle { control, state };
+        let process = ProcessHandle::supervise(child, grace);
         if piped_stderr {
             process.shutdown();
             return Err(TransportError::Io(

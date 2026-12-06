@@ -450,3 +450,115 @@ fn the_relay_reports_to_the_latest_bound_listener() {
     assert_eq!(*seen.lock().expect("seen"), 1);
     drop(loader);
 }
+
+#[cfg(unix)]
+fn assert_pid_reaped(pid: i32) {
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::sys::wait::{WaitPidFlag, waitpid};
+    use nix::unistd::Pid;
+
+    let raw = Pid::from_raw(pid);
+    assert_eq!(kill(raw, None), Err(Errno::ESRCH));
+    assert_eq!(waitpid(raw, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v1_lifecycle_supervision_counts_observed_reaping_and_rejects_post_stop_spawn() {
+    use crate::core::runtime_terminal::{RuntimeLifecycle, RuntimeStopReason};
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+    let cwd = root.to_string_lossy().into_owned();
+    let good_hello = root.join("good-hello.bin");
+    let bad_hello = root.join("bad-hello.bin");
+    let ready_path = root.join("ready.bin");
+    std::fs::write(&good_hello, hello(EXTENSION_PROTOCOL_VERSION)).expect("good hello");
+    std::fs::write(&bad_hello, hello(EXTENSION_PROTOCOL_VERSION + 1)).expect("bad hello");
+    std::fs::write(&ready_path, ready()).expect("ready");
+
+    let good_pid = root.join("good.pid");
+    let bad_pid = root.join("bad.pid");
+    let after_stop_marker = root.join("after-stop.started");
+    let good = write_executable(
+        root,
+        "bin/good",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\ncat '{}' '{}'\ncat > /dev/null\n",
+            good_pid.display(),
+            good_hello.display(),
+            ready_path.display(),
+        ),
+    );
+    let bad = write_executable(
+        root,
+        "bin/bad",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\ncat '{}'\ncat > /dev/null\n",
+            bad_pid.display(),
+            bad_hello.display(),
+        ),
+    );
+    let after_stop = write_executable(
+        root,
+        "bin/after-stop",
+        &format!(
+            "#!/bin/sh\nprintf x > '{}'\nexit 0\n",
+            after_stop_marker.display()
+        ),
+    );
+
+    let lifecycle = RuntimeLifecycle::new();
+    lifecycle.ensure_started().expect("coordinator starts");
+    let loader = Arc::new(ExtensionLoader::with_backend_for_lifecycle(
+        NativeExtensionBackend::V1,
+        lifecycle.clone(),
+    ));
+    assert!(loader.belongs_to(&lifecycle));
+    assert!(!loader.belongs_to(&RuntimeLifecycle::new()));
+    lifecycle.register_loader(&loader);
+
+    let outcome = loader
+        .load(
+            &[
+                good.to_string_lossy().into_owned(),
+                bad.to_string_lossy().into_owned(),
+            ],
+            &cwd,
+            None,
+        )
+        .await;
+    assert_eq!(outcome.extensions.len(), 1);
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(outcome.errors[0].error.contains("speaks wire version 2"));
+    let pids: Vec<i32> = [&good_pid, &bad_pid]
+        .into_iter()
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .expect("pid file")
+                .trim()
+                .parse()
+                .expect("pid")
+        })
+        .collect();
+
+    lifecycle.begin_forced(RuntimeStopReason::Requested);
+    let _ = lifecycle.finished().await;
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 2, "{report:?}");
+    assert_eq!(report.reap_failed, 0, "{report:?}");
+    assert_eq!(report.reaping_incomplete, 0, "{report:?}");
+    for pid in pids {
+        assert_pid_reaped(pid);
+    }
+
+    let post_stop = loader
+        .load(&[after_stop.to_string_lossy().into_owned()], &cwd, None)
+        .await;
+    assert!(post_stop.extensions.is_empty());
+    assert_eq!(post_stop.errors.len(), 1);
+    assert!(post_stop.errors[0].error.contains("stopping"));
+    assert!(!after_stop_marker.exists());
+    drop(loader);
+}

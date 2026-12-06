@@ -19,9 +19,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
+use crate::core::runtime_terminal::RuntimeLifecycle;
 use crate::extensions::api::{ExtensionRuntime, PendingProviderRegistration};
 use crate::extensions::runner::ExtensionErrorListener;
 use crate::extensions::runtime::{Extension, ExtensionError, HandlerContext};
@@ -34,6 +35,7 @@ use crate::source_info::{SyntheticSourceOptions, create_synthetic_source_info};
 
 use super::EXTENSION_PROTOCOL_VERSION;
 use super::session::{ErrorListener, HostConnectOptions, HostSession, SharedContext};
+use super::v2::transport::ProcessHandle;
 
 #[cfg(test)]
 mod tests;
@@ -159,44 +161,79 @@ impl fmt::Debug for SpawnOptions {
 
 /// One live extension child and the session over its stdio.
 struct ExtensionProcess {
-    child: Child,
+    process: ProcessHandle,
     session: ChildSession,
     providers: Vec<PendingProviderRegistration>,
-    grace: Duration,
+}
+
+struct PendingProcess(Option<ProcessHandle>);
+
+impl Drop for PendingProcess {
+    fn drop(&mut self) {
+        if let Some(process) = &self.0 {
+            process.shutdown();
+        }
+    }
+}
+
+impl Drop for ExtensionProcess {
+    fn drop(&mut self) {
+        self.process.shutdown();
+    }
+}
+
+fn spawn_supervised_child(options: &SpawnOptions) -> Result<(ChildIo, ProcessHandle), String> {
+    let mut child = Command::new(&options.connect.resolved_path)
+        .current_dir(&options.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // The child's diagnostics stream through verbatim; the wire
+        // never parses stderr.
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            format!(
+                "failed to spawn extension {}: {error}",
+                options.connect.resolved_path
+            )
+        })?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let process = ProcessHandle::supervise(child, options.shutdown_grace);
+    let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+        process.shutdown();
+        return Err("the extension child exposes no piped stdio".to_owned());
+    };
+    Ok((
+        ChildIo {
+            stdout,
+            stdin: Some(stdin),
+        },
+        process,
+    ))
 }
 
 impl ExtensionProcess {
-    async fn spawn(options: SpawnOptions) -> Result<Self, SpawnError> {
+    async fn spawn(
+        options: SpawnOptions,
+        lifecycle: Option<&RuntimeLifecycle>,
+    ) -> Result<Self, SpawnError> {
         verify_install_receipt(Path::new(&options.connect.resolved_path))?;
-        let mut child = Command::new(&options.connect.resolved_path)
-            .current_dir(&options.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // The child's diagnostics stream through verbatim; the wire
-            // never parses stderr.
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                SpawnError::new(format!(
-                    "failed to spawn extension {}: {error}",
-                    options.connect.resolved_path
-                ))
-            })?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(SpawnError::new(
-                "the extension child exposes no piped stdio",
-            ));
+        let (io, process) = if let Some(lifecycle) = lifecycle {
+            lifecycle
+                .admit_process(|| {
+                    let (io, process) = spawn_supervised_child(&options)?;
+                    Ok(((io, process.clone()), process))
+                })
+                .map_err(SpawnError::new)?
+        } else {
+            spawn_supervised_child(&options).map_err(SpawnError::new)?
         };
+        let mut guard = PendingProcess(Some(process.clone()));
         let mut session = match timeout(
             options.handshake_timeout,
-            HostSession::connect(
-                ChildIo {
-                    stdout,
-                    stdin: Some(stdin),
-                },
-                options.connect,
-            ),
+            HostSession::connect(io, options.connect),
         )
         .await
         {
@@ -210,11 +247,11 @@ impl ExtensionProcess {
             }
         };
         let providers = session.take_provider_registrations();
+        guard.0.take();
         Ok(Self {
-            child,
+            process,
             session,
             providers,
-            grace: options.shutdown_grace,
         })
     }
 
@@ -227,17 +264,20 @@ impl ExtensionProcess {
     }
 
     /// Close stdin (the child sees end of stream), wait out the grace, then
-    /// kill. Drop alone kills immediately.
-    async fn shutdown(&mut self) {
-        if timeout(self.grace, async {
-            let _ = self.session.close().await;
-            let _ = self.child.wait().await;
-        })
-        .await
-        .is_err()
-        {
-            let _ = self.child.start_kill();
-            let _ = self.child.wait().await;
+    /// kill through the independent supervisor. Drop also initiates supervised
+    /// shutdown.
+    async fn shutdown(&self) {
+        self.process.shutdown();
+        let close = self.session.close();
+        let finished = self.process.finished();
+        tokio::pin!(close);
+        tokio::pin!(finished);
+        let mut closed = false;
+        loop {
+            tokio::select! {
+                _ = &mut finished => break,
+                _ = &mut close, if !closed => closed = true,
+            }
         }
     }
 }
@@ -333,6 +373,7 @@ fn install_root(extension_path: &Path) -> Option<PathBuf> {
 /// The loader-owned session cache, one live child per resolved path.
 pub struct ExtensionLoader {
     backend: NativeExtensionBackend,
+    lifecycle: Option<RuntimeLifecycle>,
     context: SharedContext,
     listener: Arc<Mutex<RelaySlot>>,
     cache: Mutex<Cache>,
@@ -426,12 +467,12 @@ impl Default for ExtensionLoader {
 }
 
 impl ExtensionLoader {
-    pub(crate) fn belongs_to(
-        &self,
-        lifecycle: &crate::core::runtime_terminal::RuntimeLifecycle,
-    ) -> bool {
+    pub(crate) fn belongs_to(&self, lifecycle: &RuntimeLifecycle) -> bool {
         match &self.backend {
-            NativeExtensionBackend::V1 => true,
+            NativeExtensionBackend::V1 => self
+                .lifecycle
+                .as_ref()
+                .is_none_or(|attached| attached.same_runtime(lifecycle)),
             NativeExtensionBackend::InactiveV2(client) => client.belongs_to(lifecycle),
         }
     }
@@ -447,11 +488,22 @@ impl ExtensionLoader {
     pub fn with_backend(backend: NativeExtensionBackend) -> Self {
         Self {
             backend,
+            lifecycle: None,
             context: SharedContext::default(),
             listener: Arc::new(Mutex::new(RelaySlot::default())),
             cache: Mutex::new(Cache::default()),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             shutdown_grace: SHUTDOWN_GRACE,
+        }
+    }
+
+    pub(crate) fn with_backend_for_lifecycle(
+        backend: NativeExtensionBackend,
+        lifecycle: RuntimeLifecycle,
+    ) -> Self {
+        Self {
+            lifecycle: Some(lifecycle),
+            ..Self::with_backend(backend)
         }
     }
 
@@ -715,15 +767,15 @@ impl ExtensionLoader {
         );
         options.handshake_timeout = self.handshake_timeout;
         options.shutdown_grace = self.shutdown_grace;
-        ExtensionProcess::spawn(options)
+        ExtensionProcess::spawn(options, self.lifecycle.as_ref())
             .await
             .map(Box::new)
             .map(CachedProcess::V1)
     }
 
     async fn retire(&self, sessions: Vec<CachedSession>) {
-        futures_util::future::join_all(sessions.into_iter().map(|mut cached| async move {
-            match &mut cached.process {
+        futures_util::future::join_all(sessions.into_iter().map(|cached| async move {
+            match &cached.process {
                 CachedProcess::V1(process) => process.shutdown().await,
                 CachedProcess::V2 { endpoint, .. } => endpoint.retire(),
             }
