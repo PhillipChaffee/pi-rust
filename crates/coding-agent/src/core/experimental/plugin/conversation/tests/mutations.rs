@@ -11,10 +11,13 @@ fn mutation_definition() -> Result<PluginDefinition> {
                 let invalid = producer
                     .edit_and_publish(&context, |edit| {
                         edit.set(&[PathSegment::Field("temporary".into())], true)?;
-                        edit.set_length(&[PathSegment::Field("items".into())], 10)
+                        edit.set_length(&[PathSegment::Field("remove".into())], 10)
                     })
                     .await;
-                assert!(invalid.is_err());
+                assert_eq!(
+                    invalid,
+                    Err(PluginError::Codec("length runs on an array".into()))
+                );
                 assert_eq!(
                     producer.read_only().read()?,
                     json!({"items": [1, 2, 3], "remove": "old"})
@@ -25,6 +28,7 @@ fn mutation_definition() -> Result<PluginDefinition> {
                         edit.set(&[path[0].clone(), PathSegment::Index(0)], 10)?;
                         edit.splice(&path, 1, 1, vec![20, 21])?;
                         edit.set_length(&path, 3)?;
+                        edit.set_length(&path, 5)?;
                         edit.delete(&[PathSegment::Field("remove".into())])
                     })
                     .await?;
@@ -86,7 +90,7 @@ async fn encoded_compound_edits_rollback_failures_and_serialize_publications() -
             )
             .await?;
         }
-        let expected = json!({"items": [10, 20, 21], "first": true, "second": false});
+        let expected = json!({"items": [10, 20, 21, null, null], "first": true, "second": false});
         assert_eq!(from_chord(replica.value())?, expected);
         expect_value(&mut peer, run, expected).await?;
         peer.dispose(owner).await

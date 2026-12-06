@@ -68,13 +68,41 @@ fn failed_edits_do_not_enter_the_replay_log_or_change_the_shadow() -> Result<()>
         edit.splice(&[PathSegment::Field("scalar".into())], 0, 0, vec![1])
             .is_err()
     );
-    assert!(
-        edit.set_length(&[PathSegment::Field("array".into())], 2)
-            .is_err()
+    assert_eq!(
+        edit.set_length(&[PathSegment::Field("scalar".into())], 2),
+        Err(PluginError::Codec("length runs on an array".into()))
     );
     assert!(edit.set(&[], 9_007_199_254_740_992_u64).is_err());
     assert!(edit.commands.is_empty());
     assert_eq!(from_chord(edit.shadow.value())?, initial);
+    Ok(())
+}
+
+#[test]
+fn length_growth_fills_nulls_and_replays_without_holes() -> Result<()> {
+    let initial = json!({"array": [1]});
+    let path = [PathSegment::Field("array".into())];
+    let mut edit = buffer(initial.clone())?;
+    edit.set_length(&path, 3)?;
+    edit.set_length(&path, 3)?;
+    let expected = json!({"array": [1, null, null]});
+    assert_eq!(from_chord(edit.shadow.value())?, expected);
+    let mut authoritative = Tracker::new(to_chord(initial)?);
+    PreparedEdit {
+        commands: edit.commands,
+    }
+    .replay(&mut authoritative)?;
+    assert_eq!(from_chord(authoritative.value())?, expected);
+    assert_eq!(
+        from_chord(
+            &pi_chord::delta::apply_immutable(
+                Some(to_chord(json!({"array": [1]}))?),
+                &authoritative.flush(),
+            )
+            .map_err(codec)?
+        )?,
+        expected
+    );
     Ok(())
 }
 

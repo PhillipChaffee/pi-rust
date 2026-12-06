@@ -144,6 +144,12 @@ fn ownership_definition() -> Result<PluginDefinition> {
                 let callback =
                     foreign_runtime.callback(|_, ()| Box::pin(async { Ok(Data(true)) }))?;
                 assert!(callback.call((), &context).await.is_err());
+                assert_eq!(
+                    callback
+                        .call((), &foreign_runtime.background_invocation())
+                        .await?,
+                    Data(true)
+                );
                 let view = runtime.service(&requirement)?;
                 let (_, wrong_method) =
                     singleton_method::<(), Data<bool>>("fixture.ownership-host", "echo")?;
@@ -209,6 +215,12 @@ async fn encoded_cleanup_errors_are_bounded_and_all_cleanups_still_run() -> Resu
             })
         })
     });
+    let diagnostic = "cleanup failed ".repeat(400);
+    let bounded = diagnostic
+        .chars()
+        .take(MAX_CLEANUP_DIAGNOSTIC)
+        .collect::<String>();
+    let expected = bounded.clone();
     let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
         let plan = peer.prepare_one().await?;
@@ -223,8 +235,7 @@ async fn encoded_cleanup_errors_are_bounded_and_all_cleanups_still_run() -> Resu
             return Err(protocol("cleanup failures were not reported"));
         };
         assert_eq!(request, retire);
-        assert!(message.contains("cleanup failed"));
-        assert!(message.len() < 40 * 1024);
+        assert_eq!(message, expected);
         peer.next += 1;
         let dispose = Request {
             issuer: Issuer::Host,
@@ -244,7 +255,7 @@ async fn encoded_cleanup_errors_are_bounded_and_all_cleanups_still_run() -> Resu
             return Err(protocol("disposal lost the recorded cleanup failure"));
         };
         assert_eq!(request, dispose);
-        assert!(message.contains("cleanup failed"));
+        assert_eq!(message, expected);
         peer.send(Message::Close {
             generation: Generation(1),
         })
@@ -252,7 +263,12 @@ async fn encoded_cleanup_errors_are_bounded_and_all_cleanups_still_run() -> Resu
     };
     let (child, peer) = tokio::join!(child, peer);
     peer?;
-    child?;
+    assert_eq!(
+        child,
+        Err(PluginError::Remote(
+            vec![bounded; MAX_CLEANUP_ERRORS].join("; ")
+        ))
+    );
     assert_eq!(
         *order.borrow(),
         (0..40).rev().chain([40]).collect::<Vec<_>>()

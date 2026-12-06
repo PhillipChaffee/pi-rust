@@ -258,10 +258,10 @@ impl StateEdit {
         self.append(Edit::Splice(path_segments(path), start, remove, values))
     }
 
-    /// Truncates an array without introducing holes.
+    /// Resizes an array, filling added entries with null.
     ///
     /// # Errors
-    /// Rejects unsafe paths, nonarrays, and growth that would create holes.
+    /// Rejects unsafe paths, absent parents, and nonarrays.
     pub fn set_length(&mut self, path: &[PathSegment], length: usize) -> Result<()> {
         self.append(Edit::Length(path_segments(path), length))
     }

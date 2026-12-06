@@ -13,7 +13,7 @@ fn application_data_preserves_fractional_numbers_and_refuses_non_json_cbor() -> 
 }
 
 #[test]
-fn frame_limits_are_enforced_before_schema_decode_and_after_encoding() {
+fn frame_limits_are_enforced_before_schema_decode_and_during_encoding() -> Result<()> {
     let oversized = vec![0; DEFAULT_MAX_FRAME_LENGTH + 1];
     assert!(matches!(
         decode(&oversized),
@@ -22,10 +22,22 @@ fn frame_limits_are_enforced_before_schema_decode_and_after_encoding() {
     let message = Message::Fatal {
         message: "x".repeat(DEFAULT_MAX_FRAME_LENGTH),
     };
-    assert!(matches!(
+    assert_eq!(
         encode(&message),
-        Err(super::super::PluginError::Limit)
-    ));
+        Err(super::super::PluginError::Codec(format!(
+            "CBOR byte length exceeds configured limit of {DEFAULT_MAX_FRAME_LENGTH}"
+        )))
+    );
+    let message = Message::Fatal {
+        message: "x".repeat(DEFAULT_MAX_FRAME_LENGTH / 2),
+    };
+    let frames = FrameDecoder::new(FrameDecoderOptions::default())
+        .map_err(codec)?
+        .push(&encode(&message)?)
+        .map_err(codec)?;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(decode(&frames[0])?, message);
+    Ok(())
 }
 
 fn owner() -> Owner {
