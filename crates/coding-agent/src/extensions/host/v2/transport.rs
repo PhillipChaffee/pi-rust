@@ -37,6 +37,8 @@ use crate::session_manager::transfer::ManagerTransfer;
 mod io;
 mod state;
 #[cfg(test)]
+mod support;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod process {

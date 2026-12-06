@@ -7,25 +7,9 @@ use std::rc::Rc;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
-use super::super::RequestId;
+use super::support::*;
 use super::*;
 use crate::session_manager::SessionManager;
-
-struct Application {
-    begin: Box<dyn Fn(ApplicationRequest) -> LocalFuture<'static, ApplicationCompletion>>,
-}
-
-impl LocalApplication for Application {
-    fn begin(&self, request: ApplicationRequest) -> LocalFuture<'_, ApplicationCompletion> {
-        (self.begin)(request)
-    }
-}
-
-fn quiet() -> Application {
-    Application {
-        begin: Box::new(|_| Box::pin(std::future::pending())),
-    }
-}
 
 #[test]
 fn scoped_handles_do_not_inherit_the_local_applications_send_constraint() {
@@ -87,46 +71,34 @@ async fn handshake(peer: &mut DuplexStream) {
     send(peer, Frame::Ready).await;
 }
 
-fn call(value: u64) -> CallId {
-    CallId::new(value).expect("call")
+async fn started_call(peer: &mut DuplexStream) {
+    handshake(peer).await;
+    let _ = read(peer).await;
 }
-fn request(value: u64) -> RequestId {
-    RequestId::new(value).expect("request")
+
+async fn finish_call(peer: &mut DuplexStream, id: u64, value: Value) {
+    send(peer, complete(id, value)).await;
+    retired(peer, id).await;
 }
-fn generation(value: u64) -> Generation {
-    Generation::new(value).expect("generation")
-}
-fn access(value: u64, epoch: u64) -> Access {
-    Access {
-        call: call(value),
-        scope: ScopeId::Dispatch(call(value)),
-        generation: generation(epoch),
+
+fn signal_application(receive: watch::Receiver<bool>) -> Application {
+    let receive = RefCell::new(Some(receive));
+    Application {
+        begin: Box::new(move |_| {
+            let receive = receive.borrow_mut().take().expect("one signal");
+            Box::pin(async move {
+                ApplicationCompletion::Service(ServiceReply {
+                    value: json!(false),
+                    outcome: CallbackOutcome::Ok,
+                    signal: Some(receive),
+                })
+            })
+        }),
     }
 }
-fn owner(value: u64, id: u64) -> RequestKey {
-    RequestKey {
-        scope: ScopeId::Dispatch(call(value)),
-        request: request(id),
-    }
-}
-fn complete(value: u64, result: Value) -> Frame {
-    Frame::DispatchComplete {
-        call: call(value),
-        result,
-        outcome: CallbackOutcome::Ok,
-    }
-}
+
 fn manager() -> ManagerTransfer {
     ManagerTransfer::take(SessionManager::in_memory(Some("/cwd"), None, None).expect("manager"))
-}
-fn snapshot() -> ContextSnapshot {
-    ContextSnapshot {
-        cwd: "/cwd".into(),
-        model: None,
-        thinking_level: None,
-        session_id: None,
-        session_file: None,
-    }
 }
 fn failure() -> RemoteError {
     RemoteError {
@@ -163,10 +135,8 @@ async fn out_of_order_dispatch_results_and_stream_updates() {
                 },
             )
             .await;
-            send(&mut peer, complete(2, json!("second"))).await;
-            retired(&mut peer, 2).await;
-            send(&mut peer, complete(1, json!("first"))).await;
-            retired(&mut peer, 1).await;
+            finish_call(&mut peer, 2, json!("second")).await;
+            finish_call(&mut peer, 1, json!("first")).await;
         };
         let user = async {
             endpoint.ready().await.expect("ready");
@@ -234,8 +204,7 @@ async fn non_send_application_reenters_retiring_child_through_live_request_only(
         connect(&application, TransportPolicy::default());
     let work = async {
         let peer_work = async {
-            handshake(&mut peer).await;
-            let _ = read(&mut peer).await;
+            started_call(&mut peer).await;
             send(
                 &mut peer,
                 Frame::LifecycleCall {
@@ -248,23 +217,14 @@ async fn non_send_application_reenters_retiring_child_through_live_request_only(
             assert!(
                 matches!(read(&mut peer).await, Frame::Dispatch { call: id, operation: Dispatch::Event { .. }, .. } if id == call(2))
             );
-            send(&mut peer, complete(2, Value::Null)).await;
-            retired(&mut peer, 2).await;
+            finish_call(&mut peer, 2, Value::Null).await;
             assert!(
                 matches!(read(&mut peer).await, Frame::LifecycleResult { owner: key, value: LifecycleValue::Unit } if key == owner(1, 1))
             );
-            send(&mut peer, complete(1, Value::Null)).await;
-            retired(&mut peer, 1).await;
+            finish_call(&mut peer, 1, Value::Null).await;
         };
         let user = async {
-            endpoint.ready().await.expect("ready");
-            endpoint
-                .command("replace".into(), String::new())
-                .await
-                .expect("command")
-                .result()
-                .await
-                .expect("result");
+            command_result(&endpoint, "replace").await;
             assert_eq!(count.get(), 1);
         };
         tokio::join!(peer_work, user);
@@ -291,13 +251,11 @@ async fn denied_ordinary_lifecycle_request_is_exactly_correlated_and_not_dispatc
         connect(&application, TransportPolicy::default());
     driver.drive_until(async {
         tokio::join!(async {
-            handshake(&mut peer).await;
-            let _ = read(&mut peer).await;
+            started_call(&mut peer).await;
             send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(1), action: LifecycleAction::WaitForIdle }).await;
             assert!(matches!(read(&mut peer).await,
                 Frame::LifecycleError { owner: key, error } if key == owner(1, 1) && error.code == "command_context_required"));
-            send(&mut peer, complete(1, Value::Null)).await;
-            retired(&mut peer, 1).await;
+            finish_call(&mut peer, 1, Value::Null).await;
         }, async {
             endpoint.ready().await.expect("ready");
             endpoint.dispatch(Dispatch::Event { channel: "event".into(), payload: Value::Null }).await.expect("event").result().await.expect("result");
@@ -334,8 +292,7 @@ async fn setup_error_returns_manager_before_lifecycle_error() {
         connect(&application, TransportPolicy::default());
     driver.drive_until(async {
         tokio::join!(async {
-            handshake(&mut peer).await;
-            let _ = read(&mut peer).await;
+            started_call(&mut peer).await;
             send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(1), action: LifecycleAction::NewSession {
                 parent_session: None, setup: Some(RegistrationId::new(1).expect("slot")), with_session: None,
             } }).await;
@@ -343,11 +300,9 @@ async fn setup_error_returns_manager_before_lifecycle_error() {
             let Frame::SetupInvoke { address, manager } = read(&mut peer).await else { panic!("setup"); };
             send(&mut peer, Frame::SetupComplete { address, manager, outcome: CallbackOutcome::Error(failure()) }).await;
             assert!(matches!(read(&mut peer).await, Frame::LifecycleError { owner: key, .. } if key == owner(1, 1)));
-            send(&mut peer, complete(1, Value::Null)).await;
-            retired(&mut peer, 1).await;
+            finish_call(&mut peer, 1, Value::Null).await;
         }, async {
-            endpoint.ready().await.expect("ready");
-            endpoint.command("replace".into(), String::new()).await.expect("command").result().await.expect("result");
+            command_result(&endpoint, "replace").await;
         });
     }).await.expect("drive");
     assert!(returned.get());
@@ -362,7 +317,7 @@ async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_erro
                     ApplicationRequest::Lifecycle { context, .. } => {
                         let fresh = context.applied().await.expect("applied");
                         let outcome = fresh
-                            .with_session(snapshot())
+                            .with_session(snapshot("/cwd"))
                             .await
                             .expect("callback returned");
                         assert_eq!(outcome, CallbackOutcome::Error(failure()));
@@ -381,8 +336,7 @@ async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_erro
         connect(&application, TransportPolicy::default());
     driver.drive_until(async {
         tokio::join!(async {
-            handshake(&mut peer).await;
-            let _ = read(&mut peer).await;
+            started_call(&mut peer).await;
             send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(1), action: LifecycleAction::SwitchSession {
                 session_path: "/next".into(), with_session: Some(RegistrationId::new(1).expect("slot")),
             } }).await;
@@ -395,11 +349,9 @@ async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_erro
             send(&mut peer, Frame::WithSessionComplete { address, outcome: CallbackOutcome::Error(failure()) }).await;
             assert!(matches!(read(&mut peer).await, Frame::ScopeRetired { scope, reason: RetireReason::Completed } if scope == continuation.scope));
             assert!(matches!(read(&mut peer).await, Frame::LifecycleError { owner: key, .. } if key == owner(1, 1)));
-            send(&mut peer, complete(1, Value::Null)).await;
-            retired(&mut peer, 1).await;
+            finish_call(&mut peer, 1, Value::Null).await;
         }, async {
-            endpoint.ready().await.expect("ready");
-            endpoint.command("switch".into(), String::new()).await.expect("command").result().await.expect("result");
+            command_result(&endpoint, "switch").await;
         });
     }).await.expect("drive");
 }
@@ -412,8 +364,7 @@ async fn cancellation_interrupts_hung_application_without_callback_deadline() {
     let (started, receive) = oneshot::channel();
     driver.drive_until(async {
         tokio::join!(async {
-            handshake(&mut peer).await;
-            let _ = read(&mut peer).await;
+            started_call(&mut peer).await;
             send(&mut peer, Frame::ServiceCall { access: access(1, 1), request: request(1), service: Service::Context,
                 method: "get_cwd".into(), params: None }).await;
             let _ = started.send(());
@@ -432,37 +383,22 @@ async fn cancellation_interrupts_hung_application_without_callback_deadline() {
 #[tokio::test(flavor = "current_thread")]
 async fn signals_are_dropped_before_root_compaction() {
     let (signal, receive) = watch::channel(false);
-    let receive = Rc::new(RefCell::new(Some(receive)));
-    let application = Application {
-        begin: Box::new(move |_| {
-            let receive = receive.borrow_mut().take().expect("one signal");
-            Box::pin(async move {
-                ApplicationCompletion::Service(ServiceReply {
-                    value: json!(false),
-                    outcome: CallbackOutcome::Ok,
-                    signal: Some(receive),
-                })
-            })
-        }),
-    };
+    let application = signal_application(receive);
     let (Connection { endpoint, driver }, mut peer) =
         connect(&application, TransportPolicy::default());
     driver.drive_until(async {
         tokio::join!(async {
-            handshake(&mut peer).await;
-            let _ = read(&mut peer).await;
+            started_call(&mut peer).await;
             send(&mut peer, Frame::ServiceCall { access: access(1, 1), request: request(1), service: Service::Context,
                 method: "get_signal".into(), params: None }).await;
             assert!(matches!(read(&mut peer).await, Frame::ServiceComplete { .. }));
             signal.send(true).expect("signal live");
             assert!(matches!(read(&mut peer).await, Frame::Signal { access: captured, request: id, aborted: true }
                 if captured == access(1, 1) && id == request(1)));
-            send(&mut peer, complete(1, Value::Null)).await;
-            retired(&mut peer, 1).await;
+            finish_call(&mut peer, 1, Value::Null).await;
             assert_eq!(signal.receiver_count(), 0);
         }, async {
-            endpoint.ready().await.expect("ready");
-            endpoint.command("signals".into(), String::new()).await.expect("command").result().await.expect("result");
+            command_result(&endpoint, "signals").await;
         });
     }).await.expect("drive");
 }
@@ -480,8 +416,7 @@ async fn closed_roots_compact_without_resetting_call_ids() {
             handshake(&mut peer).await;
             for id in 1..=20 {
                 assert!(matches!(read(&mut peer).await, Frame::Dispatch { call: key, .. } if key == call(id)));
-                send(&mut peer, complete(id, json!(id))).await;
-                retired(&mut peer, id).await;
+                finish_call(&mut peer, id, json!(id)).await;
             }
         }, async {
             endpoint.ready().await.expect("ready");
@@ -626,19 +561,7 @@ async fn already_aborted_signals_publish_once_then_watch_changes() {
             signal.send(true).expect("abort");
             assert!(*receive.borrow_and_update());
         }
-        let receive = RefCell::new(Some(receive));
-        let application = Application {
-            begin: Box::new(move |_| {
-                let receive = receive.borrow_mut().take().expect("one signal");
-                Box::pin(async move {
-                    ApplicationCompletion::Service(ServiceReply {
-                        value: json!(false),
-                        outcome: CallbackOutcome::Ok,
-                        signal: Some(receive),
-                    })
-                })
-            }),
-        };
+        let application = signal_application(receive);
         let (Connection { endpoint, driver }, mut peer) =
             connect(&application, TransportPolicy::default());
         driver
@@ -671,8 +594,7 @@ async fn already_aborted_signals_publish_once_then_watch_changes() {
                             read(&mut peer).await,
                             Frame::Signal { aborted: false, .. }
                         ));
-                        send(&mut peer, complete(1, Value::Null)).await;
-                        retired(&mut peer, 1).await;
+                        finish_call(&mut peer, 1, Value::Null).await;
                     },
                     async {
                         endpoint
@@ -709,8 +631,7 @@ async fn forged_callback_owner_fails_closed() {
     let work = async {
         tokio::join!(
             async {
-                handshake(&mut peer).await;
-                let _ = read(&mut peer).await;
+                started_call(&mut peer).await;
                 send(
                     &mut peer,
                     Frame::LifecycleCall {
@@ -783,8 +704,7 @@ async fn one_live_chain_cannot_evade_retained_metadata_quota() {
     let work = async {
         tokio::join!(
             async {
-                handshake(&mut peer).await;
-                let _ = read(&mut peer).await;
+                started_call(&mut peer).await;
                 for id in 1..=2 {
                     send(
                         &mut peer,
@@ -840,22 +760,13 @@ async fn replay_after_compaction_is_rejected() {
     let work = async {
         tokio::join!(
             async {
-                handshake(&mut peer).await;
-                let _ = read(&mut peer).await;
-                send(&mut peer, complete(1, Value::Null)).await;
-                retired(&mut peer, 1).await;
+                started_call(&mut peer).await;
+                finish_call(&mut peer, 1, Value::Null).await;
                 send(&mut peer, complete(1, Value::Null)).await;
                 std::future::pending::<()>().await;
             },
             async {
-                endpoint.ready().await.expect("ready");
-                endpoint
-                    .command("replay".into(), String::new())
-                    .await
-                    .expect("command")
-                    .result()
-                    .await
-                    .expect("result");
+                command_result(&endpoint, "replay").await;
                 std::future::pending::<()>().await;
             }
         );
@@ -928,8 +839,7 @@ async fn completed_request_handle_cannot_dispatch_while_its_root_is_live() {
         .drive_until(async {
             tokio::join!(
                 async {
-                    handshake(&mut peer).await;
-                    let _ = read(&mut peer).await;
+                    started_call(&mut peer).await;
                     send(
                         &mut peer,
                         Frame::ServiceCall {
@@ -947,8 +857,7 @@ async fn completed_request_handle_cannot_dispatch_while_its_root_is_live() {
                     ));
                     settled.send(()).expect("settled");
                     check.await.expect("checked");
-                    send(&mut peer, complete(1, Value::Null)).await;
-                    retired(&mut peer, 1).await;
+                    finish_call(&mut peer, 1, Value::Null).await;
                 },
                 async {
                     endpoint.ready().await.expect("ready");
@@ -1072,8 +981,7 @@ async fn generation_advance_denies_fresh_old_scope_work_but_allows_recorded_sett
         connect(&application, TransportPolicy::default());
     driver.drive_until(async {
         tokio::join!(async {
-            handshake(&mut peer).await;
-            let _ = read(&mut peer).await;
+            started_call(&mut peer).await;
             send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(1), action: LifecycleAction::WaitForIdle }).await;
             send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(2), action: LifecycleAction::NewSession {
                 parent_session: None, setup: None, with_session: None,
@@ -1086,11 +994,9 @@ async fn generation_advance_denies_fresh_old_scope_work_but_allows_recorded_sett
                 if key == owner(1, 3) && error.code == "stale_context"));
             release.send(()).expect("release");
             assert!(matches!(read(&mut peer).await, Frame::LifecycleResult { owner: key, .. } if key == owner(1, 1)));
-            send(&mut peer, complete(1, Value::Null)).await;
-            retired(&mut peer, 1).await;
+            finish_call(&mut peer, 1, Value::Null).await;
         }, async {
-            endpoint.ready().await.expect("ready");
-            endpoint.command("replace".into(), String::new()).await.expect("command").result().await.expect("result");
+            command_result(&endpoint, "replace").await;
         });
     }).await.expect("drive");
 }

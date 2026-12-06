@@ -12,8 +12,8 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 
+use super::super::support::*;
 use super::super::*;
-use crate::extensions::host::v2::RequestId;
 use crate::session_manager::SessionManager;
 
 struct Peer {
@@ -93,45 +93,38 @@ impl Peer {
     fn finished(&self) -> bool {
         self.root.path().join("finished").exists()
     }
-}
 
-struct Application {
-    begin: Box<dyn Fn(ApplicationRequest) -> LocalFuture<'static, ApplicationCompletion>>,
-}
-
-impl LocalApplication for Application {
-    fn begin(&self, request: ApplicationRequest) -> LocalFuture<'_, ApplicationCompletion> {
-        (self.begin)(request)
+    fn connect<'a>(&self, application: &'a dyn LocalApplication) -> Connection<'a> {
+        Connection::host(self.spawn(), TransportPolicy::default(), application).expect("connect")
     }
 }
 
-fn quiet() -> Application {
-    Application {
-        begin: Box::new(|_| Box::pin(std::future::pending())),
-    }
+async fn run_bounded(
+    driver: Driver<'_>,
+    work: impl Future<Output = ()>,
+    seconds: u64,
+    message: &str,
+) -> Result<Closed, TransportError> {
+    let (closed, ()) = tokio::time::timeout(Duration::from_secs(seconds), async {
+        tokio::join!(driver.run(), work)
+    })
+    .await
+    .expect(message);
+    closed
 }
 
-fn call(id: u64) -> CallId {
-    CallId::new(id).expect("call")
-}
-
-fn generation(id: u64) -> Generation {
-    Generation::new(id).expect("generation")
-}
-
-fn access() -> Access {
-    Access {
-        call: call(1),
-        scope: ScopeId::Dispatch(call(1)),
-        generation: generation(1),
-    }
-}
-
-fn owner() -> RequestKey {
-    RequestKey {
-        scope: access().scope,
-        request: RequestId::new(1).expect("request"),
-    }
+async fn run_reaped(
+    driver: Driver<'_>,
+    work: impl Future<Output = ()>,
+    seconds: u64,
+    message: &str,
+) {
+    assert!(
+        run_bounded(driver, work, seconds, message)
+            .await
+            .expect("closed")
+            .reaped
+    );
 }
 
 fn dispatch(id: u64, epoch: u64, operation: Dispatch) -> Frame {
@@ -149,28 +142,14 @@ fn command(name: &str) -> Dispatch {
     }
 }
 
-fn complete(id: u64, value: Value) -> Frame {
-    Frame::DispatchComplete {
-        call: call(id),
-        result: value,
-        outcome: CallbackOutcome::Ok,
-    }
-}
-
 fn continuation_peer() -> (Peer, ContextSnapshot, Access) {
     let address = CallbackAddress {
-        owner: owner(),
+        owner: owner(1, 1),
         registration: RegistrationId::new(1).expect("registration"),
         invocation: InvocationId::new(1).expect("invocation"),
         generation: generation(2),
     };
-    let snapshot = ContextSnapshot {
-        cwd: "/replacement".into(),
-        model: None,
-        thinking_level: None,
-        session_id: None,
-        session_file: None,
-    };
+    let snapshot = snapshot("/replacement");
     let continuation = Access {
         call: call(1),
         scope: ScopeId::Continuation(address.invocation),
@@ -178,14 +157,14 @@ fn continuation_peer() -> (Peer, ContextSnapshot, Access) {
     };
     let nested_owner = RequestKey {
         scope: continuation.scope,
-        request: RequestId::new(2).expect("request"),
+        request: request(2),
     };
     let mut peer = Peer::new();
     peer.handshake();
     peer.expect(dispatch(1, 1, command("replace")));
     peer.send(Frame::LifecycleCall {
-        access: access(),
-        request: owner().request,
+        access: access(1, 1),
+        request: request(1),
         action: LifecycleAction::NewSession {
             parent_session: None,
             setup: None,
@@ -221,7 +200,7 @@ fn continuation_peer() -> (Peer, ContextSnapshot, Access) {
         reason: RetireReason::Completed,
     });
     peer.expect(Frame::LifecycleResult {
-        owner: owner(),
+        owner: owner(1, 1),
         value: LifecycleValue::Replacement { cancelled: false },
     });
     peer.send(complete(1, Value::Null));
@@ -262,24 +241,17 @@ async fn real_child_continuation_keeps_fresh_authority_after_retirement() {
             })
         }),
     };
-    let Connection { endpoint, driver } =
-        Connection::host(peer.spawn(), TransportPolicy::default(), &application).expect("connect");
+    let Connection { endpoint, driver } = peer.connect(&application);
     let work = async {
-        endpoint.ready().await.expect("ready");
-        endpoint
-            .command("replace".into(), String::new())
-            .await
-            .expect("command")
-            .result()
-            .await
-            .expect("completed chain");
+        command_result(&endpoint, "replace").await;
     };
-    let (closed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(driver.run(), work)
-    })
-    .await
-    .expect("retained native continuation must complete");
-    assert!(closed.expect("closed").reaped);
+    run_reaped(
+        driver,
+        work,
+        10,
+        "retained native continuation must complete",
+    )
+    .await;
     assert!(peer.finished());
 }
 
@@ -295,8 +267,7 @@ async fn real_child_delivers_reverse_results_to_their_own_calls() {
     peer.retired(call(1), RetireReason::Completed);
     peer.shutdown();
     let application = quiet();
-    let Connection { endpoint, driver } =
-        Connection::host(peer.spawn(), TransportPolicy::default(), &application).expect("connect");
+    let Connection { endpoint, driver } = peer.connect(&application);
     let work = async {
         endpoint.ready().await.expect("ready");
         let first = endpoint
@@ -317,12 +288,7 @@ async fn real_child_delivers_reverse_results_to_their_own_calls() {
         );
         endpoint.retire();
     };
-    let (closed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(driver.run(), work)
-    })
-    .await
-    .expect("bounded real-pipe routing");
-    assert!(closed.expect("closed").reaped);
+    run_reaped(driver, work, 10, "bounded real-pipe routing").await;
     assert!(peer.finished(), "the peer observed complete ordered frames");
 }
 
@@ -332,8 +298,8 @@ async fn retiring_real_child_handles_nested_event_while_command_awaits_host() {
     peer.handshake();
     peer.expect(dispatch(1, 1, command("replace")));
     peer.send(Frame::LifecycleCall {
-        access: access(),
-        request: owner().request,
+        access: access(1, 1),
+        request: request(1),
         action: LifecycleAction::WaitForIdle,
     });
     peer.expect(dispatch(
@@ -347,7 +313,7 @@ async fn retiring_real_child_handles_nested_event_while_command_awaits_host() {
     peer.send(complete(2, json!("nested")));
     peer.retired(call(2), RetireReason::Completed);
     peer.expect(Frame::LifecycleResult {
-        owner: owner(),
+        owner: owner(1, 1),
         value: LifecycleValue::Unit,
     });
     peer.send(complete(1, json!("outer")));
@@ -383,25 +349,18 @@ async fn retiring_real_child_handles_nested_event_while_command_awaits_host() {
             })
         }),
     };
-    let Connection { endpoint, driver } =
-        Connection::host(peer.spawn(), TransportPolicy::default(), &application).expect("connect");
+    let Connection { endpoint, driver } = peer.connect(&application);
     let work = async {
-        endpoint.ready().await.expect("ready");
-        let result = endpoint
-            .command("replace".into(), String::new())
-            .await
-            .expect("command")
-            .result()
-            .await
-            .expect("outer result");
+        let result = command_result(&endpoint, "replace").await;
         assert_eq!(result.value, json!("outer"));
     };
-    let (closed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(driver.run(), work)
-    })
-    .await
-    .expect("nested dispatch must not wait on the parent call");
-    assert!(closed.expect("closed").reaped);
+    run_reaped(
+        driver,
+        work,
+        10,
+        "nested dispatch must not wait on the parent call",
+    )
+    .await;
     assert!(nested.get());
     assert!(peer.finished());
 }
@@ -413,8 +372,8 @@ async fn shutdown_reaps_real_child_with_pending_host_work_and_ignored_term() {
     peer.expect(dispatch(1, 1, command("hang")));
     peer.steps.push(json!({"ignore_term":true}));
     peer.send(Frame::ServiceCall {
-        access: access(),
-        request: owner().request,
+        access: access(1, 1),
+        request: request(1),
         service: Service::Ui,
         method: "confirm".into(),
         params: None,
@@ -434,11 +393,7 @@ async fn shutdown_reaps_real_child_with_pending_host_work_and_ignored_term() {
     let Connection { endpoint, driver } =
         Connection::host(peer.spawn(), policy, &application).expect("connect");
     let work = async {
-        endpoint.ready().await.expect("ready");
-        let ticket = endpoint
-            .command("hang".into(), String::new())
-            .await
-            .expect("command");
+        let ticket = ready_command(&endpoint, "hang").await;
         waiting
             .wait_for(|started| *started)
             .await
@@ -446,12 +401,7 @@ async fn shutdown_reaps_real_child_with_pending_host_work_and_ignored_term() {
         endpoint.shutdown();
         assert!(matches!(ticket.result().await, Err(TransportError::Closed)));
     };
-    let (closed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(driver.run(), work)
-    })
-    .await
-    .expect("shutdown must not await the UI future");
-    assert!(closed.expect("closed").reaped);
+    run_reaped(driver, work, 5, "shutdown must not await the UI future").await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -464,27 +414,24 @@ async fn malformed_real_child_releases_pending_call_and_is_reaped() {
     peer.steps.push(json!({"send":"malformed.bin"}));
     peer.steps.push(json!({"hang":true}));
     let application = quiet();
-    let Connection { endpoint, driver } =
-        Connection::host(peer.spawn(), TransportPolicy::default(), &application).expect("connect");
+    let Connection { endpoint, driver } = peer.connect(&application);
     let work = async {
-        endpoint.ready().await.expect("ready");
-        let ticket = endpoint
-            .command("malformed".into(), String::new())
-            .await
-            .expect("command");
+        let ticket = ready_command(&endpoint, "malformed").await;
         assert!(matches!(ticket.result().await, Err(TransportError::Closed)));
     };
-    let (closed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(driver.run(), work)
-    })
-    .await
-    .expect("malformed child must not retain a pending call");
+    let closed = run_bounded(
+        driver,
+        work,
+        5,
+        "malformed child must not retain a pending call",
+    )
+    .await;
     assert!(matches!(closed, Err(TransportError::Protocol(_))));
 }
 
 fn pending_callback_peer(manager: Option<ManagerTransfer>) -> Peer {
     let address = CallbackAddress {
-        owner: owner(),
+        owner: owner(1, 1),
         registration: RegistrationId::new(1).expect("registration"),
         invocation: InvocationId::new(1).expect("invocation"),
         generation: generation(2),
@@ -494,8 +441,8 @@ fn pending_callback_peer(manager: Option<ManagerTransfer>) -> Peer {
     peer.expect(dispatch(1, 1, command("cancel")));
     let setup = manager.is_some();
     peer.send(Frame::LifecycleCall {
-        access: access(),
-        request: owner().request,
+        access: access(1, 1),
+        request: request(1),
         action: LifecycleAction::NewSession {
             parent_session: None,
             setup: setup.then_some(address.registration),
@@ -509,13 +456,7 @@ fn pending_callback_peer(manager: Option<ManagerTransfer>) -> Peer {
     peer.expect(manager.map_or_else(
         || Frame::WithSessionInvoke {
             address,
-            context: Box::new(ContextSnapshot {
-                cwd: "/callback".into(),
-                model: None,
-                thinking_level: None,
-                session_id: None,
-                session_file: None,
-            }),
+            context: Box::new(snapshot("/callback")),
         },
         |manager| Frame::SetupInvoke { address, manager },
     ));
@@ -524,7 +465,7 @@ fn pending_callback_peer(manager: Option<ManagerTransfer>) -> Peer {
         value: json!("callback owns execution"),
     });
     peer.expect(Frame::CancelScope {
-        scope: access().scope,
+        scope: access(1, 1).scope,
     });
     peer.retired(call(1), RetireReason::Cancelled);
     peer.shutdown();
@@ -551,29 +492,16 @@ async fn cancel_native_callback(setup: bool) {
                         let _ = applied.setup(manager).await;
                     }
                     None => {
-                        let _ = applied
-                            .with_session(ContextSnapshot {
-                                cwd: "/callback".into(),
-                                model: None,
-                                thinking_level: None,
-                                session_id: None,
-                                session_file: None,
-                            })
-                            .await;
+                        let _ = applied.with_session(snapshot("/callback")).await;
                     }
                 }
                 panic!("cancelled callback application must not resume");
             })
         }),
     };
-    let Connection { endpoint, driver } =
-        Connection::host(peer.spawn(), TransportPolicy::default(), &application).expect("connect");
+    let Connection { endpoint, driver } = peer.connect(&application);
     let work = async {
-        endpoint.ready().await.expect("ready");
-        let mut ticket = endpoint
-            .command("cancel".into(), String::new())
-            .await
-            .expect("command");
+        let mut ticket = ready_command(&endpoint, "cancel").await;
         assert_eq!(
             ticket.update().await,
             Some(json!("callback owns execution"))
@@ -585,12 +513,13 @@ async fn cancel_native_callback(setup: bool) {
             Err(TransportError::Cancelled)
         ));
     };
-    let (closed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(driver.run(), work)
-    })
-    .await
-    .expect("callback cancellation cannot wait for completion");
-    assert!(closed.expect("closed").reaped);
+    run_reaped(
+        driver,
+        work,
+        5,
+        "callback cancellation cannot wait for completion",
+    )
+    .await;
     assert!(peer.finished());
 }
 
