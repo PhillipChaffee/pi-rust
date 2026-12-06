@@ -99,6 +99,7 @@ async fn build_session(
     });
     let settings =
         SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
+    let lifecycle = pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new();
     let loader = DefaultResourceLoader::new(
         DefaultResourceLoaderOptions {
             cwd: root.to_owned(),
@@ -106,8 +107,10 @@ async fn build_session(
             ..DefaultResourceLoaderOptions::default()
         },
         settings,
+        lifecycle.clone(),
     );
     AgentSession::new(AgentSessionConfig {
+        lifecycle,
         agent,
         session_manager: manager,
         resource_loader: pi_coding_agent::resource_loader::shared_resource_loader(loader),
@@ -153,7 +156,8 @@ async fn bash_execution_records_a_session_entry() {
         .await
         .expect("bash");
     assert_eq!(result.output, "hi");
-    assert!(session.session_stats().total_messages >= 1);
+    assert!(session.session_stats().expect("manager").total_messages >= 1);
+    drop(session);
 }
 
 #[tokio::test]
@@ -176,7 +180,8 @@ async fn tree_navigation_moves_the_leaf_and_restores_user_text() {
         .expect("navigate");
     assert!(!outcome.cancelled);
     assert_eq!(outcome.editor_text.as_deref(), Some("first"));
-    assert!(session.leaf_id().is_none());
+    assert!(session.leaf_id().expect("manager").is_none());
+    drop(session);
 }
 
 #[tokio::test]
@@ -207,6 +212,7 @@ async fn manual_compaction_summarizes_and_rebuilds_the_context() {
         .set_stream_function(Some(scripted_stream(assistant("summary"))));
     let result = session.compact(None).await.expect("compact");
     assert_eq!(result.summary, "summary");
+    drop(session);
 }
 
 #[tokio::test]
@@ -225,6 +231,7 @@ async fn persisted_sessions_export_jsonl() {
     let written = session.export_to_jsonl(Some(&path)).expect("export");
     assert_eq!(written, path);
     assert!(std::path::Path::new(&path).exists());
+    drop(session);
 }
 
 fn tool_call_stream(path: &str) -> StreamFn {
@@ -297,6 +304,7 @@ async fn prompt_runs_a_tool_call_end_to_end() {
     assert!(labels.contains(&"tool_end"));
     assert!(labels.contains(&"settled"));
     assert!(session.last_assistant_text().is_some());
+    drop(session);
 }
 
 #[tokio::test]
@@ -328,6 +336,7 @@ async fn custom_messages_append_and_trigger_turns() {
                 AgentMessage::Custom(custom) if custom.role == "custom"
             ))
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -353,7 +362,7 @@ async fn lifecycle_reads_forks_reloads_and_exports_html() {
         ))))
         .expect("append");
     let session = build_session(root, manager).await;
-    let forks = session.user_messages_for_forking();
+    let forks = session.user_messages_for_forking().expect("manager");
     assert_eq!(forks.len(), 2);
     assert_eq!(forks[0].1, "first");
     let context = session.create_replaced_session_context();
@@ -368,6 +377,8 @@ async fn lifecycle_reads_forks_reloads_and_exports_html() {
         .expect("html");
     assert_eq!(written, html_path);
     assert!(std::path::Path::new(&html_path).exists());
-    session.reload(None).await;
+    session.reload(None).await.expect("manager");
     assert!(session.get_tool_definition("read").is_some());
+    drop(context);
+    drop(session);
 }

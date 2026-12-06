@@ -203,7 +203,7 @@ async fn tree_selector_renders_every_row_kind_and_filter_view() {
         ..HarnessOptions::default()
     })
     .await;
-    let tree = harness.frame.session_tree();
+    let tree = harness.frame.session_tree().expect("manager");
     let copied = Rc::new(RefCell::new(Vec::new()));
     let copied_for_callback = Rc::clone(&copied);
     let selector = TreeSelectorComponent::new(
@@ -232,6 +232,7 @@ async fn tree_selector_renders_every_row_kind_and_filter_view() {
     let _ = selector.children();
     selector.invalidate();
     let _ = copied.borrow();
+    drop(harness);
 }
 
 #[tokio::test]
@@ -251,10 +252,14 @@ async fn footer_renders_every_thinking_level_and_model_state() {
         pi_agent_core::types::ThinkingLevel::Xhigh,
         pi_agent_core::types::ThinkingLevel::Max,
     ] {
-        harness.frame.session().set_thinking_level(
-            level,
-            pi_coding_agent::core::agent_session::ModelMutationOptions::default(),
-        );
+        harness
+            .frame
+            .session()
+            .set_thinking_level(
+                level,
+                pi_coding_agent::core::agent_session::ModelMutationOptions::default(),
+            )
+            .expect("manager");
         footer.render(100);
     }
     footer.render(10);
@@ -262,6 +267,7 @@ async fn footer_renders_every_thinking_level_and_model_state() {
     footer.set_auto_compact_enabled(true);
     footer.set_auto_compact_enabled(false);
     footer.invalidate();
+    drop(harness);
 }
 
 #[tokio::test]
@@ -299,6 +305,7 @@ async fn default_editor_mouse_and_history_members_are_reached() {
         };
         let _ = editor.handle_mouse(&event);
     }
+    drop(harness);
 }
 
 #[tokio::test]
@@ -394,7 +401,7 @@ async fn tree_selector_renders_labels_settings_and_custom_entries() {
         ..HarnessOptions::default()
     })
     .await;
-    let mut tree = harness.frame.session_tree();
+    let mut tree = harness.frame.session_tree().expect("manager");
     if let Some(node) = tree.first_mut() {
         node.label = Some("checkpoint".to_owned());
         node.label_timestamp = Some("2026-03-28T14:32:00.000Z".to_owned());
@@ -424,6 +431,7 @@ async fn tree_selector_renders_labels_settings_and_custom_entries() {
         let _ = selector.render(40);
         let _ = selector.render(120);
     }
+    drop(harness);
 }
 
 #[tokio::test]
@@ -458,6 +466,7 @@ async fn status_spinner_hidden_and_retry_countdown_branches() {
     countdown.tick();
     let _ = retry.render_in_border(80);
     retry.dispose();
+    drop(harness);
 }
 
 #[tokio::test]
@@ -494,6 +503,7 @@ async fn extension_working_message_and_visibility_requests_touch_the_indicator()
     let clear = ui.call("setWidget", Some(serde_json::json!({ "key": "w" })));
     harness.frame.drain_ui_requests();
     let _ = clear.await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -556,6 +566,7 @@ async fn auth_prompt_and_notify_without_a_dialog_settle_immediately() {
     let theme = ui.get_theme("dark");
     harness.frame.drain_ui_requests();
     let _ = theme.await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -566,6 +577,7 @@ async fn display_optional_branches_render_without_rows() {
         .show_extension_error("/ext.ts", "no stack", None);
     assert!(harness.chat_text().contains("no stack"));
 
+    drop(harness);
     let harness = Harness::new(HarnessOptions::default()).await;
     let cwd = harness.cwd.clone();
     std::fs::create_dir_all(format!("{cwd}/.pi")).expect("project config");
@@ -588,6 +600,7 @@ async fn display_optional_branches_render_without_rows() {
         },
     );
     assert!(harness.chat_text().contains("Update Available"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -618,6 +631,8 @@ async fn run_with_an_empty_initial_message_reports_the_prompt_error() {
         }
     }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run).await;
+    drop(frame);
+    drop(harness);
 }
 
 struct BareEditor;
@@ -825,6 +840,7 @@ async fn automatic_theme_submenu_light_and_dark_selects_apply() {
     submenu.handle_input("\r");
     let _ = done.borrow();
     let _ = submenu.render(80);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -897,6 +913,7 @@ async fn custom_agent_rows_cover_default_and_missing_field_branches() {
     harness.frame.set_tools_expanded(true);
     harness.frame.set_tools_expanded(false);
     assert!(!harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -926,6 +943,7 @@ async fn assistant_diagnostics_singular_disabled_and_incomplete_branches() {
         "showCacheMissNotices".to_owned(),
         serde_json::Value::Bool(true),
     );
+    drop(harness);
     let harness = Harness::new(HarnessOptions {
         settings,
         ..HarnessOptions::default()
@@ -947,6 +965,7 @@ async fn assistant_diagnostics_singular_disabled_and_incomplete_branches() {
     }]);
     harness.frame.maybe_show_assistant_diagnostics(&message);
     assert!(harness.chat_text().contains("thinking block"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -992,6 +1011,7 @@ async fn render_entries_cover_error_no_message_and_unrendered_custom_rows() {
         .expect("custom entry"),
     );
     assert!(harness.chat_text().contains("Error"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1026,7 +1046,10 @@ async fn autocomplete_covers_scoped_models_templates_thinking_and_extension_comm
     harness
         .frame
         .apply_scoped_models(Some(vec![format!("{}/{}", model.provider.0, model.id)]));
-    let provider = harness.frame.create_base_autocomplete_provider();
+    let provider = harness
+        .frame
+        .create_base_autocomplete_provider()
+        .expect("manager");
     for line in [
         "/model faux",
         "/thinking h",
@@ -1045,6 +1068,7 @@ async fn autocomplete_covers_scoped_models_templates_thinking_and_extension_comm
             },
         );
     }
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1073,11 +1097,16 @@ async fn session_info_renders_multi_model_cost_breakdown() {
         ..HarnessOptions::default()
     })
     .await;
-    harness.frame.session().set_session_name("multi model");
+    harness
+        .frame
+        .session()
+        .set_session_name("multi model")
+        .expect("manager");
     common::interactive::submit(&harness, "/session").await;
     let text = harness.chat_text();
     assert!(text.contains("multi model"), "{text}");
     assert!(text.contains("Cost"), "{text}");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1130,6 +1159,7 @@ async fn auto_retry_and_summarization_events_drive_the_status_rows() {
         .frame
         .handle_event(AgentSessionEvent::SummarizationRetryFinished);
     assert_eq!(harness.frame.active_status_kind(), None);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1218,6 +1248,7 @@ async fn compaction_end_covers_abort_and_error_arms() {
             will_retry: false,
             error_message: None,
         });
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1290,6 +1321,7 @@ async fn tool_execution_events_build_update_and_finish_components() {
         harness.frame.chat_container().children.borrow().len() > before,
         "the first start appends one component"
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1300,7 +1332,11 @@ async fn lifecycle_events_reach_the_title_footer_and_transcript() {
     let harness = Harness::new(HarnessOptions::default()).await;
     let writes_before = harness.terminal.writes().len();
 
-    harness.frame.session().set_session_name("event session");
+    harness
+        .frame
+        .session()
+        .set_session_name("event session")
+        .expect("manager");
     harness.frame.handle_event(AgentSessionEvent::AgentStart);
     harness
         .frame
@@ -1364,6 +1400,7 @@ async fn lifecycle_events_reach_the_title_footer_and_transcript() {
             id: None,
             delta: "bash delta".to_owned(),
         });
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1402,6 +1439,7 @@ async fn compaction_progress_writes_and_escape_handler_are_installed() {
         });
     assert!(harness.terminal.writes().contains("\x1b]9;4;0\x07"));
     assert!(harness.frame.editor().on_escape().is_some());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1430,6 +1468,7 @@ async fn entry_appended_renders_a_registered_custom_row() {
             }),
         });
     assert!(harness.chat_text().contains("CUSTOM ENTRY"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1441,17 +1480,24 @@ async fn footer_session_adapter_projects_the_live_session() {
     })
     .await;
     let session = harness.frame.session();
-    session.set_session_name("footer adapter");
+    session.set_session_name("footer adapter").expect("manager");
     let source: &dyn FooterSession = session.as_ref();
     assert_eq!(source.model().expect("model").id, "faux-1");
     assert_eq!(source.thinking_level(), session.thinking_level());
-    assert_eq!(source.context_usage(), session.context_usage());
+    assert_eq!(
+        source.context_usage().expect("manager"),
+        session.context_usage().expect("manager")
+    );
     assert_eq!(source.cwd(), harness.cwd);
-    assert_eq!(source.session_name().as_deref(), Some("footer adapter"));
+    assert_eq!(
+        source.session_name().expect("manager").as_deref(),
+        Some("footer adapter")
+    );
     assert!(!source.is_using_subscription("faux"));
     let mut count = 0;
-    source.for_each_entry(&mut |_| count += 1);
+    source.for_each_entry(&mut |_| count += 1).expect("manager");
     assert!(count >= 3);
     assert!(format!("{:?}", harness.frame).contains("InteractiveMode"));
     assert!(format!("{:?}", harness.frame.footer_component()).contains("FooterComponent"));
+    drop(harness);
 }

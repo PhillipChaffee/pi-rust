@@ -59,6 +59,7 @@ async fn submit_routes_every_non_network_slash_command() {
         common::interactive::submit(&harness, line).await;
         assert!(!harness.chat_text().is_empty(), "{line}");
     }
+    drop(harness);
 }
 
 #[tokio::test]
@@ -70,6 +71,7 @@ async fn submit_runs_bash_in_both_context_modes() {
     assert!(harness.chat_text().contains("excluded"));
     common::interactive::submit(&harness, "!").await;
     common::interactive::submit(&harness, "   ").await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -94,6 +96,8 @@ async fn submit_warns_when_bash_is_already_running() {
     assert!(harness.chat_text().contains("already running"));
     session.abort_bash();
     let _ = bash.await;
+    drop(session);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -136,6 +140,9 @@ async fn follow_up_handles_empty_idle_and_streaming_states() {
         _ = prompt => {}
         () = tokio::time::sleep(Duration::from_millis(200)) => {}
     }
+    drop(follow_up);
+    drop(session);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -155,6 +162,7 @@ async fn dequeue_reports_empty_and_restores_queued_messages() {
     let text = harness.chat_text();
     assert!(text.contains("Restored 1 queued message"), "{text}");
     assert_eq!(harness.frame.editor().get_text(), "restore me");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -179,6 +187,7 @@ async fn clipboard_paste_inserts_text_and_image_paths() {
     assert!(text.contains("pi-clipboard-"), "{text}");
     assert!(text.contains(".png"), "{text}");
     drop(clipboard);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -206,6 +215,7 @@ async fn external_editor_round_trips_the_editor_text() {
     harness.frame.editor().set_text("original");
     harness.frame.handle_open_external_editor().await;
     assert_eq!(harness.frame.editor().get_text(), "edited");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -230,6 +240,7 @@ async fn escape_streaming_restores_queued_messages_and_aborts() {
     assert_eq!(harness.frame.editor().get_text(), "queued");
     release.notify_waiters();
     let _ = prompt.await;
+    drop(session);
 }
 
 #[tokio::test]
@@ -290,6 +301,7 @@ async fn escape_aborts_a_bash_run() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let _ = bash.await;
+    drop(session);
 }
 
 #[tokio::test]
@@ -306,6 +318,7 @@ async fn ctrl_c_clears_then_shuts_down_and_ctrl_d_shuts_down() {
 
     harness.frame.handle_ctrl_z();
     assert!(harness.chat_text().contains("not supported"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -343,6 +356,7 @@ async fn deferred_bash_components_move_into_the_transcript() {
     assert!(harness.chat_text().contains("deferred"));
     release.notify_waiters();
     let _ = prompt.await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -391,6 +405,7 @@ async fn copy_without_messages_reports_and_fullscreen_flashes_the_confirmation()
     harness.frame.handle_copy_command(false, false).await;
     assert!(harness.chat_text().contains("No agent messages"));
 
+    drop(harness);
     let harness = Harness::new(HarnessOptions {
         messages: common::interactive::conversation_messages(),
         ..HarnessOptions::default()
@@ -402,6 +417,7 @@ async fn copy_without_messages_reports_and_fullscreen_flashes_the_confirmation()
     let clipboard = ClipboardGuard::new(None);
     harness.frame.handle_copy_command(true, true).await;
     assert_eq!(clipboard.copied(), vec!["reply".to_owned()]);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -475,6 +491,7 @@ async fn follow_up_and_submit_queue_while_compaction_runs() {
     let _ = tokio::time::timeout(Duration::from_secs(2), compact)
         .await
         .expect("aborted compaction settles");
+    drop(session);
 }
 
 #[tokio::test]
@@ -511,6 +528,7 @@ async fn key_actions_dispatch_clipboard_follow_up_dequeue_and_exit() {
     harness.send_input("\x04");
     harness.frame.drain_commands().await;
     assert!(harness.frame.tui().is_stopped());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -530,6 +548,7 @@ async fn open_external_editor_key_reaches_the_editor_handler() {
     harness.send_input("\x07");
     harness.frame.drain_commands().await;
     assert_eq!(harness.frame.editor().get_text(), "before external");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -571,4 +590,6 @@ async fn submit_while_streaming_steers_and_clears_the_editor() {
         .expect("prompt succeeds");
     harness.frame.drain_events();
     assert!(harness.chat_text().contains("steer now"));
+    drop(session);
+    drop(harness);
 }

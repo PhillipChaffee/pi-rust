@@ -48,6 +48,7 @@ async fn allowlist_filters_extension_tools() {
     );
     assert!(!session.system_prompt().contains("- bash:"));
     assert!(!session.system_prompt().contains("- edit:"));
+    drop(session);
 }
 
 /// #2835: an empty allowlist disables every tool, extension tools included.
@@ -70,4 +71,5 @@ async fn empty_allowlist_disables_every_tool() {
     assert!(session.active_tool_names().is_empty());
     assert!(session.system_prompt().contains("Available tools:\n(none)"));
     assert!(!session.system_prompt().contains("dynamic_tool"));
+    drop(session);
 }

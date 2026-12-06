@@ -128,8 +128,10 @@ async fn resumes_after_threshold_compaction_when_only_agent_level_queued_message
 
     let resumed = session
         .run_auto_compaction(CompactionReason::Threshold, false)
-        .await;
+        .await
+        .expect("manager");
     assert!(resumed);
+    drop(session);
 }
 
 #[tokio::test]
@@ -141,8 +143,18 @@ async fn does_not_compact_repeatedly_after_overflow_recovery_was_already_attempt
     let _unsubscribe = session.subscribe(listener);
 
     let overflow = error_message("prompt is too long", now_ms());
-    assert!(!session.check_compaction(&overflow, false).await);
-    assert!(!session.check_compaction(&overflow, false).await);
+    assert!(
+        !session
+            .check_compaction(&overflow, false)
+            .await
+            .expect("manager")
+    );
+    assert!(
+        !session
+            .check_compaction(&overflow, false)
+            .await
+            .expect("manager")
+    );
 
     assert_eq!(
         events.lock().expect("lock").clone(),
@@ -154,6 +166,7 @@ async fn does_not_compact_repeatedly_after_overflow_recovery_was_already_attempt
             )
         )]
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -193,8 +206,14 @@ async fn ignores_stale_pre_compaction_assistant_usage_on_pre_prompt_checks() {
     let (starts, listener) = compaction_starts();
     let _unsubscribe = session.subscribe(listener);
 
-    assert!(!session.check_compaction(&stale, false).await);
+    assert!(
+        !session
+            .check_compaction(&stale, false)
+            .await
+            .expect("manager")
+    );
     assert!(starts.lock().expect("lock").is_empty());
+    drop(session);
 }
 
 #[tokio::test]
@@ -226,12 +245,16 @@ async fn triggers_threshold_compaction_for_error_messages_using_the_last_success
     let (starts, listener) = compaction_starts();
     let _unsubscribe = session.subscribe(listener);
 
-    session.check_compaction(&error, true).await;
+    session
+        .check_compaction(&error, true)
+        .await
+        .expect("manager");
 
     assert_eq!(
         starts.lock().expect("lock").clone(),
         vec![CompactionReason::Threshold]
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -249,9 +272,13 @@ async fn does_not_trigger_threshold_compaction_for_error_messages_when_no_prior_
     let (starts, listener) = compaction_starts();
     let _unsubscribe = session.subscribe(listener);
 
-    session.check_compaction(&error, true).await;
+    session
+        .check_compaction(&error, true)
+        .await
+        .expect("manager");
 
     assert!(starts.lock().expect("lock").is_empty());
+    drop(session);
 }
 
 #[tokio::test]
@@ -298,7 +325,11 @@ async fn does_not_trigger_threshold_compaction_for_error_messages_when_only_kept
     let (starts, listener) = compaction_starts();
     let _unsubscribe = session.subscribe(listener);
 
-    session.check_compaction(&error, true).await;
+    session
+        .check_compaction(&error, true)
+        .await
+        .expect("manager");
 
     assert!(starts.lock().expect("lock").is_empty());
+    drop(session);
 }

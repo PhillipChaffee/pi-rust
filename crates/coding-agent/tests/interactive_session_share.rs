@@ -50,8 +50,10 @@ impl FakeSession {
 }
 
 impl ShareSessionSource for FakeSession {
-    fn session_manager(&self) -> SessionManager {
-        self.manager.clone()
+    fn session_manager(
+        &self,
+    ) -> Result<SessionManager, pi_coding_agent::session_manager::ManagerAccessError> {
+        Ok(self.manager.clone())
     }
 
     fn system_prompt(&self) -> Option<String> {

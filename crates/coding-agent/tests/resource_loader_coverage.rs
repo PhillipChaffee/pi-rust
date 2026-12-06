@@ -139,10 +139,12 @@ fn debug_impls_render_the_option_and_loader_surfaces() {
     let loader =
         DefaultResourceLoader::<pi_coding_agent::settings_manager::FileSettingsStorage>::with_default_settings(
             env.options(),
+            pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
         );
     let rendered = format!("{loader:?}");
     assert!(rendered.contains("DefaultResourceLoader"));
     assert!(rendered.contains("system_prompt_set: false"));
+    drop(loader);
 }
 
 // === filesystem warning arms ===============================================
@@ -155,7 +157,11 @@ async fn unreadable_prompt_and_context_files_warn_and_fall_back() {
     let agents_md = env.write("project/AGENTS.md", "project context");
     make_unreadable(Path::new(&agents_md));
 
-    let mut loader = DefaultResourceLoader::new(env.options(), in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     // The system prompt read failure warns and falls back to the literal
@@ -168,6 +174,7 @@ async fn unreadable_prompt_and_context_files_warn_and_fall_back() {
     // The context file read failure warns and moves on: the project dir
     // contributes no context file.
     assert!(loader.get_agents_files().is_empty());
+    drop(loader);
 }
 
 // === extension seam =========================================================
@@ -224,7 +231,11 @@ async fn extension_seam_results_flow_through_preload_and_remaining_paths() {
         },
     ));
 
-    let mut loader = DefaultResourceLoader::new(options, in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader
         .reload(Some(ResourceLoaderReloadOptions {
             resolve_project_trust: Some(Box::new(|_: ExtensionLoadResult| {
@@ -276,6 +287,8 @@ async fn extension_seam_results_flow_through_preload_and_remaining_paths() {
         vec![path_a.clone(), path_b.clone(), path_c.clone()]
     );
     assert_eq!(calls[1], vec![path_c.clone()]);
+    drop(calls);
+    drop(loader);
 }
 
 #[tokio::test]
@@ -323,7 +336,11 @@ async fn package_skill_and_extension_resources_stamp_their_package_metadata() {
         },
     ));
 
-    let mut loader = DefaultResourceLoader::new(options, manager);
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        manager,
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let skills = loader.get_skills().skills;
@@ -347,6 +364,7 @@ async fn package_skill_and_extension_resources_stamp_their_package_metadata() {
     let source_info = entry.source_info.as_ref().expect("stamped");
     assert_eq!(source_info.source, package_root.to_string_lossy());
     assert_eq!(skill_md, skill.file_path);
+    drop(loader);
 }
 
 #[tokio::test]
@@ -373,7 +391,11 @@ async fn default_provenance_ladder_reads_agent_project_and_temporary_roots() {
         temp_theme.clone(),
     ];
 
-    let mut loader = DefaultResourceLoader::new(options, untrusted_in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        untrusted_in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let themes = loader.get_themes().themes;
@@ -409,6 +431,7 @@ async fn default_provenance_ladder_reads_agent_project_and_temporary_roots() {
         temp.base_dir.as_deref(),
         Some(env.root.to_string_lossy().as_ref())
     );
+    drop(loader);
 }
 
 // === overrides ==============================================================
@@ -447,7 +470,11 @@ async fn overrides_shape_the_loaded_resource_families() {
         base
     }));
 
-    let mut loader = DefaultResourceLoader::new(options, in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let prompts = loader.get_prompts().prompts;
@@ -468,6 +495,7 @@ async fn overrides_shape_the_loaded_resource_families() {
             .iter()
             .any(|file| file.path == "/synthetic/AGENTS.md")
     );
+    drop(loader);
 }
 
 // === theme read failures ====================================================
@@ -482,7 +510,11 @@ async fn unreadable_theme_directory_warns_and_answers_no_themes() {
     let mut options = env.options();
     options.additional_theme_paths = vec![dir.to_string_lossy().into_owned()];
 
-    let mut loader = DefaultResourceLoader::new(options, in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let result = loader.get_themes();
@@ -492,6 +524,7 @@ async fn unreadable_theme_directory_warns_and_answers_no_themes() {
             && d.message == "failed to read theme directory"
             && d.path.as_deref() == Some(dir.to_string_lossy().as_ref())
     }));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -505,7 +538,11 @@ async fn theme_directory_walk_reads_files_skips_subdirectories() {
     let mut options = env.options();
     options.additional_theme_paths = vec![dir.to_string_lossy().into_owned()];
 
-    let mut loader = DefaultResourceLoader::new(options, in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let themes = loader.get_themes().themes;
@@ -517,6 +554,7 @@ async fn theme_directory_walk_reads_files_skips_subdirectories() {
         themes[0].source_info.as_ref().expect("stamped").scope,
         SourceScope::Temporary
     ));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -525,7 +563,11 @@ async fn global_system_md_is_discovered_when_the_project_has_none() {
     let system_md = env.write("agent/SYSTEM.md", "global prompt");
     let _append = env.write("agent/APPEND_SYSTEM.md", "global append");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     assert_eq!(loader.get_system_prompt().as_deref(), Some("global prompt"));
@@ -539,6 +581,7 @@ async fn global_system_md_is_discovered_when_the_project_has_none() {
             .iter()
             .any(|source| source.path.ends_with("APPEND_SYSTEM.md"))
     );
+    drop(loader);
 }
 
 // === the git-metadata probe's failure paths =================================
@@ -596,7 +639,11 @@ async fn extend_resources_merge_into_the_loader_and_stamp_metadata() {
     let prompt_md = env.write("ext-prompt/p.md", "ext prompt");
     let theme_json = env.write("ext-theme/t.json", "{\"name\": \"ext-theme\"}");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let metadata = PathMetadata {
@@ -641,6 +688,7 @@ async fn extend_resources_merge_into_the_loader_and_stamp_metadata() {
         theme.source_info.as_ref().expect("stamped").source,
         "ext-package"
     );
+    drop(loader);
 }
 
 // === inline extension factories =============================================
@@ -674,7 +722,11 @@ async fn inline_extension_factories_load_commit_and_fail_satellite() {
             factory: Arc::new(|_api| Box::pin(async { Err("boom".to_string()) })),
         },
     ];
-    let mut loader = DefaultResourceLoader::new(options, in_memory_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        in_memory_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
     let result = loader.get_extensions();
 
@@ -701,4 +753,5 @@ async fn inline_extension_factories_load_commit_and_fail_satellite() {
         .find(|error| error.path == "<inline:2>")
         .expect("the bare factory failed");
     assert_eq!(error.error, "boom");
+    drop(loader);
 }

@@ -70,13 +70,30 @@ use crate::extensions::types::ToolDefinition;
 use crate::model_resolver::ScopedModel;
 use crate::model_runtime::ModelRuntime;
 use crate::resource_loader::DefaultResourceLoader;
-use crate::session_manager::SessionManager;
+use crate::session_manager::{ManagerAccessError, SessionManagerCell};
 use crate::settings_manager::SettingsManager;
 use crate::settings_manager::SettingsStorage;
 use crate::system_prompt::BuildSystemPromptOptions;
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) enum SessionOperationError {
+    ManagerAccess(ManagerAccessError),
+    Operation(String),
+}
+
+impl From<ManagerAccessError> for SessionOperationError {
+    fn from(error: ManagerAccessError) -> Self {
+        Self::ManagerAccess(error)
+    }
+}
+
+impl From<String> for SessionOperationError {
+    fn from(error: String) -> Self {
+        Self::Operation(error)
+    }
 }
 
 /// One tool-registry entry: the definition plus its provenance.
@@ -97,7 +114,8 @@ impl std::fmt::Debug for ToolDefinitionEntry {
 /// The product session, upstream's `AgentSession`.
 pub struct AgentSession<S: SettingsStorage + 'static> {
     pub(crate) agent: pi_agent_core::Agent,
-    pub(crate) session_manager: Arc<Mutex<SessionManager>>,
+    pub(crate) session_manager: Arc<SessionManagerCell>,
+    pub(crate) lifecycle: super::runtime_terminal::RuntimeLifecycle,
     pub(crate) settings_manager: Arc<Mutex<SettingsManager<S>>>,
     pub(crate) resource_loader: crate::resource_loader::ResourceLoaderHandle<S>,
     pub(crate) cwd: String,
@@ -161,6 +179,44 @@ impl<S: SettingsStorage + 'static> std::fmt::Debug for AgentSession<S> {
 }
 
 impl<S: SettingsStorage + 'static> AgentSession<S> {
+    pub(crate) fn manager_read<R>(
+        &self,
+        read: impl FnOnce(&crate::session_manager::SessionManager) -> R,
+    ) -> Result<R, ManagerAccessError> {
+        self.session_manager.with(read)
+    }
+
+    pub(crate) fn manager_update<R>(
+        &self,
+        update: impl FnOnce(&mut crate::session_manager::SessionManager) -> R,
+    ) -> Result<R, ManagerAccessError> {
+        self.session_manager.with_mut(update)
+    }
+
+    pub(crate) fn report_manager_access_failure(
+        &self,
+        operation: &'static str,
+        error: ManagerAccessError,
+    ) {
+        self.lifecycle.terminal().report(operation, error);
+        self.extension_runner()
+            .emit_error(&crate::extensions::runtime::ExtensionError {
+                extension_path: String::new(),
+                event: operation.to_owned(),
+                error: error.to_string(),
+                stack: None,
+            });
+    }
+
+    pub(crate) fn manager_error(
+        &self,
+        operation: &'static str,
+        error: ManagerAccessError,
+    ) -> String {
+        self.report_manager_access_failure(operation, error);
+        error.to_string()
+    }
+
     pub(crate) fn self_weak(&self) -> Weak<Self> {
         lock(&self.self_ref).clone()
     }
@@ -186,7 +242,6 @@ impl<S: SettingsStorage + 'static> AgentSession<S> {
     /// Read the resource loader. Absent only while a reload swaps it.
     #[expect(
         clippy::expect_used,
-        clippy::significant_drop_tightening,
         reason = "the guard is held for the closure's read; a missing loader only appears during reload"
     )]
     pub(crate) fn with_loader<R>(&self, f: impl FnOnce(&DefaultResourceLoader<S>) -> R) -> R {

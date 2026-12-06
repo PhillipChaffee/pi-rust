@@ -37,6 +37,7 @@ async fn restores_a_prompt_submitted_while_managed_tool_setup_is_running() {
 
     assert_eq!(editor_text(&harness), "early prompt");
     assert!(harness.chat_text().contains("Startup is still in progress"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -64,6 +65,7 @@ async fn queues_a_normal_prompt_submitted_before_the_input_callback_is_installed
         .collect();
     assert_eq!(texts, vec!["early prompt".to_owned()]);
     assert_eq!(editor_text(&harness), "");
+    drop(session);
 }
 
 #[tokio::test]
@@ -75,4 +77,5 @@ async fn returns_queued_startup_input_before_installing_a_new_input_callback() {
     assert_eq!(editor_text(&harness), "queued prompt");
     assert!(harness.chat_text().contains("Startup is still in progress"));
     assert!(harness.frame.session().agent().state().messages.is_empty());
+    drop(harness);
 }

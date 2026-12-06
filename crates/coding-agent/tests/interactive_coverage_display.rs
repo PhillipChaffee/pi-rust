@@ -102,6 +102,7 @@ async fn add_message_to_chat_covers_user_skill_assistant_and_tool_results() {
         .frame
         .add_message_to_chat(&tool_result("call-1"), false);
     assert!(harness.chat_text().contains("reply"));
+    drop(harness);
 }
 
 #[allow(
@@ -182,6 +183,7 @@ async fn custom_agent_messages_cover_every_branch() {
         .add_message_to_chat(&custom("unknown", serde_json::json!({})), false);
     let text = harness.chat_text();
     assert!(text.contains("branch body"), "{text}");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -236,11 +238,12 @@ async fn render_session_entries_renders_tools_results_and_custom_entries() {
         ..HarnessOptions::default()
     })
     .await;
-    let entries = harness.frame.session_entries();
+    let entries = harness.frame.session_entries().expect("manager");
     harness.frame.render_session_entries(&entries, true, true);
     let text = harness.chat_text();
     assert!(text.contains("CUSTOM ENTRY"), "{text}");
     assert!(text.contains("Compaction: 15 tokens billed"), "{text}");
+    drop(harness);
 }
 
 fn custom_entry(custom_type: &str) -> pi_coding_agent::session_manager::SessionEntry {
@@ -270,6 +273,7 @@ async fn custom_entries_render_only_with_a_renderer_and_content() {
         .frame
         .add_custom_entry_to_chat(&custom_entry("note-entry"));
     assert!(harness.chat_text().contains("CUSTOM ENTRY"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -307,6 +311,7 @@ async fn queue_rows_and_restore_cover_compaction_and_session_queues() {
         0
     );
     assert_eq!(harness.frame.clear_all_queues(), (Vec::new(), Vec::new()));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -370,6 +375,7 @@ async fn status_machine_covers_working_visibility_thinking_and_tools() {
     harness.frame.toggle_tool_output_expansion();
     harness.frame.clear_editor();
     assert!(harness.frame.editor().get_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -399,6 +405,7 @@ async fn status_helpers_build_every_kind_and_clear_selectively() {
         harness.frame.active_status_kind(),
         Some(StatusIndicatorKind::Working)
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -442,6 +449,7 @@ async fn extension_widgets_footer_and_terminal_listeners_are_wired() {
         .add_extension_terminal_input_listener(listener);
     unsubscribe();
     harness.frame.clear_extension_terminal_input_listeners();
+    drop(harness);
 }
 
 #[tokio::test]
@@ -485,6 +493,7 @@ async fn cache_miss_notices_cover_threshold_model_switch_and_idle_labels() {
     harness
         .frame
         .maybe_show_cache_miss_notice(&current(30_000, 2_000, "faux-model"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -493,6 +502,7 @@ async fn cache_miss_notice_is_silent_when_disabled() {
     let message = common::agent_session::assistant_message("current", 2_000);
     harness.frame.maybe_show_cache_miss_notice(&message);
     assert!(harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -519,6 +529,7 @@ async fn startup_notices_render_collapsed_expanded_and_once() {
         count
     );
 
+    drop(harness);
     let harness = Harness::new(HarnessOptions::default()).await;
     harness
         .frame
@@ -528,9 +539,11 @@ async fn startup_notices_render_collapsed_expanded_and_once() {
     assert!(text.contains("What's New"), "{text}");
     assert!(text.contains("Changes"), "{text}");
 
+    drop(harness);
     let harness = Harness::new(HarnessOptions::default()).await;
     harness.frame.show_startup_notices_if_needed();
     assert!(harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -566,6 +579,7 @@ async fn extension_version_and_package_notifications_render() {
         .frame
         .show_package_update_notification(&["pkg-a".to_owned(), "pkg-b".to_owned()]);
     assert!(harness.chat_text().contains("Package Updates Available"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -649,6 +663,7 @@ async fn loaded_resources_render_every_section_and_diagnostic() {
         ],
     );
     assert!(harness.resources_text().contains("[Manual]"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -665,6 +680,7 @@ async fn tool_options_and_registered_tool_definitions_read_the_session() {
     let _ = theme.code_block_indent;
     let transformers = harness.frame.markdown_transformers();
     assert!(!transformers.is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -693,6 +709,7 @@ async fn quiet_startup_hides_the_listing_but_keeps_requested_diagnostics() {
     assert!(text.contains("[Skill conflicts]"), "{text}");
     assert!(text.contains("quiet duplicate"), "{text}");
     assert!(!text.contains("[Skills]"), "{text}");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -739,6 +756,7 @@ async fn cache_miss_notice_covers_cost_idle_and_plain_labels() {
         .frame
         .maybe_show_cache_miss_notice(&current(2_000 + 30 * 60_000, "faux-1"));
     assert!(harness.chat_text().contains("Cache miss after 30m idle"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -777,6 +795,7 @@ async fn every_expandable_row_forwards_the_toggle() {
     assert!(harness.chat_text().contains("Tool output: expanded"));
     harness.frame.toggle_tool_output_expansion();
     assert!(harness.chat_text().contains("Tool output: collapsed"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -796,6 +815,7 @@ async fn custom_entry_helpers_ignore_non_custom_entries() {
     );
     harness.frame.add_custom_entry_to_chat(&message);
     assert!(harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[test]
@@ -882,4 +902,6 @@ async fn working_visibility_and_indicator_changes_apply_during_a_stream() {
         .expect("response settles")
         .expect("prompt task")
         .expect("prompt");
+    drop(session);
+    drop(harness);
 }

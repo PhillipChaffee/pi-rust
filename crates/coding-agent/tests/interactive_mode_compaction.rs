@@ -77,6 +77,7 @@ async fn uses_the_cache_miss_notice_setting_for_compaction_and_branch_summary_co
     let text = harness.chat_text();
     assert!(text.contains("Compaction: 100 tokens billed (~$0.13)"));
     assert!(text.contains("Branch summary: 100 tokens billed (~$0.13)"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -135,6 +136,7 @@ async fn renders_each_compaction_cost_after_its_summary() {
     assert!(current_summary < current_cost, "{text}");
     assert!(current_cost < previous_summary, "{text}");
     assert!(previous_summary < previous_cost, "{text}");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -199,6 +201,7 @@ async fn renders_retained_entries_and_appends_the_latest_summary_cost_at_the_bot
         harness.frame.get_all_queued_messages(),
         (Vec::new(), Vec::new())
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -228,6 +231,7 @@ async fn updates_the_working_state_when_the_same_agent_run_resumes_after_compact
     harness.frame.handle_event(AgentSessionEvent::TurnStart);
 
     assert_eq!(harness.frame.active_status_kind(), None);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -240,38 +244,41 @@ async fn preserves_steering_behavior_when_flushing_into_an_active_agent_run() {
     })
     .await;
     let session = harness.frame.session();
-    let prompt = session.prompt("first".to_owned(), None);
-    tokio::pin!(prompt);
-    tokio::select! {
-        _ = &mut prompt => panic!("the gated stream must stay open"),
-        () = tokio::time::sleep(Duration::from_millis(20)) => {}
-    }
-    assert!(session.is_streaming());
+    {
+        let prompt = session.prompt("first".to_owned(), None);
+        tokio::pin!(prompt);
+        tokio::select! {
+            _ = &mut prompt => panic!("the gated stream must stay open"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        assert!(session.is_streaming());
 
-    harness.frame.queue_compaction_message(
-        "change direction",
-        pi_coding_agent::modes::interactive::interactive_mode::QueueDelivery::Steer,
-    );
-    harness.frame.flush_compaction_queue(false);
-    tokio::select! {
-        _ = &mut prompt => {}
-        () = tokio::time::sleep(Duration::from_millis(30)) => {}
-    }
+        harness.frame.queue_compaction_message(
+            "change direction",
+            pi_coding_agent::modes::interactive::interactive_mode::QueueDelivery::Steer,
+        );
+        harness.frame.flush_compaction_queue(false);
+        tokio::select! {
+            _ = &mut prompt => {}
+            () = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
 
-    assert!(
-        session
-            .steering_messages()
-            .contains(&"change direction".to_owned())
-    );
-    assert_eq!(
-        harness.frame.get_all_queued_messages(),
-        (vec!["change direction".to_owned()], Vec::new())
-    );
-    release.notify_one();
-    tokio::select! {
-        _ = &mut prompt => {}
-        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        assert!(
+            session
+                .steering_messages()
+                .contains(&"change direction".to_owned())
+        );
+        assert_eq!(
+            harness.frame.get_all_queued_messages(),
+            (vec!["change direction".to_owned()], Vec::new())
+        );
+        release.notify_one();
+        tokio::select! {
+            _ = &mut prompt => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
     }
+    drop(session);
 }
 
 /// A stream that opens immediately and settles only when `release` notifies.

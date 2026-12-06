@@ -70,6 +70,7 @@ async fn persisted_message_order_survives_slow_message_end_handlers() {
         .expect("a tool result");
     assert!(first_tool_result > 0);
     assert_eq!(roles(&session)[first_tool_result - 1], "assistant");
+    drop(session);
 }
 
 /// #1717/#2113: `tool_call` handlers run after the assistant tool-use
@@ -95,9 +96,10 @@ async fn tool_call_handlers_see_the_settled_assistant_message() {
                         let snapshots = Arc::clone(&snapshots);
                         Box::pin(async move {
                             let session = { slot.lock().expect("lock").as_ref().cloned() };
-                            if let Some(session) = session {
-                                snapshots.lock().expect("lock").push(roles(&session));
+                            if let Some(session) = session.as_ref() {
+                                snapshots.lock().expect("lock").push(roles(session));
                             }
+                            drop(session);
                             HandlerResult::None
                         })
                     }),
@@ -128,6 +130,7 @@ async fn tool_call_handlers_see_the_settled_assistant_message() {
         snapshots.lock().expect("lock").clone(),
         vec![vec!["user".to_owned(), "assistant".to_owned()]]
     );
+    drop(session);
 }
 
 /// #3982: a `message_end` replacement can rewrite finalized usage cost.
@@ -208,4 +211,5 @@ async fn message_end_can_override_assistant_usage_cost() {
         })
         .expect("assistant message_end event");
     assert!((event_assistant.usage.cost.total - 0.123).abs() < f64::EPSILON);
+    drop(session);
 }

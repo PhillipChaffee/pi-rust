@@ -150,6 +150,7 @@ async fn preserves_operation_ui_when_choosing_summarize_while_busy() {
                 &harness.frame.editor().on_escape().expect("escape handler")
             ));
         }
+        drop(session);
     }
 }
 
@@ -193,6 +194,7 @@ async fn allows_navigation_when_compaction_finishes_while_the_dialog_is_open() {
     session.abort_compaction();
     let _ = compaction.await;
     release.notify_waiters();
+    drop(session);
 }
 
 #[tokio::test]
@@ -231,6 +233,7 @@ async fn still_aborts_an_active_response_before_navigating() {
     assert!(!harness.chat_text().contains(BUSY));
     release.notify_one();
     let _ = prompt.await;
+    drop(session);
 }
 
 #[tokio::test]
@@ -285,6 +288,7 @@ async fn rechecks_availability_after_the_response_abort_settles() {
         &escape.expect("escape handler"),
         &harness.frame.editor().on_escape().expect("escape handler")
     ));
+    drop(session);
 }
 
 /// A stream that opens immediately and settles only when `release` notifies.

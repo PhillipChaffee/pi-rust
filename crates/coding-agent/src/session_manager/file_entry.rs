@@ -145,6 +145,8 @@ impl SessionEntry {
 /// `Error` text verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionManagerError {
+    /// Installed manager ownership prevents access.
+    ManagerAccess(super::ManagerAccessError),
     /// `assertValidSessionId`'s rejection.
     InvalidSessionId,
     /// The opened file parsed but is not a pi session.
@@ -164,6 +166,7 @@ pub enum SessionManagerError {
 impl std::fmt::Display for SessionManagerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ManagerAccess(error) => write!(f, "{error}"),
             Self::InvalidSessionId => f.write_str(
                 "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character",
             ),

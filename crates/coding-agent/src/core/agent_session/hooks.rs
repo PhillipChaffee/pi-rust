@@ -36,6 +36,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                             input: context.args.clone(),
                         })
                         .await?;
+                    drop(session);
                     Some(pi_agent_core::types::BeforeToolCallResult {
                         block: Some(result.block),
                         reason: result.reason,
@@ -108,6 +109,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                             }
                         })
                         .collect::<Vec<_>>();
+                    drop(session);
                     if hook_result.is_none() && normalized == context.result.content {
                         return None;
                     }
@@ -170,6 +172,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                             state.thinking_level,
                         )
                     };
+                    drop(session);
                     Some(AgentLoopTurnUpdate {
                         context: Some(AgentContext {
                             system_prompt,
@@ -201,11 +204,16 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         {
             return context;
         }
-        self.run_auto_compaction(
-            crate::extensions::reasons::CompactionReason::Threshold,
-            false,
-        )
-        .await;
+        if let Err(error) = self
+            .run_auto_compaction(
+                crate::extensions::reasons::CompactionReason::Threshold,
+                false,
+            )
+            .await
+        {
+            self.report_manager_access_failure("compact_before_next_assistant_response", error);
+            return context;
+        }
         AgentContext {
             messages: self.agent.state().messages.clone(),
             ..context

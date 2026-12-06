@@ -24,6 +24,21 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         message: crate::extensions::reasons::CustomMessagePayload,
         options: Option<SendMessageOptions>,
     ) -> Result<(), String> {
+        self.send_custom_message_checked(message, options)
+            .await
+            .map_err(|error| match error {
+                super::SessionOperationError::ManagerAccess(error) => {
+                    self.manager_error("send_custom_message", error)
+                }
+                super::SessionOperationError::Operation(error) => error,
+            })
+    }
+
+    pub(super) async fn send_custom_message_checked(
+        &self,
+        message: crate::extensions::reasons::CustomMessagePayload,
+        options: Option<SendMessageOptions>,
+    ) -> Result<(), super::SessionOperationError> {
         let custom = super::helpers::custom_message(
             message.custom_type,
             UserContent::Blocks(message.content),
@@ -32,19 +47,19 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         );
         let options = options.unwrap_or_default();
         if options.deliver_as == Some(DeliverAs::NextTurn) {
-            lock(&self.pending_next_turn_messages).push(custom);
+            self.manager_update(|_| lock(&self.pending_next_turn_messages).push(custom))?;
         } else if self.is_streaming() && options.trigger_turn != Some(false) {
             if options.deliver_as == Some(DeliverAs::FollowUp) {
-                self.agent.follow_up(custom);
+                self.manager_update(|_| self.agent.follow_up(custom))?;
             } else {
-                self.agent.steer(custom);
+                self.manager_update(|_| self.agent.steer(custom))?;
             }
         } else if options.trigger_turn == Some(true) {
-            self.run_agent_prompt(vec![custom]).await;
+            self.run_agent_prompt(vec![custom]).await?;
         } else if self.is_streaming() {
-            lock(&self.pending_custom_messages).push(custom);
+            self.manager_update(|_| lock(&self.pending_custom_messages).push(custom))?;
         } else {
-            self.append_custom_message(custom);
+            self.append_custom_message(custom)?;
         }
         Ok(())
     }
@@ -58,9 +73,24 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         content: UserContent,
         options: Option<SendUserMessageOptions>,
     ) -> Result<(), String> {
+        self.send_user_message_checked(content, options)
+            .await
+            .map_err(|error| match error {
+                super::SessionOperationError::ManagerAccess(error) => {
+                    self.manager_error("send_user_message", error)
+                }
+                super::SessionOperationError::Operation(error) => error,
+            })
+    }
+
+    pub(super) async fn send_user_message_checked(
+        &self,
+        content: UserContent,
+        options: Option<SendUserMessageOptions>,
+    ) -> Result<(), super::SessionOperationError> {
         let (text, images) = split_user_content(content);
         let options = options.unwrap_or_default();
-        self.prompt(
+        self.prompt_checked(
             text,
             Some(PromptOptions {
                 expand_prompt_templates: Some(options.expand_prompt_templates.unwrap_or(false)),
@@ -77,36 +107,55 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         .await
     }
 
-    pub(crate) fn append_custom_message(&self, message: AgentMessage) {
-        self.agent.state().messages.push(message.clone());
-        if let AgentMessage::Custom(custom) = &message {
-            let custom_type = custom
-                .field("customType")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let display = custom
-                .field("display")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let _ = lock(&self.session_manager).append_custom_message_entry(
-                &custom_type,
-                custom_content(custom),
-                display,
-                custom.field("details").cloned(),
-            );
-        }
+    pub(crate) fn append_custom_message(
+        &self,
+        message: AgentMessage,
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        self.manager_update(|manager| {
+            self.agent.state().messages.push(message.clone());
+            if let AgentMessage::Custom(custom) = &message {
+                let custom_type = custom
+                    .field("customType")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let display = custom
+                    .field("display")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let _ = manager.append_custom_message_entry(
+                    &custom_type,
+                    custom_content(custom),
+                    display,
+                    custom.field("details").cloned(),
+                );
+            }
+        })?;
         self.emit(AgentSessionEvent::MessageStart {
             message: message.clone(),
         });
         self.emit(AgentSessionEvent::MessageEnd { message });
+        Ok(())
     }
 
-    pub(crate) fn flush_pending_custom_messages(&self) {
-        let pending: Vec<_> = lock(&self.pending_custom_messages).drain(..).collect();
-        for message in pending {
-            self.append_custom_message(message);
+    pub(crate) fn flush_pending_custom_messages(
+        &self,
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        let pending =
+            self.manager_update(|_| std::mem::take(&mut *lock(&self.pending_custom_messages)))?;
+        let mut pending = pending.into_iter();
+        while let Some(message) = pending.next() {
+            if let Err(error) = self.append_custom_message(message.clone()) {
+                let mut remainder = vec![message];
+                remainder.extend(pending);
+                let mut queued = lock(&self.pending_custom_messages);
+                remainder.append(&mut *queued);
+                *queued = remainder;
+                drop(queued);
+                return Err(error);
+            }
         }
+        Ok(())
     }
 }
 

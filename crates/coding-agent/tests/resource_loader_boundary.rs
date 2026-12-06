@@ -902,7 +902,11 @@ async fn missing_cli_paths_report_errors_per_resource_family() {
     options.no_prompt_templates = true;
     options.no_themes = true;
 
-    let mut loader = DefaultResourceLoader::new(options, env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let extensions = loader.get_extensions();
@@ -939,6 +943,7 @@ async fn missing_cli_paths_report_errors_per_resource_family() {
             && d.message == "theme path does not exist"
             && d.kind == ResourceDiagnosticKind::Warning
     }));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -953,7 +958,11 @@ async fn theme_load_failures_and_non_json_paths_warn() {
     let mut options = env.options();
     options.additional_theme_paths = vec![plain_md.to_string_lossy().into_owned()];
 
-    let mut loader = DefaultResourceLoader::new(options, env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let themes = loader.get_themes();
@@ -971,6 +980,7 @@ async fn theme_load_failures_and_non_json_paths_warn() {
                 && d.path.as_deref() == Some(plain_md.to_string_lossy().as_ref()))
     );
     assert!(themes.themes.is_empty());
+    drop(loader);
 }
 
 #[tokio::test]
@@ -979,7 +989,11 @@ async fn unnamed_themes_dedupe_as_unnamed_with_collisions() {
     env.write("agent/themes/one.json", "{}");
     env.write("project/.pi/themes/two.json", "{}");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let themes = loader.get_themes();
@@ -993,6 +1007,7 @@ async fn unnamed_themes_dedupe_as_unnamed_with_collisions() {
             .any(|d| d.kind == ResourceDiagnosticKind::Collision
                 && d.message == "name \"unnamed\" collision")
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -1001,7 +1016,11 @@ async fn duplicate_prompts_across_families_carry_the_collision_with_the_slash_pr
     env.write("agent/prompts/commit.md", "User prompt");
     env.write("project/.pi/prompts/commit.md", "Project prompt");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let prompts = loader.get_prompts();
@@ -1020,12 +1039,17 @@ async fn duplicate_prompts_across_families_carry_the_collision_with_the_slash_pr
             .loser_path
             .ends_with("agent/prompts/commit.md")
     );
+    drop(loader);
 }
 
 #[tokio::test]
 async fn the_pre_trust_flow_runs_and_reports_the_bootstrap_set() {
     let env = LoaderEnv::new();
-    let mut loader = DefaultResourceLoader::new(env.options(), env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
 
     let seen: Arc<Mutex<Option<usize>>> = Arc::new(Mutex::new(None));
     let seen_for_callback = seen.clone();
@@ -1045,6 +1069,7 @@ async fn the_pre_trust_flow_runs_and_reports_the_bootstrap_set() {
     // callback ran and the trusted reload completed.
     assert_eq!(*seen.lock().expect("lock"), Some(0));
     assert!(loader.get_extensions().extensions.is_empty());
+    drop(loader);
 }
 
 #[tokio::test]
@@ -1055,7 +1080,11 @@ async fn extend_resources_stamps_theme_metadata_from_the_extension() {
     std::fs::create_dir_all(&extra_theme_dir).expect("mkdir");
     std::fs::write(&theme_path, "{\"name\": \"extension-theme\"}").expect("write");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     loader.extend_resources(&ResourceExtensionPaths {
@@ -1085,6 +1114,7 @@ async fn extend_resources_stamps_theme_metadata_from_the_extension() {
     let source_info = theme.source_info.as_ref().expect("source info");
     assert_eq!(source_info.source, "extension:extra");
     assert_eq!(PathBuf::from(&source_info.path), theme_path);
+    drop(loader);
 }
 
 #[tokio::test]
@@ -1108,7 +1138,11 @@ async fn the_no_flags_still_load_cli_paths() {
     options.additional_prompt_template_paths =
         vec![custom_prompt_dir.to_string_lossy().into_owned()];
 
-    let mut loader = DefaultResourceLoader::new(options, env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     assert!(loader.get_skills().skills.is_empty());
@@ -1122,6 +1156,7 @@ async fn the_no_flags_still_load_cli_paths() {
             .any(|p| p.name == "auto")
     );
     assert!(loader.get_themes().themes.is_empty());
+    drop(loader);
 }
 
 #[tokio::test]
@@ -1134,7 +1169,11 @@ async fn literal_system_prompt_read_failures_fall_back_to_the_literal() {
     let mut options = env.options();
     options.system_prompt = Some(dir_prompt.to_string_lossy().into_owned());
 
-    let mut loader = DefaultResourceLoader::new(options, env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     assert_eq!(
@@ -1158,12 +1197,17 @@ async fn skills_reload_with_no_skills_still_loads_cli_paths_through_the_loader()
     options.no_skills = true;
     options.additional_skill_paths = vec![custom_skill_dir.to_string_lossy().into_owned()];
 
-    let mut loader = DefaultResourceLoader::new(options, env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let skills = loader.get_skills();
     assert_eq!(skills.skills.len(), 1);
     assert_eq!(skills.skills[0].name, "cli-skill");
+    drop(loader);
 }
 
 #[tokio::test]
@@ -1195,7 +1239,11 @@ async fn default_source_attribution_covers_agent_project_and_temporary() {
         elsewhere.to_string_lossy().into_owned(),
     ];
 
-    let mut loader = DefaultResourceLoader::new(options, env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let skills = loader.get_skills();
@@ -1236,6 +1284,7 @@ async fn default_source_attribution_covers_agent_project_and_temporary() {
         PathBuf::from(temp_skill.source_info.base_dir.as_deref().expect("base")),
         elsewhere
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -1251,7 +1300,11 @@ async fn synthetic_source_labels_read_their_inline_prefix() {
         base
     }));
 
-    let mut loader = DefaultResourceLoader::new(options, env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     let skills = loader.get_skills();
@@ -1263,6 +1316,7 @@ async fn synthetic_source_labels_read_their_inline_prefix() {
     };
     assert_eq!(skill.source_info.source, "inline");
     assert!(matches!(skill.source_info.scope, SourceScope::Temporary));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -1275,7 +1329,11 @@ async fn no_flags_keep_the_loader_initialized_empty() {
     options.no_extensions = true;
     options.no_context_files = true;
 
-    let mut loader = DefaultResourceLoader::new(options, env.file_manager());
+    let mut loader = DefaultResourceLoader::new(
+        options,
+        env.file_manager(),
+        pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     loader.reload(None).await;
 
     assert!(loader.get_skills().skills.is_empty());
@@ -1285,6 +1343,7 @@ async fn no_flags_keep_the_loader_initialized_empty() {
     assert!(loader.get_agents_files().is_empty());
     assert!(loader.get_system_prompt().is_none());
     assert!(loader.get_append_system_prompt().is_empty());
+    drop(loader);
 }
 
 // === prompt-template loader boundaries ======================================

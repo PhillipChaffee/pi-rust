@@ -84,6 +84,10 @@ impl HostCallError {
         Self::new("stale", message)
     }
 
+    fn runtime_error(message: String) -> Self {
+        Self::new("runtime_error", message)
+    }
+
     /// The `invalid_params` failure for a malformed method argument.
     pub(super) fn invalid_params(message: impl Into<String>) -> Self {
         Self::new("invalid_params", message)
@@ -121,6 +125,7 @@ pub(super) fn call_context(
     params: Option<&Value>,
     signal_id: &mut dyn FnMut(&AbortSignal) -> u64,
 ) -> Result<Value, HostCallError> {
+    context.assert_active().map_err(HostCallError::stale)?;
     match method {
         "cwd" => context.cwd().map(Value::from).map_err(HostCallError::stale),
         "mode" => context
@@ -150,7 +155,7 @@ pub(super) fn call_context(
             .map_err(HostCallError::stale),
         "get_context_usage" => context
             .get_context_usage()
-            .map_err(HostCallError::stale)
+            .map_err(HostCallError::runtime_error)
             .map(|usage| {
                 usage.map_or(Value::Null, |usage| {
                     json!({
@@ -174,7 +179,7 @@ pub(super) fn call_context(
             context
                 .compact(instructions)
                 .map(|()| Value::Null)
-                .map_err(HostCallError::stale)
+                .map_err(HostCallError::runtime_error)
         }
         "abort" => context
             .abort()

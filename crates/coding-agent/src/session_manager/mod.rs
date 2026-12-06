@@ -30,6 +30,7 @@ pub mod file_entry;
 pub mod lifecycle;
 pub mod manager;
 pub mod migrate;
+mod ownership;
 pub mod parse;
 mod setup;
 pub mod transfer;
@@ -51,6 +52,8 @@ pub use entries::{
 pub use file_entry::{FileEntry, ReadSessionHeaderError, SessionManagerError};
 pub use manager::SessionManager;
 pub use migrate::{get_latest_compaction_entry, migrate_session_entries, parse_session_entries};
+pub use ownership::ManagerAccessError;
+pub(crate) use ownership::{SessionManagerCell, SessionManagerLease};
 pub use parse::{load_entries_from_file, read_session_header};
 pub use setup::SetupSessionManager;
 pub use tree::SessionTreeNode;

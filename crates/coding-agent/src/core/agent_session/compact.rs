@@ -26,7 +26,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     ) -> Result<crate::compaction::CompactionResult, String> {
         self.abort().await;
         let token = CancellationToken::new();
-        *lock(&self.compaction_abort) = Some(token.clone());
+        self.manager_read(|_| {
+            *lock(&self.compaction_abort) = Some(token.clone());
+        })
+        .map_err(|error| self.manager_error("compact", error))?;
         self.emit(AgentSessionEvent::CompactionStart {
             reason: CompactionReason::Manual,
         });
@@ -48,7 +51,9 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             }
             Ok(None) => Err(
                 if matches!(
-                    self.branch_entries().last(),
+                    self.branch_entries()
+                        .map_err(|error| self.manager_error("compact", error))?
+                        .last(),
                     Some(SessionEntry::Compaction(_))
                 ) {
                     "Already compacted".to_owned()
@@ -56,7 +61,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     "Nothing to compact (session too small)".to_owned()
                 },
             ),
-            Err(error) => {
+            Err(super::SessionOperationError::ManagerAccess(error)) => {
+                Err(self.manager_error("compact", error))
+            }
+            Err(super::SessionOperationError::Operation(error)) => {
                 let aborted = error == "Compaction cancelled";
                 self.emit(AgentSessionEvent::CompactionEnd {
                     reason: CompactionReason::Manual,
@@ -70,15 +78,15 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         }
     }
 
-    pub(crate) async fn compact_once(
+    pub(super) async fn compact_once(
         &self,
         reason: CompactionReason,
         custom_instructions: Option<String>,
         token: &CancellationToken,
         will_retry: bool,
-    ) -> Result<Option<crate::compaction::CompactionResult>, String> {
+    ) -> Result<Option<crate::compaction::CompactionResult>, super::SessionOperationError> {
         let Some(model) = self.model() else {
-            return Err(crate::auth_guidance::format_no_model_selected_message());
+            return Err(crate::auth_guidance::format_no_model_selected_message().into());
         };
         let settings =
             lock(&self.settings_manager).get_compaction_settings(Some(&model_key(&model)))?;
@@ -86,11 +94,11 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             .request_auth(&model, reason != CompactionReason::Overflow)
             .await
         else {
-            return Err(crate::auth_guidance::format_no_api_key_found_message(
-                &model.provider.0,
-            ));
+            return Err(
+                crate::auth_guidance::format_no_api_key_found_message(&model.provider.0).into(),
+            );
         };
-        let branches = self.branch_entries();
+        let branches = self.branch_entries()?;
         let Some(preparation) = crate::compaction::prepare_compaction(&branches, settings) else {
             return Ok(None);
         };
@@ -112,7 +120,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 .await
             {
                 if cancel {
-                    return Err("Compaction cancelled".to_owned());
+                    return Err("Compaction cancelled".to_owned().into());
                 }
                 if compaction.is_some() {
                     extension_compaction = compaction;
@@ -134,10 +142,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             .await?
         };
         if token.is_cancelled() {
-            return Err("Compaction cancelled".to_owned());
+            return Err("Compaction cancelled".to_owned().into());
         }
         self.persist_compaction(&result, from_extension, reason, will_retry)
-            .await;
+            .await?;
         Ok(Some(result))
     }
 
@@ -176,30 +184,32 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         from_extension: bool,
         reason: CompactionReason,
         will_retry: bool,
-    ) {
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
         let tokens_before = i64::try_from(result.tokens_before).unwrap_or(i64::MAX);
-        let _ = lock(&self.session_manager).append_compaction(
-            &result.summary,
-            &result.first_kept_entry_id,
-            tokens_before,
-            result.details.clone(),
-            Some(from_extension),
-            Some(result.usage),
-        );
-        let context = lock(&self.session_manager).build_session_context();
-        self.agent.set_messages(&context.messages);
-        let saved = lock(&self.session_manager)
-            .get_branch(None)
-            .into_iter()
-            .rev()
-            .find_map(|entry| match entry {
-                FileEntry::Entry(SessionEntry::Compaction(compaction))
-                    if compaction.summary == result.summary =>
-                {
-                    Some(compaction.clone())
-                }
-                _ => None,
-            });
+        let saved = self.manager_update(|manager| {
+            let _ = manager.append_compaction(
+                &result.summary,
+                &result.first_kept_entry_id,
+                tokens_before,
+                result.details.clone(),
+                Some(from_extension),
+                Some(result.usage),
+            );
+            let context = manager.build_session_context();
+            self.agent.set_messages(&context.messages);
+            manager
+                .get_branch(None)
+                .into_iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    FileEntry::Entry(SessionEntry::Compaction(compaction))
+                        if compaction.summary == result.summary =>
+                    {
+                        Some(compaction.clone())
+                    }
+                    _ => None,
+                })
+        })?;
         if let Some(entry) = saved {
             self.extension_runner()
                 .emit(ExtensionEvent::SessionCompact {
@@ -210,5 +220,6 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 })
                 .await;
         }
+        Ok(())
     }
 }

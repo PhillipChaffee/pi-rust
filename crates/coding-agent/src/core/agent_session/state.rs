@@ -79,6 +79,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         lock(&self.event_listeners).clear();
         lock(&self.extension_command_context_factory).take();
         lock(&self.extension_command_context_actions).take();
+        self.lifecycle.prune_completed();
     }
 
     pub(crate) async fn handle_agent_event(&self, event: AgentEvent) {
@@ -86,20 +87,30 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             && let Some(text) = user_text(message)
             && !text.is_empty()
         {
-            let steering_index = lock(&self.steering_messages)
-                .iter()
-                .position(|item| item == &text);
-            if let Some(index) = steering_index {
-                lock(&self.steering_messages).remove(index);
-                self.emit_queue_update();
-            } else {
-                let follow_up_index = lock(&self.follow_up_messages)
+            let changed = self.manager_read(|_| {
+                let steering_index = lock(&self.steering_messages)
                     .iter()
                     .position(|item| item == &text);
-                if let Some(index) = follow_up_index {
-                    lock(&self.follow_up_messages).remove(index);
-                    self.emit_queue_update();
-                }
+                steering_index.map_or_else(
+                    || {
+                        let follow_up_index = lock(&self.follow_up_messages)
+                            .iter()
+                            .position(|item| item == &text);
+                        follow_up_index.is_some_and(|index| {
+                            lock(&self.follow_up_messages).remove(index);
+                            true
+                        })
+                    },
+                    |index| {
+                        lock(&self.steering_messages).remove(index);
+                        true
+                    },
+                )
+            });
+            match changed {
+                Ok(true) => self.emit_queue_update(),
+                Ok(false) => {}
+                Err(error) => self.report_manager_access_failure("message_start_queue", error),
             }
         }
 
@@ -115,32 +126,56 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
 
         if let AgentEvent::MessageEnd { message } = &event {
             let message = replacement.as_ref().unwrap_or(message);
-            self.persist_message(message);
+            if let Err(error) = self.persist_message(message) {
+                self.report_manager_access_failure("persist_message", error);
+                return;
+            }
             if let AgentMessage::Standard(Message::Assistant(assistant)) = message {
-                *lock(&self.last_assistant_message) = Some(assistant.clone());
-                if assistant.stop_reason != pi_ai::types::StopReason::Error
-                    && assistant.stop_reason != pi_ai::types::StopReason::Length
-                {
-                    self.overflow_recovery_attempted
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                }
-                let attempt = self
-                    .retry_attempt
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                if assistant.stop_reason != pi_ai::types::StopReason::Error && attempt > 0 {
-                    self.emit(AgentSessionEvent::AutoRetryEnd {
-                        success: true,
-                        attempt,
-                        final_error: None,
-                    });
-                    self.retry_attempt
-                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                let retry_end = self.manager_read(|_| {
+                    *lock(&self.last_assistant_message) = Some(assistant.clone());
+                    if assistant.stop_reason != pi_ai::types::StopReason::Error
+                        && assistant.stop_reason != pi_ai::types::StopReason::Length
+                    {
+                        self.overflow_recovery_attempted
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let attempt = self
+                        .retry_attempt
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if assistant.stop_reason != pi_ai::types::StopReason::Error && attempt > 0 {
+                        Some(AgentSessionEvent::AutoRetryEnd {
+                            success: true,
+                            attempt,
+                            final_error: None,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                match retry_end {
+                    Ok(Some(event)) => {
+                        self.emit(event);
+                        if let Err(error) = self.manager_read(|_| {
+                            self.retry_attempt
+                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                        }) {
+                            self.report_manager_access_failure("message_end_retry", error);
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.report_manager_access_failure("message_end_bookkeeping", error);
+                        return;
+                    }
                 }
             }
         }
 
-        if matches!(event, AgentEvent::TurnEnd { .. }) {
-            self.flush_pending_custom_messages();
+        if matches!(event, AgentEvent::TurnEnd { .. })
+            && let Err(error) = self.flush_pending_custom_messages()
+        {
+            self.report_manager_access_failure("flush_pending_custom_messages", error);
         }
     }
 
@@ -206,8 +241,11 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         }
     }
 
-    fn persist_message(&self, message: &AgentMessage) {
-        match message {
+    fn persist_message(
+        &self,
+        message: &AgentMessage,
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        self.manager_update(|manager| match message {
             AgentMessage::Custom(custom) if custom.role == "custom" => {
                 let custom_type = custom
                     .field("customType")
@@ -218,7 +256,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     .field("display")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
-                let _ = lock(&self.session_manager).append_custom_message_entry(
+                let _ = manager.append_custom_message_entry(
                     &custom_type,
                     custom_content(custom),
                     display,
@@ -226,10 +264,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 );
             }
             AgentMessage::Standard(_) => {
-                let _ = lock(&self.session_manager).append_message(message.clone());
+                let _ = manager.append_message(message.clone());
             }
             AgentMessage::Custom(_) => {}
-        }
+        })
     }
 
     pub(crate) fn will_retry_after_agent_end(&self, messages: &[AgentMessage]) -> bool {

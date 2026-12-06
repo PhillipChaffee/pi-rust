@@ -14,8 +14,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::core::agent_session::{AgentSession, NavigateTreeOptions as CoreNavigateTreeOptions};
 use crate::core::agent_session_runtime::{
-    AgentSessionRuntime, ForkOptions as CoreForkOptions, ForkOutcome, NewSessionRequest,
-    NewSessionSetup, SwitchOutcome, SwitchSessionOptions as CoreSwitchSessionOptions,
+    AgentSessionRuntime, AgentSessionRuntimeError, ForkOptions as CoreForkOptions, ForkOutcome,
+    NewSessionRequest, NewSessionSetup, SwitchOutcome,
+    SwitchSessionOptions as CoreSwitchSessionOptions,
+};
+use crate::core::runtime_terminal::{RuntimeLifecycle, RuntimeStopReason};
+use crate::extensions::lifecycle::{
+    NativeLifecycleRoute, NativeNewSessionRequest, NewSessionInvocation,
 };
 use crate::extensions::reasons::ForkPosition as CoreForkPosition;
 use crate::extensions::runner::{
@@ -62,18 +67,27 @@ pub type RebindCallback<S> = Arc<
     dyn Fn(
             &Arc<AgentSession<S>>,
             &SessionCommandHandle<S>,
+            Option<NativeLifecycleRoute>,
         ) -> BoxedFuture<'static, Result<(), String>>
         + Send
         + Sync,
 >;
 
-type ReplacementReply<T> = oneshot::Sender<Result<(T, Option<ReplacedSessionContext>), String>>;
+type ReplacementReply<T> =
+    oneshot::Sender<Result<(T, Option<ReplacedSessionContext>), AgentSessionRuntimeError>>;
+
+enum ControllerNewSession {
+    Inline {
+        parent_session: Option<String>,
+        setup: Option<SetupSessionFn>,
+    },
+    Native(NativeNewSessionRequest),
+}
 
 enum ControllerCommand<S: SettingsStorageKind> {
     NewSession {
         origin: Option<AssertActiveFn>,
-        parent_session: Option<String>,
-        setup: Option<SetupSessionFn>,
+        invocation: ControllerNewSession,
         reply: ReplacementReply<SwitchOutcome>,
     },
     Fork {
@@ -106,6 +120,7 @@ enum ControllerCommand<S: SettingsStorageKind> {
 
 /// Cloneable handle to the single-owner lifecycle controller.
 pub struct SessionCommandHandle<S: SettingsStorageKind> {
+    owner: Option<Arc<OwnerGuard>>,
     tx: mpsc::UnboundedSender<ControllerCommand<S>>,
     state: watch::Receiver<RuntimeSessionState<S>>,
     terminal: Arc<tokio::sync::Notify>,
@@ -115,6 +130,7 @@ pub struct SessionCommandHandle<S: SettingsStorageKind> {
 impl<S: SettingsStorageKind> Clone for SessionCommandHandle<S> {
     fn clone(&self) -> Self {
         Self {
+            owner: self.owner.clone(),
             tx: self.tx.clone(),
             state: self.state.clone(),
             terminal: Arc::clone(&self.terminal),
@@ -134,28 +150,39 @@ impl<S: SettingsStorageKind> std::fmt::Debug for SessionCommandHandle<S> {
 impl<S: SettingsStorageKind> SessionCommandHandle<S> {
     /// Transfer `runtime` ownership to a dedicated controller task and return
     /// a cloneable handle.
-    #[must_use]
-    pub fn spawn(mut runtime: AgentSessionRuntime<S>, on_rebind: RebindCallback<S>) -> Self {
+    /// # Errors
+    /// Returns an error if the cleanup coordinator cannot start or is stopping.
+    pub fn spawn(
+        mut runtime: AgentSessionRuntime<S>,
+        on_rebind: RebindCallback<S>,
+    ) -> Result<Self, String> {
+        runtime.session().lifecycle.ensure_started()?;
         let initial = Arc::clone(runtime.session());
-        let (state_tx, state_rx) = watch::channel(RuntimeSessionState::Ready(initial));
+        let (state_tx, state_rx) = watch::channel(RuntimeSessionState::Replacing);
+        if !runtime.session().lifecycle.publish_if_running(|| {
+            state_tx.send_replace(RuntimeSessionState::Ready(initial));
+        }) {
+            return Err("Session runtime is stopping".to_owned());
+        }
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (terminated_tx, terminated_rx) = watch::channel(false);
         let handle = Self {
+            owner: Some(Arc::new(OwnerGuard(runtime.session().lifecycle.clone()))),
             tx: cmd_tx,
             state: state_rx,
             terminal: Arc::new(tokio::sync::Notify::new()),
             terminated: terminated_rx,
         };
         let rebind_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let rebind_handle = handle.clone();
+        let rebind_handle = handle.internal_clone();
         let rebind_error_slot = Arc::clone(&rebind_error);
-        runtime.set_rebind_session(Some(Arc::new(move |session| {
+        runtime.set_rebind_session(Some(Arc::new(move |session, route| {
             let on_rebind = Arc::clone(&on_rebind);
             let handle = rebind_handle.clone();
             let error_slot = Arc::clone(&rebind_error_slot);
             let session = Arc::clone(session);
             Box::pin(async move {
-                if let Err(error) = on_rebind(&session, &handle).await {
+                if let Err(error) = on_rebind(&session, &handle, route).await {
                     *error_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
                 }
             })
@@ -168,7 +195,7 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
             Arc::clone(&handle.terminal),
             terminated_tx,
         ));
-        handle
+        Ok(handle)
     }
 
     /// Return the currently active session, waiting if a replacement or reload
@@ -181,7 +208,12 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         loop {
             let state = rx.borrow_and_update().clone();
             match state {
-                RuntimeSessionState::Ready(session) => return Ok(session),
+                RuntimeSessionState::Ready(session) => {
+                    if session.lifecycle.is_stopping() {
+                        return Err("Session runtime is closed".to_owned());
+                    }
+                    return Ok(session);
+                }
                 RuntimeSessionState::Closed => {
                     return Err("Session runtime is closed".to_owned());
                 }
@@ -197,7 +229,13 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
     /// Snapshot the current published state without waiting.
     #[must_use]
     pub fn state_snapshot(&self) -> RuntimeSessionState<S> {
-        self.state.borrow().clone()
+        let state = self.state.borrow().clone();
+        match state {
+            RuntimeSessionState::Ready(session) if session.lifecycle.is_stopping() => {
+                RuntimeSessionState::Closed
+            }
+            state => state,
+        }
     }
 
     /// Build a per-runner [`CommandContextActionsFactory`] binding all six
@@ -208,7 +246,7 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         &self,
         session: &Arc<AgentSession<S>>,
     ) -> CommandContextActionsFactory {
-        let handle = self.clone();
+        let handle = self.internal_clone();
         // Hold a weak session ref so the factory stored back on the session
         // cannot form a strong self-cycle that retains replaced loaders/children.
         let captured_session = Arc::downgrade(session);
@@ -235,11 +273,13 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
                         Ok(())
                     })
                 }),
-                new_session: Arc::new(move |options: NewSessionOptions| {
+                new_session: Arc::new(move |invocation| {
                     let handle = new_handle.clone();
                     let origin = Arc::clone(&new_origin);
                     Box::pin(async move {
-                        let outcome = handle.new_session_from(Some(origin), options).await?;
+                        let outcome = handle
+                            .new_session_invocation(Some(origin), invocation)
+                            .await?;
                         Ok(SessionReplaceOutcome {
                             cancelled: outcome.cancelled,
                         })
@@ -374,21 +414,44 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         origin: Option<AssertActiveFn>,
         options: NewSessionOptions,
     ) -> Result<SwitchOutcome, String> {
-        let NewSessionOptions {
-            parent_session,
-            setup,
-            with_session,
-        } = options;
+        self.new_session_invocation(origin, NewSessionInvocation::Inline(options))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn new_session_invocation(
+        &self,
+        origin: Option<AssertActiveFn>,
+        invocation: NewSessionInvocation,
+    ) -> Result<SwitchOutcome, AgentSessionRuntimeError> {
+        let (invocation, with_session) = match invocation {
+            NewSessionInvocation::Inline(options) => {
+                let NewSessionOptions {
+                    parent_session,
+                    setup,
+                    with_session,
+                } = options;
+                (
+                    ControllerNewSession::Inline {
+                        parent_session,
+                        setup,
+                    },
+                    with_session,
+                )
+            }
+            NewSessionInvocation::Native(request) => (ControllerNewSession::Native(request), None),
+        };
         let (outcome, replaced_ctx) = self
-            .send_owner_request(|reply| ControllerCommand::NewSession {
+            .send_replacement_request(|reply| ControllerCommand::NewSession {
                 origin,
-                parent_session,
-                setup,
+                invocation,
                 reply,
             })
             .await?;
         if let (Some(with_session), Some(ctx)) = (with_session, replaced_ctx) {
-            with_session(ctx).await?;
+            with_session(ctx)
+                .await
+                .map_err(AgentSessionRuntimeError::Message)?;
         }
         Ok(outcome)
     }
@@ -401,13 +464,14 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         with_session: Option<WithSessionFn>,
     ) -> Result<ForkOutcome, String> {
         let (outcome, replaced_ctx) = self
-            .send_owner_request(|reply| ControllerCommand::Fork {
+            .send_replacement_request(|reply| ControllerCommand::Fork {
                 origin,
                 entry_id,
                 position,
                 reply,
             })
-            .await?;
+            .await
+            .map_err(|error| error.to_string())?;
         if let (Some(with_session), Some(ctx)) = (with_session, replaced_ctx) {
             with_session(ctx).await?;
         }
@@ -422,12 +486,13 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
     ) -> Result<SwitchOutcome, String> {
         let SwitchSessionOptions { with_session } = options;
         let (outcome, replaced_ctx) = self
-            .send_owner_request(|reply| ControllerCommand::SwitchSession {
+            .send_replacement_request(|reply| ControllerCommand::SwitchSession {
                 origin,
                 session_path,
                 reply,
             })
-            .await?;
+            .await
+            .map_err(|error| error.to_string())?;
         if let (Some(with_session), Some(ctx)) = (with_session, replaced_ctx) {
             with_session(ctx).await?;
         }
@@ -462,6 +527,25 @@ impl<S: SettingsStorageKind> SessionCommandHandle<S> {
         self.tx.send(build(reply_tx)).map_err(closed_error)?;
         reply_rx.await.map_err(closed_error)?
     }
+
+    async fn send_replacement_request<T>(
+        &self,
+        build: impl FnOnce(ReplacementReply<T>) -> ControllerCommand<S>,
+    ) -> Result<(T, Option<ReplacedSessionContext>), AgentSessionRuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(build(reply_tx))
+            .map_err(|error| AgentSessionRuntimeError::Message(closed_error(error)))?;
+        reply_rx
+            .await
+            .map_err(|error| AgentSessionRuntimeError::Message(closed_error(error)))?
+    }
+
+    fn internal_clone(&self) -> Self {
+        let mut handle = self.clone();
+        handle.owner = None;
+        handle
+    }
 }
 
 fn closed_error<E>(_: E) -> String {
@@ -490,42 +574,93 @@ fn take_rebind_error(slot: &Mutex<Option<String>>) -> Option<String> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-fn settle_replacement<S: SettingsStorageKind, T>(
+async fn settle_replacement<S: SettingsStorageKind, T>(
     runtime_slot: &mut Option<AgentSessionRuntime<S>>,
     state_tx: &watch::Sender<RuntimeSessionState<S>>,
     rebind_error: &Mutex<Option<String>>,
-    result: Result<(T, bool), String>,
-) -> Result<(T, Option<ReplacedSessionContext>), String> {
-    let Some(runtime) = runtime_slot.as_ref() else {
+    result: Result<(T, bool), AgentSessionRuntimeError>,
+) -> Result<(T, Option<ReplacedSessionContext>), AgentSessionRuntimeError> {
+    let Some(runtime) = runtime_slot.as_mut() else {
         let _ = state_tx.send(RuntimeSessionState::Closed);
-        return Err("Session runtime is closed".to_owned());
+        return Err(AgentSessionRuntimeError::Message(
+            "Session runtime is closed".to_owned(),
+        ));
     };
+    if let Err(AgentSessionRuntimeError::ManagerAccess(error)) = &result {
+        runtime
+            .session()
+            .report_manager_access_failure("session replacement", *error);
+    }
+    if matches!(
+        &result,
+        Err(AgentSessionRuntimeError::ManagerAccess(
+            crate::session_manager::ManagerAccessError::OwnershipInterrupted
+        ))
+    ) || runtime.session().lifecycle.is_stopping()
+    {
+        state_tx.send_replace(RuntimeSessionState::Closed);
+        let reason = runtime
+            .session()
+            .lifecycle
+            .stop_reason()
+            .unwrap_or(RuntimeStopReason::ManagerOwnershipInterrupted);
+        runtime.force_shutdown(reason).await;
+        return Err(terminal_error(reason));
+    }
     match result {
         Ok((outcome, true)) => {
-            let _ = state_tx.send(RuntimeSessionState::Ready(Arc::clone(runtime.session())));
+            publish_ready(runtime, state_tx).await?;
             Ok((outcome, None))
         }
         Ok((outcome, false)) => {
             if let Some(error) = take_rebind_error(rebind_error) {
-                runtime.session().dispose();
-                *runtime_slot = None;
+                runtime.force_shutdown(RuntimeStopReason::Requested).await;
                 let _ = state_tx.send(RuntimeSessionState::Closed);
-                return Err(error);
+                return Err(AgentSessionRuntimeError::Message(error));
             }
             let ctx = runtime.session().create_replaced_session_context();
-            let _ = state_tx.send(RuntimeSessionState::Ready(Arc::clone(runtime.session())));
+            publish_ready(runtime, state_tx).await?;
             Ok((outcome, Some(ctx)))
         }
         Err(error) => {
             if runtime.session().is_disposed() {
-                *runtime_slot = None;
+                runtime.force_shutdown(RuntimeStopReason::Requested).await;
                 let _ = state_tx.send(RuntimeSessionState::Closed);
             } else {
-                let _ = state_tx.send(RuntimeSessionState::Ready(Arc::clone(runtime.session())));
+                publish_ready(runtime, state_tx).await?;
             }
             Err(error)
         }
     }
+}
+
+fn terminal_error(reason: RuntimeStopReason) -> AgentSessionRuntimeError {
+    if reason == RuntimeStopReason::ManagerOwnershipInterrupted {
+        AgentSessionRuntimeError::ManagerAccess(
+            crate::session_manager::ManagerAccessError::OwnershipInterrupted,
+        )
+    } else {
+        AgentSessionRuntimeError::Message("Session runtime is closed".to_owned())
+    }
+}
+
+async fn publish_ready<S: SettingsStorageKind>(
+    runtime: &AgentSessionRuntime<S>,
+    state_tx: &watch::Sender<RuntimeSessionState<S>>,
+) -> Result<(), AgentSessionRuntimeError> {
+    if runtime.session().lifecycle.publish_if_running(|| {
+        state_tx.send_replace(RuntimeSessionState::Ready(Arc::clone(runtime.session())));
+    }) {
+        return Ok(());
+    }
+    state_tx.send_replace(RuntimeSessionState::Closed);
+    let reason = runtime
+        .session()
+        .lifecycle
+        .stop_reason()
+        .unwrap_or(RuntimeStopReason::Requested);
+    runtime.force_shutdown(reason).await;
+    Err(terminal_error(reason))
 }
 
 async fn run_owner_loop<S: SettingsStorageKind>(
@@ -536,25 +671,37 @@ async fn run_owner_loop<S: SettingsStorageKind>(
     terminal: Arc<tokio::sync::Notify>,
     terminated: watch::Sender<bool>,
 ) {
+    let lifecycle = runtime.session().lifecycle.clone();
+    let _guard = OwnerGuard(lifecycle.clone());
+    let mut notices = lifecycle.terminal().subscribe();
     let mut runtime_slot = Some(runtime);
     tokio::select! {
         () = terminal.notified() => {}
+        () = async {
+            loop {
+                if matches!(*notices.borrow_and_update(), crate::core::runtime_terminal::RuntimeNoticeState::Stopping(_)) {
+                    break;
+                }
+                if notices.changed().await.is_err() { break; }
+            }
+        } => {}
         () = drive_owner_loop(&mut runtime_slot, cmd_rx, &state_tx, &rebind_error) => {}
     }
-    let _ = state_tx.send(RuntimeSessionState::Replacing);
-    if let Some(mut runtime) = runtime_slot.take() {
-        let session = Arc::clone(runtime.session());
-        let loader = session.with_resource_loader(
-            crate::resource_loader::DefaultResourceLoader::default_native_extension_loader,
-        );
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), runtime.dispose()).await;
-        session.dispose();
-        if let Some(loader) = loader {
-            loader.invalidate().await;
-        }
+    state_tx.send_replace(RuntimeSessionState::Closed);
+    if let Some(runtime) = runtime_slot.as_mut() {
+        runtime.force_shutdown(RuntimeStopReason::Requested).await;
     }
+    drop(runtime_slot);
     let _ = state_tx.send(RuntimeSessionState::Closed);
     let _ = terminated.send(true);
+}
+
+struct OwnerGuard(RuntimeLifecycle);
+
+impl Drop for OwnerGuard {
+    fn drop(&mut self) {
+        self.0.begin_forced(RuntimeStopReason::OuterOwnerDropped);
+    }
 }
 
 #[expect(
@@ -568,44 +715,64 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
     rebind_error: &Arc<Mutex<Option<String>>>,
 ) {
     while let Some(command) = cmd_rx.recv().await {
+        if runtime_slot
+            .as_ref()
+            .is_none_or(|runtime| runtime.session().lifecycle.is_stopping())
+        {
+            break;
+        }
         match command {
             ControllerCommand::NewSession {
                 origin,
-                parent_session,
-                setup,
+                invocation,
                 reply,
             } => {
                 if let Err(stale) = check_origin(origin.as_ref()) {
-                    let _ = reply.send(Err(stale));
+                    let _ = reply.send(Err(AgentSessionRuntimeError::Message(stale)));
                     continue;
                 }
                 if runtime_slot.is_none() {
-                    let _ = reply.send(Err("Session runtime is closed".to_owned()));
+                    let _ = reply.send(Err(AgentSessionRuntimeError::Message(
+                        "Session runtime is closed".to_owned(),
+                    )));
                     continue;
                 }
                 let _ = state_tx.send(RuntimeSessionState::Replacing);
                 clear_rebind_error(rebind_error);
-                let core_setup: Option<NewSessionSetup> = setup.map(|setup| {
-                    let boxed: NewSessionSetup = Box::new(move |manager| setup(manager));
-                    boxed
-                });
                 let result = if let Some(runtime) = runtime_slot.as_mut() {
-                    runtime
-                        .new_session(NewSessionRequest {
+                    match invocation {
+                        ControllerNewSession::Inline {
                             parent_session,
-                            setup: core_setup,
-                            with_session: None,
-                        })
-                        .await
-                        .map(|outcome| {
-                            let cancelled = outcome.cancelled;
-                            (outcome, cancelled)
-                        })
-                        .map_err(|error| error.to_string())
+                            setup,
+                        } => {
+                            let core_setup: Option<NewSessionSetup> = setup.map(|setup| {
+                                let boxed: NewSessionSetup =
+                                    Box::new(move |manager| setup(manager));
+                                boxed
+                            });
+                            runtime
+                                .new_session(NewSessionRequest {
+                                    parent_session,
+                                    setup: core_setup,
+                                    with_session: None,
+                                })
+                                .await
+                        }
+                        ControllerNewSession::Native(request) => {
+                            runtime.new_session_native(request).await
+                        }
+                    }
+                    .map(|outcome| {
+                        let cancelled = outcome.cancelled;
+                        (outcome, cancelled)
+                    })
                 } else {
-                    Err("Session runtime is closed".to_owned())
+                    Err(AgentSessionRuntimeError::Message(
+                        "Session runtime is closed".to_owned(),
+                    ))
                 };
-                let settled = settle_replacement(runtime_slot, state_tx, rebind_error, result);
+                let settled =
+                    settle_replacement(runtime_slot, state_tx, rebind_error, result).await;
                 let _ = reply.send(settled);
             }
             ControllerCommand::Fork {
@@ -615,11 +782,13 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                 reply,
             } => {
                 if let Err(stale) = check_origin(origin.as_ref()) {
-                    let _ = reply.send(Err(stale));
+                    let _ = reply.send(Err(AgentSessionRuntimeError::Message(stale)));
                     continue;
                 }
                 if runtime_slot.is_none() {
-                    let _ = reply.send(Err("Session runtime is closed".to_owned()));
+                    let _ = reply.send(Err(AgentSessionRuntimeError::Message(
+                        "Session runtime is closed".to_owned(),
+                    )));
                     continue;
                 }
                 let _ = state_tx.send(RuntimeSessionState::Replacing);
@@ -638,11 +807,13 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                             let cancelled = outcome.cancelled;
                             (outcome, cancelled)
                         })
-                        .map_err(|error| error.to_string())
                 } else {
-                    Err("Session runtime is closed".to_owned())
+                    Err(AgentSessionRuntimeError::Message(
+                        "Session runtime is closed".to_owned(),
+                    ))
                 };
-                let settled = settle_replacement(runtime_slot, state_tx, rebind_error, result);
+                let settled =
+                    settle_replacement(runtime_slot, state_tx, rebind_error, result).await;
                 let _ = reply.send(settled);
             }
             ControllerCommand::SwitchSession {
@@ -651,11 +822,13 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                 reply,
             } => {
                 if let Err(stale) = check_origin(origin.as_ref()) {
-                    let _ = reply.send(Err(stale));
+                    let _ = reply.send(Err(AgentSessionRuntimeError::Message(stale)));
                     continue;
                 }
                 if runtime_slot.is_none() {
-                    let _ = reply.send(Err("Session runtime is closed".to_owned()));
+                    let _ = reply.send(Err(AgentSessionRuntimeError::Message(
+                        "Session runtime is closed".to_owned(),
+                    )));
                     continue;
                 }
                 let _ = state_tx.send(RuntimeSessionState::Replacing);
@@ -675,11 +848,13 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                             let cancelled = outcome.cancelled;
                             (outcome, cancelled)
                         })
-                        .map_err(|error| error.to_string())
                 } else {
-                    Err("Session runtime is closed".to_owned())
+                    Err(AgentSessionRuntimeError::Message(
+                        "Session runtime is closed".to_owned(),
+                    ))
                 };
-                let settled = settle_replacement(runtime_slot, state_tx, rebind_error, result);
+                let settled =
+                    settle_replacement(runtime_slot, state_tx, rebind_error, result).await;
                 let _ = reply.send(settled);
             }
             ControllerCommand::NavigateTree {
@@ -718,12 +893,19 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                     let _ = reply.send(Err(stale));
                     continue;
                 }
-                if let Some(runtime) = runtime_slot.as_ref() {
+                if let Some(runtime) = runtime_slot.as_mut() {
                     let _ = state_tx.send(RuntimeSessionState::Replacing);
-                    runtime.session().reload(None).await;
-                    let _ =
-                        state_tx.send(RuntimeSessionState::Ready(Arc::clone(runtime.session())));
-                    let _ = reply.send(Ok(()));
+                    let outcome = runtime.session().reload(None).await;
+                    if let Err(error) = &outcome {
+                        runtime
+                            .session()
+                            .report_manager_access_failure("reload", *error);
+                    }
+                    let outcome = match publish_ready(runtime, state_tx).await {
+                        Ok(()) => outcome.map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let _ = reply.send(outcome);
                 } else {
                     let _ = reply.send(Err("Session runtime is closed".to_owned()));
                 }
@@ -737,6 +919,7 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                     ) {
                         loader.invalidate().await;
                     }
+                    runtime.force_shutdown(RuntimeStopReason::Requested).await;
                 }
                 runtime_slot.take();
                 let _ = state_tx.send(RuntimeSessionState::Closed);

@@ -103,11 +103,12 @@ impl ActionLog {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push((custom_type, data));
+                    Ok(())
                 }
             }),
-            set_session_name: Arc::new(|_| {}),
-            get_session_name: Arc::new(|| None),
-            set_label: Arc::new(|_, _| {}),
+            set_session_name: Arc::new(|_| Ok(())),
+            get_session_name: Arc::new(|| Ok(None)),
+            set_label: Arc::new(|_, _| Ok(())),
             get_active_tools: Arc::new({
                 let log = Arc::clone(self);
                 move || {
@@ -129,11 +130,12 @@ impl ActionLog {
             refresh_tools: Arc::new(|| {}),
             get_commands: Arc::new(Vec::new),
             set_model: Arc::new(|_model| {
-                let future: BoxedFuture<'static, bool> = Box::pin(async { true });
+                let future: BoxedFuture<'static, Result<bool, String>> =
+                    Box::pin(async { Ok(true) });
                 future
             }),
             get_thinking_level: Arc::new(|| pi_agent_core::types::ThinkingLevel::Off),
-            set_thinking_level: Arc::new(|_| {}),
+            set_thinking_level: Arc::new(|_| Ok(())),
         }
     }
 }

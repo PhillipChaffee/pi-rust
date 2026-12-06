@@ -44,6 +44,8 @@ pub mod assets {
 /// Why an export failed; the message texts are upstream's throws verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportError {
+    /// Installed manager ownership prevents export.
+    ManagerAccess(crate::session_manager::ManagerAccessError),
     /// The upstream `Error` message.
     Message(String),
     /// A filesystem operation failed.
@@ -55,6 +57,7 @@ pub enum ExportError {
 impl std::fmt::Display for ExportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ManagerAccess(error) => write!(f, "{error}"),
             Self::Message(message) | Self::Io(message) | Self::Session(message) => {
                 f.write_str(message)
             }

@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use pi_ai::types::BoxedFuture;
 
-use super::lock;
 use crate::core::slash_commands::SlashCommandInfo;
 use crate::core::slash_commands::SlashCommandSource;
 use crate::extensions::runner::ExtensionActions;
@@ -30,17 +29,20 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         let weak_model = weak.clone();
         let weak_thinking = weak.clone();
         let weak_set_thinking = weak.clone();
+        let weak_message = weak.clone();
+        drop(weak);
         ExtensionActions {
             send_message: Arc::new(move |message, options| {
-                if let Some(session) = weak.upgrade() {
+                if let Some(session) = weak_message.upgrade() {
                     let runner = session.extension_runner();
                     tokio::spawn(async move {
-                        if let Err(error) = session.send_custom_message(message, options).await {
-                            runner.emit_error(&extension_error(
-                                "<runtime>",
-                                "send_message",
-                                &error,
-                            ));
+                        match session.send_custom_message_checked(message, options).await {
+                            Ok(()) => {}
+                            Err(super::SessionOperationError::ManagerAccess(error)) => {
+                                session.report_manager_access_failure("send_message", error);
+                            }
+                            Err(super::SessionOperationError::Operation(error)) => runner
+                                .emit_error(&extension_error("<runtime>", "send_message", &error)),
                         }
                     });
                 }
@@ -49,43 +51,54 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 if let Some(session) = weak_user.upgrade() {
                     let runner = session.extension_runner();
                     tokio::spawn(async move {
-                        if let Err(error) = session.send_user_message(content, options).await {
-                            runner.emit_error(&extension_error(
-                                "<runtime>",
-                                "send_user_message",
-                                &error,
-                            ));
+                        match session.send_user_message_checked(content, options).await {
+                            Ok(()) => {}
+                            Err(super::SessionOperationError::ManagerAccess(error)) => {
+                                session.report_manager_access_failure("send_user_message", error);
+                            }
+                            Err(super::SessionOperationError::Operation(error)) => runner
+                                .emit_error(&extension_error(
+                                    "<runtime>",
+                                    "send_user_message",
+                                    &error,
+                                )),
                         }
                     });
                 }
             }),
             append_entry: Arc::new(move |custom_type, data| {
-                if let Some(session) = weak_append.upgrade() {
-                    let entry_id = lock(&session.session_manager)
-                        .append_custom_entry(&custom_type, data)
-                        .ok();
-                    let entry = entry_id
-                        .and_then(|id| lock(&session.session_manager).get_entry(&id).cloned());
-                    if let Some(crate::session_manager::FileEntry::Entry(entry)) = entry {
-                        session.emit(super::types::AgentSessionEvent::EntryAppended { entry });
-                    }
+                let session = weak_append.upgrade().ok_or("the session is gone")?;
+                let entry = session
+                    .manager_update(|manager| {
+                        let entry_id = manager.append_custom_entry(&custom_type, data).ok();
+                        entry_id.and_then(|id| manager.get_entry(&id).cloned())
+                    })
+                    .map_err(|error| session.manager_error("append_entry", error))?;
+                if let Some(crate::session_manager::FileEntry::Entry(entry)) = entry {
+                    session.emit(super::types::AgentSessionEvent::EntryAppended { entry });
                 }
+                drop(session);
+                Ok(())
             }),
             set_session_name: Arc::new(move |name| {
-                if let Some(session) = weak_name.upgrade() {
-                    session.set_session_name(&name);
-                }
+                let session = weak_name.upgrade().ok_or("the session is gone")?;
+                session
+                    .set_session_name(&name)
+                    .map_err(|error| session.manager_error("set_session_name", error))
             }),
             get_session_name: Arc::new(move || {
-                weak_read_name
-                    .upgrade()
-                    .and_then(|session| session.session_name())
+                let session = weak_read_name.upgrade().ok_or("the session is gone")?;
+                session
+                    .session_name()
+                    .map_err(|error| session.manager_error("get_session_name", error))
             }),
             set_label: Arc::new(move |entry_id, label| {
-                if let Some(session) = weak_label.upgrade() {
-                    let _ = lock(&session.session_manager)
-                        .append_label_change(&entry_id, label.as_deref());
-                }
+                let session = weak_label.upgrade().ok_or("the session is gone")?;
+                session
+                    .manager_update(|manager| {
+                        let _ = manager.append_label_change(&entry_id, label.as_deref());
+                    })
+                    .map_err(|error| session.manager_error("set_label", error))
             }),
             get_active_tools: Arc::new(move || {
                 weak_active
@@ -114,20 +127,21 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             }),
             set_model: Arc::new(move |model| {
                 let weak = weak_model.clone();
-                let future: BoxedFuture<'static, bool> = Box::pin(async move {
-                    let Some(session) = weak.upgrade() else {
-                        return false;
-                    };
-                    if !session.model_runtime.has_configured_auth(&model.provider.0) {
-                        return false;
-                    }
-                    session
-                        .set_model(
+                let future: BoxedFuture<'static, Result<bool, String>> = Box::pin(async move {
+                    let session = weak.upgrade().ok_or("the session is gone")?;
+                    match session
+                        .set_model_checked(
                             model,
                             crate::core::agent_session::ModelMutationOptions::default(),
                         )
                         .await
-                        .is_ok()
+                    {
+                        Ok(()) => Ok(true),
+                        Err(super::SessionOperationError::Operation(_)) => Ok(false),
+                        Err(super::SessionOperationError::ManagerAccess(error)) => {
+                            Err(session.manager_error("set_model", error))
+                        }
+                    }
                 });
                 future
             }),
@@ -139,12 +153,13 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     })
             }),
             set_thinking_level: Arc::new(move |level| {
-                if let Some(session) = weak_set_thinking.upgrade() {
-                    session.set_thinking_level(
+                let session = weak_set_thinking.upgrade().ok_or("the session is gone")?;
+                session
+                    .set_thinking_level(
                         level,
                         crate::core::agent_session::ModelMutationOptions::default(),
-                    );
-                }
+                    )
+                    .map_err(|error| session.manager_error("set_thinking_level", error))
             }),
         }
     }
@@ -200,7 +215,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     /// provider half.
     pub(crate) fn provider_actions(&self) -> crate::extensions::runner::ProviderActions {
         let weak = self.self_weak();
-        let weak_unregister = weak.clone();
+        let weak_unregister = self.self_weak();
         crate::extensions::runner::ProviderActions {
             register_provider: Arc::new(move |name, config| {
                 let Some(session) = weak.upgrade() else {

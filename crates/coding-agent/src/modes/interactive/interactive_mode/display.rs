@@ -192,6 +192,15 @@ fn error_line(message: &str) -> Rc<dyn Component> {
 }
 
 impl<S: SettingsStorageKind> InteractiveMode<S> {
+    pub(crate) fn show_manager_access_failure(
+        &self,
+        operation: &'static str,
+        error: crate::session_manager::ManagerAccessError,
+    ) {
+        self.session()
+            .report_manager_access_failure(operation, error);
+        self.show_error(&error.to_string());
+    }
     /// The assistant-row options every live and replayed row shares.
     pub fn assistant_options(&self) -> AssistantMessageOptions {
         AssistantMessageOptions {
@@ -633,26 +642,28 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Render the initial session context, upstream's `renderInitialMessages`.
     pub fn render_initial_messages(&self) {
-        let entries: Vec<FileEntry> = {
-            let session = self.session();
-            let manager = crate::core::agent_session::lock(&session.session_manager);
-            manager
+        let snapshot = self.session().manager_read(|manager| {
+            let entries: Vec<FileEntry> = manager
                 .build_context_entries()
                 .into_iter()
                 .cloned()
-                .collect()
-        };
-        self.render_session_entries(&entries, true, true);
-        self.render_project_trust_warning_if_needed();
-        let compaction_count = {
-            let session = self.session();
-            let manager = crate::core::agent_session::lock(&session.session_manager);
-            manager
+                .collect();
+            let count = manager
                 .entries()
                 .iter()
                 .filter(|entry| matches!(entry, FileEntry::Entry(SessionEntry::Compaction(_))))
-                .count()
+                .count();
+            (entries, count)
+        });
+        let (entries, compaction_count) = match snapshot {
+            Ok(value) => value,
+            Err(error) => {
+                self.show_manager_access_failure("render_initial_messages", error);
+                return;
+            }
         };
+        self.render_session_entries(&entries, true, true);
+        self.render_project_trust_warning_if_needed();
         if compaction_count > 0 {
             let times = if compaction_count == 1 {
                 "1 time".to_owned()
@@ -664,10 +675,16 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     }
 
     fn render_project_trust_warning_if_needed(&self) {
-        let session = self.session();
-        let cwd = crate::core::agent_session::lock(&session.session_manager)
-            .cwd()
-            .to_owned();
+        let result = self
+            .session()
+            .manager_read(|manager| manager.cwd().to_owned());
+        let cwd = match result {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                self.show_manager_access_failure("trust_warning", error);
+                return;
+            }
+        };
         let trusted = self
             .settings()
             .lock()
@@ -831,9 +848,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
         if !show {
             return;
         }
-        let entries: Vec<SessionEntry> = {
-            let session = self.session();
-            let manager = crate::core::agent_session::lock(&session.session_manager);
+        let snapshot = self.session().manager_read(|manager| {
             manager
                 .entries()
                 .into_iter()
@@ -842,12 +857,17 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                     _ => None,
                 })
                 .collect()
+        });
+        let entries: Vec<SessionEntry> = match snapshot {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.show_manager_access_failure("cache_miss_notice", error);
+                return;
+            }
         };
-        if let Some(miss) = detect_cache_miss(
-            &entries,
-            message,
-            &RuntimePrices(self.session().model_runtime().clone()),
-        ) {
+        let prices = RuntimePrices(self.session().model_runtime().clone());
+        let miss = detect_cache_miss(&entries, message, &prices);
+        if let Some(miss) = miss {
             self.add_cache_miss_notice(&miss);
         }
     }
@@ -882,20 +902,22 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     }
 
     /// The session statistics line, upstream's `/session` body.
-    pub(crate) fn session_info_markdown(&self) -> String {
-        let stats: SessionStats = self.session().session_stats();
-        let session = self.session();
-        let manager = crate::core::agent_session::lock(&session.session_manager);
-        let name = manager.get_session_name();
-        let entries: Vec<SessionEntry> = manager
-            .entries()
-            .into_iter()
-            .filter_map(|entry| match entry {
-                FileEntry::Entry(entry) => Some(entry.clone()),
-                _ => None,
-            })
-            .collect();
-        drop(manager);
+    pub(crate) fn session_info_markdown(
+        &self,
+    ) -> Result<String, crate::session_manager::ManagerAccessError> {
+        let stats: SessionStats = self.session().session_stats()?;
+        let (name, entries) = self.session().manager_read(|manager| {
+            let name = manager.get_session_name();
+            let entries: Vec<SessionEntry> = manager
+                .entries()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    FileEntry::Entry(entry) => Some(entry.clone()),
+                    _ => None,
+                })
+                .collect();
+            (name, entries)
+        })?;
         let cache_waste = compute_cache_waste(
             &entries,
             &RuntimePrices(self.session().model_runtime().clone()),
@@ -943,7 +965,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 );
             }
         }
-        info
+        Ok(info)
     }
 }
 
@@ -1475,6 +1497,16 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Show the loaded-resource listing, upstream's `showLoadedResources`.
     pub fn show_loaded_resources(&self, show_diagnostics_when_quiet: bool) {
+        let result = self
+            .session()
+            .manager_read(|manager| manager.cwd().to_owned());
+        let cwd = match result {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                self.show_manager_access_failure("loaded_resources", error);
+                return;
+            }
+        };
         self.loaded_resources_container.clear();
         let verbose = self.options.borrow().verbose;
         let quiet = self
@@ -1564,9 +1596,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             };
             let options = LoadedResourcesOptions {
                 expanded: self.get_startup_expansion_state(),
-                cwd: crate::core::agent_session::lock(&session.session_manager)
-                    .cwd()
-                    .to_owned(),
+                cwd,
                 home: Some(crate::config::home_dir()),
             };
             let sections = render_loaded_resource_sections(&view, &options);
@@ -1592,6 +1622,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                     .add_child(Rc::new(Spacer::new()));
             }
         }
+        drop(session);
         if show_diagnostics {
             let runner = self.session().extension_runner();
             let mut extension_diagnostics: Vec<crate::diagnostics::ResourceDiagnostic> =

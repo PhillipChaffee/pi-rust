@@ -75,5 +75,8 @@ async fn cancelled_tree_navigation_clears_compaction_state() {
 
     assert!(result.cancelled);
     assert!(!session.is_compacting());
-    assert_eq!(session.leaf_id().as_deref(), Some(current.as_str()));
+    assert_eq!(
+        session.leaf_id().expect("manager").as_deref(),
+        Some(current.as_str())
+    );
 }

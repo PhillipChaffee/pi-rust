@@ -19,32 +19,61 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         model: Model,
         options: ModelMutationOptions,
     ) -> Result<(), String> {
-        if self
-            .model_runtime
-            .check_auth(&model.provider.0, None)
+        self.set_model_checked(model, options)
             .await
-            .map_or(true, |check| check.is_none())
-        {
-            return Err(format!("No API key for {}/{}", model.provider.0, model.id));
+            .map_err(|error| match error {
+                super::SessionOperationError::ManagerAccess(error) => {
+                    self.report_manager_access_failure("set_model", error);
+                    error.to_string()
+                }
+                super::SessionOperationError::Operation(message) => message,
+            })
+    }
+
+    pub(super) async fn set_model_checked(
+        &self,
+        model: Model,
+        options: ModelMutationOptions,
+    ) -> Result<(), super::SessionOperationError> {
+        self.manager_read(|_| ())?;
+        let auth = self.model_runtime.check_auth(&model.provider.0, None).await;
+        self.manager_read(|_| ())?;
+        if auth.map_or(true, |check| check.is_none()) {
+            return Err(super::SessionOperationError::Operation(format!(
+                "No API key for {}/{}",
+                model.provider.0, model.id
+            )));
         }
         let thinking_level = self.thinking_level_for_model_switch(Some(&model), None);
-        self.agent.set_model(model.clone());
-        let _ = lock(&self.session_manager).append_model_change(&model.provider.0, &model.id);
-        if options.persist {
-            lock(&self.settings_manager)
-                .set_default_model_and_provider(&model.provider.0, &model.id);
-            self.add_persisted_default_to_non_empty_scope(&model);
+        let event = self.manager_update(|manager| {
+            self.agent.set_model(model.clone());
+            let _ = manager.append_model_change(&model.provider.0, &model.id);
+            if options.persist {
+                lock(&self.settings_manager)
+                    .set_default_model_and_provider(&model.provider.0, &model.id);
+                self.add_persisted_default_to_non_empty_scope(&model);
+            }
+            self.set_thinking_level_with_manager(
+                manager,
+                thinking_level,
+                ModelMutationOptions::default(),
+            )
+        })?;
+        if let Some(event) = event {
+            self.emit(event);
         }
-        self.set_thinking_level(thinking_level, ModelMutationOptions::default());
         Ok(())
     }
 
     /// Cycle to the next or previous model.
+    /// # Errors
+    /// Returns a manager availability error before changing the model when native setup owns or interrupted the manager.
     pub fn cycle_model(
         &self,
         direction: CycleDirection,
         options: ModelMutationOptions,
-    ) -> Option<ModelCycleResult> {
+    ) -> Result<Option<ModelCycleResult>, crate::session_manager::ManagerAccessError> {
+        self.manager_read(|_| ())?;
         if lock(&self.scoped_models).is_empty() {
             self.cycle_available_model(direction, options)
         } else {
@@ -56,7 +85,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         &self,
         direction: CycleDirection,
         options: ModelMutationOptions,
-    ) -> Option<ModelCycleResult> {
+    ) -> Result<Option<ModelCycleResult>, crate::session_manager::ManagerAccessError> {
         let available: std::collections::BTreeSet<String> = self
             .model_runtime
             .get_available_snapshot()
@@ -71,7 +100,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             .cloned()
             .collect();
         if scoped.len() <= 1 {
-            return None;
+            return Ok(None);
         }
         let current = self.model();
         let mut index = scoped
@@ -82,30 +111,38 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         let next = &scoped[index];
         let thinking_level =
             self.thinking_level_for_model_switch(Some(&next.model), next.thinking_level);
-        self.agent.set_model(next.model.clone());
-        let _ =
-            lock(&self.session_manager).append_model_change(&next.model.provider.0, &next.model.id);
-        if options.persist {
-            lock(&self.settings_manager)
-                .set_default_model_and_provider(&next.model.provider.0, &next.model.id);
-            self.add_persisted_default_to_non_empty_scope(&next.model);
+        let event = self.manager_update(|manager| {
+            self.agent.set_model(next.model.clone());
+            let _ = manager.append_model_change(&next.model.provider.0, &next.model.id);
+            if options.persist {
+                lock(&self.settings_manager)
+                    .set_default_model_and_provider(&next.model.provider.0, &next.model.id);
+                self.add_persisted_default_to_non_empty_scope(&next.model);
+            }
+            self.set_thinking_level_with_manager(
+                manager,
+                thinking_level,
+                ModelMutationOptions::default(),
+            )
+        })?;
+        if let Some(event) = event {
+            self.emit(event);
         }
-        self.set_thinking_level(thinking_level, ModelMutationOptions::default());
-        Some(ModelCycleResult {
+        Ok(Some(ModelCycleResult {
             model: next.model.clone(),
             thinking_level: self.thinking_level(),
             is_scoped: true,
-        })
+        }))
     }
 
     fn cycle_available_model(
         &self,
         direction: CycleDirection,
         options: ModelMutationOptions,
-    ) -> Option<ModelCycleResult> {
+    ) -> Result<Option<ModelCycleResult>, crate::session_manager::ManagerAccessError> {
         let models = self.model_runtime.get_available_snapshot();
         if models.len() <= 1 {
-            return None;
+            return Ok(None);
         }
         let current = self.model();
         let mut index = models
@@ -115,18 +152,28 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         index = step_index(index, models.len(), direction);
         let next = models[index].clone();
         let thinking_level = self.thinking_level_for_model_switch(Some(&next), None);
-        self.agent.set_model(next.clone());
-        let _ = lock(&self.session_manager).append_model_change(&next.provider.0, &next.id);
-        if options.persist {
-            lock(&self.settings_manager).set_default_model_and_provider(&next.provider.0, &next.id);
-            self.add_persisted_default_to_non_empty_scope(&next);
+        let event = self.manager_update(|manager| {
+            self.agent.set_model(next.clone());
+            let _ = manager.append_model_change(&next.provider.0, &next.id);
+            if options.persist {
+                lock(&self.settings_manager)
+                    .set_default_model_and_provider(&next.provider.0, &next.id);
+                self.add_persisted_default_to_non_empty_scope(&next);
+            }
+            self.set_thinking_level_with_manager(
+                manager,
+                thinking_level,
+                ModelMutationOptions::default(),
+            )
+        })?;
+        if let Some(event) = event {
+            self.emit(event);
         }
-        self.set_thinking_level(thinking_level, ModelMutationOptions::default());
-        Some(ModelCycleResult {
+        Ok(Some(ModelCycleResult {
             model: next,
             thinking_level: self.thinking_level(),
             is_scoped: false,
-        })
+        }))
     }
 
     fn add_persisted_default_to_non_empty_scope(&self, model: &Model) {

@@ -7,11 +7,33 @@ use pi_ai::types::ModelThinkingLevel;
 
 use super::lock;
 use super::types::ModelMutationOptions;
+use crate::session_manager::{ManagerAccessError, SessionManager};
 use crate::settings_manager::SettingsStorage;
 
 impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     /// Set the thinking level, clamped to the model's supported levels.
-    pub fn set_thinking_level(&self, level: ThinkingLevel, options: ModelMutationOptions) {
+    /// # Errors
+    /// Returns a manager availability error before changing the level when native setup owns or interrupted the manager.
+    pub fn set_thinking_level(
+        &self,
+        level: ThinkingLevel,
+        options: ModelMutationOptions,
+    ) -> Result<(), ManagerAccessError> {
+        let event = self.manager_update(|manager| {
+            self.set_thinking_level_with_manager(manager, level, options)
+        })?;
+        if let Some(event) = event {
+            self.emit(event);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_thinking_level_with_manager(
+        &self,
+        manager: &mut SessionManager,
+        level: ThinkingLevel,
+        options: ModelMutationOptions,
+    ) -> Option<super::types::AgentSessionEvent> {
         let available = self.available_thinking_levels();
         let effective = if available.contains(&level) {
             level
@@ -24,16 +46,24 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             lock(&self.settings_manager).set_default_thinking_level(level);
         }
         if effective != previous {
-            let _ = lock(&self.session_manager)
-                .append_thinking_level_change(&thinking_level_str(effective));
-            self.emit(super::types::AgentSessionEvent::ThinkingLevelChanged { level: effective });
+            let _ = manager.append_thinking_level_change(&thinking_level_str(effective));
+            return Some(super::types::AgentSessionEvent::ThinkingLevelChanged {
+                level: effective,
+            });
         }
+        None
     }
 
     /// Cycle to the next thinking level.
-    pub fn cycle_thinking_level(&self, options: ModelMutationOptions) -> Option<ThinkingLevel> {
+    /// # Errors
+    /// Returns a manager availability error before changing the level when native setup owns or interrupted the manager.
+    pub fn cycle_thinking_level(
+        &self,
+        options: ModelMutationOptions,
+    ) -> Result<Option<ThinkingLevel>, ManagerAccessError> {
+        self.manager_read(|_| ())?;
         if !self.supports_thinking() {
-            return None;
+            return Ok(None);
         }
         let levels = self.available_thinking_levels();
         let index = levels
@@ -41,8 +71,8 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             .position(|level| *level == self.thinking_level())
             .unwrap_or(0);
         let next = levels[(index + 1) % levels.len()];
-        self.set_thinking_level(next, options);
-        Some(next)
+        self.set_thinking_level(next, options)?;
+        Ok(Some(next))
     }
 
     /// The available thinking levels for the current model.

@@ -46,9 +46,12 @@ async fn session_name_change_emits_to_listeners() {
     let (names, listener) = record_names();
     let _unsubscribe = session.subscribe(listener);
 
-    session.set_session_name("hello world");
+    session.set_session_name("hello world").expect("manager");
 
-    assert_eq!(session.session_name().as_deref(), Some("hello world"));
+    assert_eq!(
+        session.session_name().expect("manager").as_deref(),
+        Some("hello world")
+    );
     assert_eq!(
         names.lock().expect("lock").clone(),
         vec![Some("hello world".to_owned())]
@@ -76,7 +79,10 @@ async fn extension_session_name_change_emits_to_listeners() {
         .expect("name sets");
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
-    assert_eq!(session.session_name().as_deref(), Some("from extension"));
+    assert_eq!(
+        session.session_name().expect("manager").as_deref(),
+        Some("from extension")
+    );
     assert_eq!(
         names.lock().expect("lock").clone(),
         vec![Some("from extension".to_owned())]
@@ -126,13 +132,14 @@ async fn session_info_changed_reaches_extensions() {
         .set_session_name("first".to_owned())
         .expect("name sets");
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    session.set_session_name("second");
+    session.set_session_name("second").expect("manager");
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
     assert_eq!(
         events.lock().expect("lock").clone(),
         vec![Some("first".to_owned()), Some("second".to_owned())]
     );
+    drop(session);
 }
 
 /// #5996: session names filter newlines.
@@ -143,9 +150,14 @@ async fn session_names_filter_newlines() {
     let (names, listener) = record_names();
     let _unsubscribe = session.subscribe(listener);
 
-    session.set_session_name("hello\nworld\r\nagain");
+    session
+        .set_session_name("hello\nworld\r\nagain")
+        .expect("manager");
 
-    assert_eq!(session.session_name().as_deref(), Some("hello world again"));
+    assert_eq!(
+        session.session_name().expect("manager").as_deref(),
+        Some("hello world again")
+    );
     assert_eq!(
         names.lock().expect("lock").clone(),
         vec![Some("hello world again".to_owned())]
@@ -171,5 +183,8 @@ async fn extension_session_names_filter_newlines() {
         .expect("name sets");
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
-    assert_eq!(session.session_name().as_deref(), Some("from extension"));
+    assert_eq!(
+        session.session_name().expect("manager").as_deref(),
+        Some("from extension")
+    );
 }

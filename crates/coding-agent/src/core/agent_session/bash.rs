@@ -29,12 +29,16 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         on_chunk: Option<Arc<dyn Fn(&str) + Send + Sync>>,
         options: Option<BashExecutionOptions>,
     ) -> Result<BashResult, String> {
+        let cwd = self
+            .manager_read(|manager| manager.cwd().to_owned())
+            .map_err(|error| self.manager_error("execute_bash", error))?;
         let options = options.unwrap_or_default();
         let (_ctx, controller) = pi_agent_core::harness::context::with_cancel(
             &pi_agent_core::harness::context::background_context(),
         );
         let controller = Arc::new(controller);
-        lock(&self.bash_abort_controllers).push(Arc::clone(&controller));
+        self.manager_read(|_| lock(&self.bash_abort_controllers).push(Arc::clone(&controller)))
+            .map_err(|error| self.manager_error("execute_bash", error))?;
         let (prefix, shell_path) = {
             let settings = lock(&self.settings_manager);
             (
@@ -62,7 +66,6 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 });
             }
         });
-        let cwd = lock(&self.session_manager).cwd().to_owned();
         let result = execute_bash_with_operations(
             &resolved,
             &cwd,
@@ -76,24 +79,29 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         .map_err(|error| error.to_string());
         lock(&self.bash_abort_controllers).retain(|item| !Arc::ptr_eq(item, &controller));
         let result = result?;
-        self.record_bash_result(command, &result, options.exclude_from_context);
+        self.record_bash_result(command, &result, options.exclude_from_context)
+            .map_err(|error| self.manager_error("record_bash_result", error))?;
         Ok(result)
     }
 
     /// Record a bash result in the transcript.
+    /// # Errors
+    /// Returns a manager availability error if native setup owns or interrupted the manager.
     pub fn record_bash_result(
         &self,
         command: &str,
         result: &BashResult,
         exclude_from_context: bool,
-    ) {
-        let message = bash_execution_message(command, result, exclude_from_context);
-        if self.is_streaming() {
-            lock(&self.pending_bash_messages).push(message);
-        } else {
-            self.agent.state().messages.push(message.clone());
-            let _ = lock(&self.session_manager).append_message(message);
-        }
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        self.manager_update(|manager| {
+            let message = bash_execution_message(command, result, exclude_from_context);
+            if self.is_streaming() {
+                lock(&self.pending_bash_messages).push(message);
+            } else {
+                self.agent.state().messages.push(message.clone());
+                let _ = manager.append_message(message);
+            }
+        })
     }
 
     /// Cancel a running bash command.
@@ -115,12 +123,16 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         !lock(&self.pending_bash_messages).is_empty()
     }
 
-    pub(crate) fn flush_pending_bash_messages(&self) {
-        let pending: Vec<_> = lock(&self.pending_bash_messages).drain(..).collect();
-        for message in pending {
-            self.agent.state().messages.push(message.clone());
-            let _ = lock(&self.session_manager).append_message(message);
-        }
+    pub(crate) fn flush_pending_bash_messages(
+        &self,
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        self.manager_update(|manager| {
+            let pending: Vec<_> = lock(&self.pending_bash_messages).drain(..).collect();
+            for message in pending {
+                self.agent.state().messages.push(message.clone());
+                let _ = manager.append_message(message);
+            }
+        })
     }
 }
 

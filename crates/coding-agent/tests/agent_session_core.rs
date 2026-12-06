@@ -49,6 +49,7 @@ async fn build_session(
     });
     let settings =
         SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
+    let lifecycle = pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new();
     let loader = DefaultResourceLoader::new(
         DefaultResourceLoaderOptions {
             cwd: cwd.clone(),
@@ -56,9 +57,11 @@ async fn build_session(
             ..DefaultResourceLoaderOptions::default()
         },
         settings,
+        lifecycle.clone(),
     );
     let manager = SessionManager::in_memory(Some(&cwd), None, None).expect("session");
     AgentSession::new(AgentSessionConfig {
+        lifecycle,
         agent,
         session_manager: manager,
         resource_loader: pi_coding_agent::resource_loader::shared_resource_loader(loader),
@@ -116,8 +119,9 @@ async fn exposes_the_session_and_agent_state() {
     assert!(session.is_idle());
     assert!(!session.is_streaming());
     assert_eq!(session.pending_message_count(), 0);
-    assert!(session.session_file().is_none());
-    assert!(!session.session_id().is_empty());
+    assert!(session.session_file().expect("manager").is_none());
+    assert!(!session.session_id().expect("manager").is_empty());
+    drop(session);
 }
 
 #[tokio::test]
@@ -132,19 +136,23 @@ async fn subscription_delivers_events_and_removal_stops_them() {
         };
         sink.lock().expect("lock").push(label.to_owned());
     }));
-    session.set_session_name("named");
-    assert_eq!(session.session_name().as_deref(), Some("named"));
+    session.set_session_name("named").expect("manager");
+    assert_eq!(
+        session.session_name().expect("manager").as_deref(),
+        Some("named")
+    );
     assert_eq!(
         events.lock().expect("lock").as_slice(),
         ["session_info".to_string()]
     );
 
     unsubscribe();
-    session.set_session_name("renamed");
+    session.set_session_name("renamed").expect("manager");
     assert_eq!(
         events.lock().expect("lock").as_slice(),
         ["session_info".to_string()]
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -177,8 +185,9 @@ async fn dispose_disconnects_the_listener() {
         *sink.lock().expect("lock") += 1;
     }));
     session.dispose();
-    session.set_session_name("after-dispose");
+    session.set_session_name("after-dispose").expect("manager");
     assert_eq!(*events.lock().expect("lock"), 0);
+    drop(session);
 }
 
 #[tokio::test]
@@ -190,15 +199,19 @@ async fn clamps_thinking_levels_to_the_model_capabilities() {
     );
     assert!(!session.supports_thinking());
     assert_eq!(
-        session.cycle_thinking_level(
-            pi_coding_agent::core::agent_session::ModelMutationOptions::default()
-        ),
+        session
+            .cycle_thinking_level(
+                pi_coding_agent::core::agent_session::ModelMutationOptions::default()
+            )
+            .expect("manager"),
         None
     );
-    session.set_thinking_level(
-        pi_agent_core::types::ThinkingLevel::High,
-        pi_coding_agent::core::agent_session::ModelMutationOptions::default(),
-    );
+    session
+        .set_thinking_level(
+            pi_agent_core::types::ThinkingLevel::High,
+            pi_coding_agent::core::agent_session::ModelMutationOptions::default(),
+        )
+        .expect("manager");
     assert_eq!(
         session.thinking_level(),
         pi_agent_core::types::ThinkingLevel::Off
@@ -216,6 +229,7 @@ async fn set_model_requires_configured_auth() {
         .await
         .expect_err("no auth configured");
     assert!(error.contains("No API key for no-such-provider/gpt-other"));
+    drop(session);
 }
 
 #[tokio::test]
@@ -231,8 +245,10 @@ async fn cycling_a_single_scoped_model_is_a_no_op() {
                 pi_coding_agent::core::agent_session::CycleDirection::default(),
                 pi_coding_agent::core::agent_session::ModelMutationOptions::default(),
             )
+            .expect("manager")
             .is_none()
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -242,4 +258,5 @@ async fn retry_and_compaction_toggles_persist_to_settings() {
     assert!(!session.auto_retry_enabled());
     session.set_auto_compaction_enabled(false);
     assert!(!session.auto_compaction_enabled());
+    drop(session);
 }

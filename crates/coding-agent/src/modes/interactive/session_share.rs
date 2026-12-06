@@ -28,8 +28,11 @@ use crate::session_manager::SessionManager;
 use crate::settings_manager::SettingsStorage;
 
 impl<S: SettingsStorage + 'static> ShareSessionSource for std::sync::Arc<AgentSession<S>> {
-    fn session_manager(&self) -> SessionManager {
-        crate::core::agent_session::lock(&self.session_manager).clone()
+    fn session_manager(
+        &self,
+    ) -> Result<SessionManager, crate::session_manager::ManagerAccessError> {
+        self.manager_read(Clone::clone)
+            .inspect_err(|error| self.report_manager_access_failure("share_session", *error))
     }
 
     fn system_prompt(&self) -> Option<String> {

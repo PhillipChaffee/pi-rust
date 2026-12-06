@@ -1010,8 +1010,7 @@ impl ExtensionApi {
     /// When the API may not act or the runtime is unbound.
     pub fn append_entry(&self, custom_type: String, data: Option<Value>) -> Result<(), String> {
         let actions = self.bound_actions()?;
-        (actions.append_entry)(custom_type, data);
-        Ok(())
+        (actions.append_entry)(custom_type, data)
     }
 
     /// The active tool names, upstream's `pi.getActiveTools`.
@@ -1040,8 +1039,7 @@ impl ExtensionApi {
     /// When the API may not act or the runtime is unbound.
     pub fn set_session_name(&self, name: String) -> Result<(), String> {
         let actions = self.bound_actions()?;
-        (actions.set_session_name)(name);
-        Ok(())
+        (actions.set_session_name)(name)
     }
 
     /// Queue one provider registration for the bind pass, upstream's

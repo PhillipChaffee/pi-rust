@@ -1571,7 +1571,7 @@ async fn compact_harness(
         Arc::new(ActionLog::default()),
         ContextActions {
             get_context_usage: Some(Arc::new(move || {
-                usage_tokens
+                Ok(usage_tokens
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .map(
@@ -1580,13 +1580,14 @@ async fn compact_harness(
                             context_window: 200_000,
                             percent: Some(tokens as f64 / 2000.0),
                         },
-                    )
+                    ))
             })),
             compact: Some(Arc::new(move |instructions| {
                 compact
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(instructions);
+                Ok(())
             })),
             ..ContextActions::default()
         },

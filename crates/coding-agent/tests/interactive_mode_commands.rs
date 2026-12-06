@@ -29,6 +29,7 @@ async fn session_command_renders_session_information() {
     let harness = Harness::new(HarnessOptions::default()).await;
     submit(&harness, "/session").await;
     assert!(!harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -66,7 +67,12 @@ async fn name_command_sets_the_session_name() {
     let harness = Harness::new(HarnessOptions::default()).await;
     submit(&harness, "/name boundary-name").await;
     assert_eq!(
-        harness.frame.session().session_name().as_deref(),
+        harness
+            .frame
+            .session()
+            .session_name()
+            .expect("manager")
+            .as_deref(),
         Some("boundary-name")
     );
 }
@@ -77,6 +83,7 @@ async fn changelog_and_hotkeys_render_text() {
     submit(&harness, "/changelog").await;
     submit(&harness, "/hotkeys").await;
     assert!(!harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -135,6 +142,7 @@ async fn debug_command_renders_diagnostics() {
     let harness = Harness::new(HarnessOptions::default()).await;
     submit(&harness, "/debug").await;
     assert!(!harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]

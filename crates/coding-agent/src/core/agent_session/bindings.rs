@@ -21,6 +21,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         &self,
         active_tool_names: Option<Vec<String>>,
         include_all_extension_tools: bool,
+        manager_snapshot: crate::session_manager::SessionManager,
     ) {
         let (auto_resize_images, shell_prefix, shell_path) = {
             let settings = lock(&self.settings_manager);
@@ -74,7 +75,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             self.cwd.clone(),
             mode,
             ui,
-            lock(&self.session_manager).clone(),
+            manager_snapshot,
             ModelRegistry::new(self.model_runtime.clone()),
             extensions_result.runtime,
         );
@@ -118,6 +119,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         &self,
         bindings: super::types::ExtensionBindings,
     ) -> Result<(), String> {
+        let manager_snapshot = self.manager_read(Clone::clone).map_err(|error| {
+            self.report_manager_access_failure("bind_extensions", error);
+            error.to_string()
+        })?;
         if let Some(mode) = bindings.mode {
             *lock(&self.extension_mode) = mode;
         }
@@ -140,13 +145,16 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             *lock(&self.extension_error_listener) = Some(listener);
         }
         let active = self.active_tool_names();
-        self.build_runtime(Some(active), true);
+        self.build_runtime(Some(active), true, manager_snapshot);
         let runner = self.extension_runner();
         runner
-            .emit(ExtensionEvent::SessionStart {
-                reason: self.session_start_event.reason,
-                previous_session_file: self.session_start_event.previous_session_file.clone(),
-            })
+            .emit_routed(
+                ExtensionEvent::SessionStart {
+                    reason: self.session_start_event.reason,
+                    previous_session_file: self.session_start_event.previous_session_file.clone(),
+                },
+                bindings.lifecycle_route,
+            )
             .await;
         let reason = if self.session_start_event.reason == SessionStartReason::Reload {
             SessionStartReason::Reload

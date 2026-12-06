@@ -59,6 +59,7 @@ async fn exclude_tools_filters_builtin_and_extension_tools() {
             .system_prompt()
             .contains("- dynamic_tool: Run dynamic test behavior")
     );
+    drop(session);
 }
 
 /// #5109: exclusions override the allowlist.
@@ -86,4 +87,5 @@ async fn excluded_tools_override_the_allowlist() {
     assert!(session.system_prompt().contains("- bash:"));
     assert!(!session.system_prompt().contains("- read:"));
     assert!(!session.system_prompt().contains("ask_question"));
+    drop(session);
 }

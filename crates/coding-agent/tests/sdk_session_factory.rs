@@ -32,6 +32,7 @@ async fn create(
     mutate: impl FnOnce(&mut CreateAgentSessionOptions<InMemorySettingsStorage>),
 ) -> pi_coding_agent::core::sdk::CreateAgentSessionResult<InMemorySettingsStorage> {
     let mut options = CreateAgentSessionOptions {
+        lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
         cwd: Some(fixture.cwd.clone()),
         agent_dir: Some(fixture.agent_dir.clone()),
         model_runtime: Some(registry.runtime().clone()),
@@ -61,11 +62,16 @@ async fn default_session_path_lives_under_the_agent_dir() {
     let fixture = common::sdk_fixture::Fixture::new();
     let registry = common::sdk_fixture::registry_with_faux().await;
     let result = create(&fixture, &registry, Settings::new(), None, |_| {}).await;
-    let session_file = result.session.session_file().expect("persisted path");
+    let session_file = result
+        .session
+        .session_file()
+        .expect("manager")
+        .expect("persisted path");
     assert!(
         session_file.starts_with(&format!("{}/sessions/", fixture.agent_dir)),
         "{session_file}"
     );
+    drop(result);
 }
 
 #[tokio::test]
@@ -75,7 +81,7 @@ async fn explicit_session_manager_is_kept() {
     let manager =
         SessionManager::in_memory(Some(&fixture.cwd), None, None).expect("session manager");
     let result = create(&fixture, &registry, Settings::new(), Some(manager), |_| {}).await;
-    assert_eq!(result.session.session_file(), None);
+    assert_eq!(result.session.session_file().expect("manager"), None);
 }
 
 #[tokio::test]
@@ -215,11 +221,15 @@ async fn reports_the_unrestorable_saved_model() {
         },
     )
     .await;
-    let message = result.model_fallback_message.expect("fallback message");
+    let message = result
+        .model_fallback_message
+        .as_deref()
+        .expect("fallback message");
     assert!(
         message.starts_with("Could not restore model missing/gone"),
         "{message}"
     );
+    drop(result);
 }
 
 async fn scoped_session(
@@ -442,4 +452,5 @@ async fn explicit_thinking_level_is_clamped_to_the_model() {
     .await;
     let level = result.session.thinking_level();
     assert_ne!(level, pi_agent_core::types::ThinkingLevel::Off);
+    drop(result);
 }

@@ -144,7 +144,7 @@ use pi_tui::tui_main_screen::{TuiMainScreen, TuiMainScreenRenderState};
 use tokio::sync::mpsc;
 
 use crate::config::{VERSION, get_agent_dir};
-use crate::core::agent_session::{AgentSession, AgentSessionEvent, CycleDirection, lock};
+use crate::core::agent_session::{AgentSession, AgentSessionEvent, CycleDirection};
 use crate::core::agent_session_runtime::AgentSessionRuntime;
 use crate::core::agent_session_services::AgentSessionRuntimeDiagnostic;
 use crate::core::keybindings::AppKeybindingsManager;
@@ -590,23 +590,41 @@ impl<S: SettingsStorageKind> FooterSession for SessionFooterSource<S> {
     fn thinking_level(&self) -> ThinkingLevel {
         self.session.thinking_level()
     }
-    fn context_usage(&self) -> Option<crate::extensions::runtime::ContextUsage> {
+    fn context_usage(
+        &self,
+    ) -> Result<
+        Option<crate::extensions::runtime::ContextUsage>,
+        crate::session_manager::ManagerAccessError,
+    > {
         self.session.context_usage()
     }
     fn cwd(&self) -> String {
         self.session.cwd().to_owned()
     }
-    fn session_name(&self) -> Option<String> {
+    fn session_name(&self) -> Result<Option<String>, crate::session_manager::ManagerAccessError> {
         self.session.session_name()
     }
     fn is_using_subscription(&self, provider: &str) -> bool {
         self.session.model_runtime().is_using_subscription(provider)
     }
-    fn for_each_entry(&self, visit: &mut dyn FnMut(&FileEntry)) {
-        let manager = lock(&self.session.session_manager);
-        for entry in manager.entries() {
+    fn for_each_entry(
+        &self,
+        visit: &mut dyn FnMut(&FileEntry),
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        let entries = self
+            .session
+            .manager_read(|manager| manager.entries().into_iter().cloned().collect::<Vec<_>>())?;
+        for entry in &entries {
             visit(entry);
         }
+        Ok(())
+    }
+    fn report_manager_access_failure(
+        &self,
+        operation: &'static str,
+        error: crate::session_manager::ManagerAccessError,
+    ) {
+        self.session.report_manager_access_failure(operation, error);
     }
 }
 
@@ -716,8 +734,12 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     /// # Panics
     ///
     /// Never: poisoned settings locks are recovered.
-    #[must_use]
-    pub fn new(runtime_host: AgentSessionRuntime<S>, options: InteractiveModeOptions) -> Rc<Self> {
+    /// # Errors
+    /// Returns a manager availability error if native setup prevents reading initial session state.
+    pub fn new(
+        runtime_host: AgentSessionRuntime<S>,
+        options: InteractiveModeOptions,
+    ) -> Result<Rc<Self>, crate::session_manager::ManagerAccessError> {
         Self::new_with_terminal(runtime_host, options, None)
     }
 
@@ -731,13 +753,15 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     /// # Panics
     ///
     /// Never: poisoned settings locks are recovered.
-    #[must_use]
+    /// # Errors
+    /// Returns a manager availability error if native setup prevents reading initial session state.
     pub fn new_with_terminal(
         runtime_host: AgentSessionRuntime<S>,
         options: InteractiveModeOptions,
         terminal: Option<Box<dyn pi_tui::terminal::Terminal>>,
-    ) -> Rc<Self> {
+    ) -> Result<Rc<Self>, crate::session_manager::ManagerAccessError> {
         let session = Arc::clone(runtime_host.session());
+        let cwd = session.manager_read(|manager| manager.cwd().to_owned())?;
         let settings: SettingsSlot<S> = Arc::new(Mutex::new(session.settings_manager()));
         let initial_settings = session.settings_manager();
         // Read every setting before the TUI options: a guard held in one
@@ -825,7 +849,6 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
         let editor_child: Rc<dyn Component> = editor.clone();
         editor_container.add_child(editor_child);
 
-        let cwd = lock(&session.session_manager).cwd().to_owned();
         let footer_data_provider = Rc::new(FooterDataProvider::new(&cwd));
         let footer_session: Rc<dyn FooterSession> = Rc::new(SessionFooterSource {
             session: Arc::clone(&session),
@@ -987,7 +1010,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 ui_context,
             }
         });
-        mode
+        Ok(mode)
     }
 
     /// The default working message.
@@ -1034,20 +1057,23 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     /// The session's typed entries, the acceptance suite's read of the
     /// manager the frame renders.
     #[doc(hidden)]
-    #[must_use]
-    pub fn session_entries(&self) -> Vec<FileEntry> {
+    pub fn session_entries(
+        &self,
+    ) -> Result<Vec<FileEntry>, crate::session_manager::ManagerAccessError> {
         let session = self.session();
-        let manager = lock(&session.session_manager);
-        manager.entries().into_iter().cloned().collect()
+        session.manager_read(|manager| manager.entries().into_iter().cloned().collect())
     }
 
     /// The session tree the `/tree` selector renders.
     #[doc(hidden)]
-    #[must_use]
-    pub fn session_tree(&self) -> Vec<crate::session_manager::SessionTreeNode> {
+    pub fn session_tree(
+        &self,
+    ) -> Result<
+        Vec<crate::session_manager::SessionTreeNode>,
+        crate::session_manager::ManagerAccessError,
+    > {
         let session = self.session();
-        let manager = lock(&session.session_manager);
-        manager.get_tree()
+        session.manager_read(crate::session_manager::SessionManager::get_tree)
     }
 
     /// The settings manager the current session shares.

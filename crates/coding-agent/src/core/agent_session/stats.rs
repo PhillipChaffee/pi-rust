@@ -28,89 +28,104 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     }
 
     /// Aggregate statistics over every session entry.
-    #[must_use]
-    pub fn session_stats(&self) -> SessionStats {
-        let manager = lock(&self.session_manager);
-        let mut stats = SessionStats {
-            session_file: manager.session_file().map(str::to_owned),
-            session_id: manager.session_id().to_owned(),
-            user_messages: 0,
-            assistant_messages: 0,
-            tool_calls: 0,
-            tool_results: 0,
-            total_messages: 0,
-            tokens: SessionTokens::default(),
-            cost: 0.0,
-            context_usage: None,
-        };
-        let mut totals = create_usage_totals();
-        for entry in manager.entries() {
-            match entry {
-                FileEntry::Entry(SessionEntry::BranchSummary(branch)) => {
-                    if let Some(usage) = &branch.usage {
-                        add_usage_to_totals(&mut totals, usage);
-                    }
-                }
-                FileEntry::Entry(SessionEntry::Compaction(compaction)) => {
-                    if let Some(usage) = &compaction.usage {
-                        add_usage_to_totals(&mut totals, usage);
-                    }
-                }
-                FileEntry::Entry(SessionEntry::Message(entry)) => {
-                    stats.total_messages += 1;
-                    let Some(message) = &entry.message else {
-                        continue;
-                    };
-                    match message {
-                        pi_agent_core::types::AgentMessage::Standard(Message::User(_)) => {
-                            stats.user_messages += 1;
+    /// # Errors
+    /// Returns a manager availability error if native setup owns or interrupted the manager.
+    pub fn session_stats(
+        &self,
+    ) -> Result<SessionStats, crate::session_manager::ManagerAccessError> {
+        self.manager_read(|manager| {
+            let mut stats = SessionStats {
+                session_file: manager.session_file().map(str::to_owned),
+                session_id: manager.session_id().to_owned(),
+                user_messages: 0,
+                assistant_messages: 0,
+                tool_calls: 0,
+                tool_results: 0,
+                total_messages: 0,
+                tokens: SessionTokens::default(),
+                cost: 0.0,
+                context_usage: None,
+            };
+            let mut totals = create_usage_totals();
+            for entry in manager.entries() {
+                match entry {
+                    FileEntry::Entry(SessionEntry::BranchSummary(branch)) => {
+                        if let Some(usage) = &branch.usage {
+                            add_usage_to_totals(&mut totals, usage);
                         }
-                        pi_agent_core::types::AgentMessage::Standard(Message::ToolResult(
-                            result,
-                        )) => {
-                            stats.tool_results += 1;
-                            if let Some(usage) = &result.usage {
-                                add_usage_to_totals(&mut totals, usage);
+                    }
+                    FileEntry::Entry(SessionEntry::Compaction(compaction)) => {
+                        if let Some(usage) = &compaction.usage {
+                            add_usage_to_totals(&mut totals, usage);
+                        }
+                    }
+                    FileEntry::Entry(SessionEntry::Message(entry)) => {
+                        stats.total_messages += 1;
+                        let Some(message) = &entry.message else {
+                            continue;
+                        };
+                        match message {
+                            pi_agent_core::types::AgentMessage::Standard(Message::User(_)) => {
+                                stats.user_messages += 1;
                             }
+                            pi_agent_core::types::AgentMessage::Standard(Message::ToolResult(
+                                result,
+                            )) => {
+                                stats.tool_results += 1;
+                                if let Some(usage) = &result.usage {
+                                    add_usage_to_totals(&mut totals, usage);
+                                }
+                            }
+                            pi_agent_core::types::AgentMessage::Standard(Message::Assistant(
+                                assistant,
+                            )) => {
+                                stats.assistant_messages += 1;
+                                stats.tool_calls += assistant
+                                    .content
+                                    .iter()
+                                    .filter(|block| matches!(block, AssistantBlock::ToolCall(_)))
+                                    .count();
+                                add_usage_to_totals(&mut totals, &assistant.usage);
+                            }
+                            pi_agent_core::types::AgentMessage::Custom(_) => {}
                         }
-                        pi_agent_core::types::AgentMessage::Standard(Message::Assistant(
-                            assistant,
-                        )) => {
-                            stats.assistant_messages += 1;
-                            stats.tool_calls += assistant
-                                .content
-                                .iter()
-                                .filter(|block| matches!(block, AssistantBlock::ToolCall(_)))
-                                .count();
-                            add_usage_to_totals(&mut totals, &assistant.usage);
-                        }
-                        pi_agent_core::types::AgentMessage::Custom(_) => {}
                     }
+                    FileEntry::Session(_) | FileEntry::Entry(_) | FileEntry::Other(_) => {}
                 }
-                FileEntry::Session(_) | FileEntry::Entry(_) | FileEntry::Other(_) => {}
             }
-        }
-        drop(manager);
-        stats.tokens = SessionTokens {
-            input: totals.input,
-            output: totals.output,
-            cache_read: totals.cache_read,
-            cache_write: totals.cache_write,
-            total: totals.input + totals.output + totals.cache_read + totals.cache_write,
-        };
-        stats.cost = totals.cost;
-        stats.context_usage = self.context_usage();
-        stats
+            stats.tokens = SessionTokens {
+                input: totals.input,
+                output: totals.output,
+                cache_read: totals.cache_read,
+                cache_write: totals.cache_write,
+                total: totals.input + totals.output + totals.cache_read + totals.cache_write,
+            };
+            stats.cost = totals.cost;
+            stats.context_usage = self.context_usage_with_manager(manager);
+            stats
+        })
     }
 
     /// The context usage reading, upstream's `getContextUsage`.
-    #[must_use]
-    pub fn context_usage(&self) -> Option<crate::extensions::runtime::ContextUsage> {
+    /// # Errors
+    /// Returns a manager availability error if native setup owns or interrupted the manager.
+    pub fn context_usage(
+        &self,
+    ) -> Result<
+        Option<crate::extensions::runtime::ContextUsage>,
+        crate::session_manager::ManagerAccessError,
+    > {
+        self.manager_read(|manager| self.context_usage_with_manager(manager))
+    }
+
+    fn context_usage_with_manager(
+        &self,
+        manager: &crate::session_manager::SessionManager,
+    ) -> Option<crate::extensions::runtime::ContextUsage> {
         let model = self.model()?;
         if model.context_window == 0 {
             return None;
         }
-        let manager = lock(&self.session_manager);
         let branch = manager.get_branch(None);
         let compaction_index = branch
             .iter()
@@ -138,7 +153,6 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 });
             }
         }
-        drop(manager);
         let messages = self.agent.state().messages.clone();
         let estimate = crate::compaction::estimate_context_tokens(&messages);
         Some(crate::extensions::runtime::ContextUsage {
@@ -187,7 +201,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         theme_name: Option<String>,
         theme_source: &dyn ThemeColorsSource,
     ) -> Result<String, crate::export_html::ExportError> {
-        let manager = lock(&self.session_manager);
+        let manager = self.manager_read(Clone::clone).map_err(|error| {
+            self.report_manager_access_failure("export_to_html", error);
+            crate::export_html::ExportError::ManagerAccess(error)
+        })?;
         let state = self.agent.state();
         crate::export_html::export_session_to_html(
             &manager,
@@ -210,7 +227,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         output_path: Option<&str>,
     ) -> Result<String, crate::session_manager::SessionManagerError> {
         crate::session_export::export_session_to_jsonl(
-            &lock(&self.session_manager),
+            &self.manager_read(Clone::clone).map_err(|error| {
+                self.report_manager_access_failure("export_to_jsonl", error);
+                crate::session_manager::SessionManagerError::ManagerAccess(error)
+            })?,
             output_path,
             None,
         )

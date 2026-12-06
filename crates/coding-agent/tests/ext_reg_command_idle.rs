@@ -131,4 +131,5 @@ async fn command_wait_for_idle_waits_for_session_settlement() {
 
     assert_eq!(command_results.lock().expect("lock").clone(), vec![true]);
     assert_eq!(settled.load(Ordering::SeqCst), 1);
+    drop(session);
 }

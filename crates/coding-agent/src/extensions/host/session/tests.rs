@@ -122,10 +122,14 @@ async fn open_session(
                 .push(error.clone());
         })
     };
-    let mut options = support::connect_options(actions, ui).await;
-    options.error_listener = Some(listener);
     let (host_io, child_io) = tokio::io::duplex(1 << 20);
-    let task = tokio::spawn(async move { HostSession::connect(host_io, options).await });
+    let task = tokio::spawn({
+        let options = HostConnectOptions {
+            error_listener: Some(listener),
+            ..support::connect_options(actions, ui).await
+        };
+        async move { HostSession::connect(host_io, options).await }
+    });
     (task, Link::new(child_io).expect("child link"), errors)
 }
 

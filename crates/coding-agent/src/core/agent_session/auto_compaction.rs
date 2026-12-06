@@ -24,25 +24,26 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         &self,
         message: &pi_ai::types::AssistantMessage,
         skip_aborted_check: bool,
-    ) -> bool {
+    ) -> Result<bool, crate::session_manager::ManagerAccessError> {
+        self.manager_read(|_| ())?;
         let Some(model) = self.model() else {
-            return false;
+            return Ok(false);
         };
         let settings =
             { lock(&self.settings_manager).get_compaction_settings(Some(&model_key(&model))) };
         let Ok(settings) = settings else {
-            return false;
+            return Ok(false);
         };
         if !settings.enabled {
-            return false;
+            return Ok(false);
         }
         if skip_aborted_check && message.stop_reason == pi_ai::types::StopReason::Aborted {
-            return false;
+            return Ok(false);
         }
         let same_model = model.provider.0 == message.provider.0 && model.id == message.model;
-        let compaction_timestamp = self.latest_compaction_timestamp();
+        let compaction_timestamp = self.latest_compaction_timestamp()?;
         if compaction_timestamp.is_some_and(|timestamp| message.timestamp <= timestamp) {
-            return false;
+            return Ok(false);
         }
         let overflow = same_model
             && pi_ai::utils::overflow::is_context_overflow(message, Some(model.context_window));
@@ -67,11 +68,13 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     will_retry: false,
                     error_message: Some(error_message.to_owned()),
                 });
-                return false;
+                return Ok(false);
             }
-            self.overflow_recovery_attempted
-                .store(true, Ordering::Relaxed);
-            self.drop_trailing_assistant();
+            self.manager_read(|_| {
+                self.overflow_recovery_attempted
+                    .store(true, Ordering::Relaxed);
+                self.drop_trailing_assistant();
+            })?;
             return self
                 .run_auto_compaction(CompactionReason::Overflow, true)
                 .await;
@@ -94,7 +97,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                             },
                         );
                     if stale {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 estimate.tokens
@@ -106,17 +109,14 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 .run_auto_compaction(CompactionReason::Threshold, false)
                 .await;
         }
-        false
+        Ok(false)
     }
 
     /// The latest compaction boundary's timestamp, in epoch milliseconds.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the branch borrows the manager guard, so the guard lives to the end of the scan"
-    )]
-    fn latest_compaction_timestamp(&self) -> Option<i64> {
-        let timestamp = {
-            let manager = lock(&self.session_manager);
+    fn latest_compaction_timestamp(
+        &self,
+    ) -> Result<Option<i64>, crate::session_manager::ManagerAccessError> {
+        let timestamp = self.manager_read(|manager| {
             let branch = manager.get_branch(None);
             branch.iter().rev().find_map(|entry| match entry {
                 FileEntry::Entry(SessionEntry::Compaction(compaction)) => {
@@ -124,17 +124,25 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 }
                 _ => None,
             })
-        }?;
-        pi_agent_core::harness::session::jsonl::codec::parse_iso8601_millis(&timestamp)
+        })?;
+        Ok(timestamp.and_then(|timestamp| {
+            pi_agent_core::harness::session::jsonl::codec::parse_iso8601_millis(&timestamp)
+        }))
     }
 
     /// Execute threshold or overflow compaction, upstream's
     /// `_runAutoCompaction`. Hidden from docs; the auto-compaction suite
     /// drives it directly.
     #[doc(hidden)]
-    pub async fn run_auto_compaction(&self, reason: CompactionReason, will_retry: bool) -> bool {
+    pub async fn run_auto_compaction(
+        &self,
+        reason: CompactionReason,
+        will_retry: bool,
+    ) -> Result<bool, crate::session_manager::ManagerAccessError> {
         let token = CancellationToken::new();
-        *lock(&self.auto_compaction_abort) = Some(token.clone());
+        self.manager_read(|_| {
+            *lock(&self.auto_compaction_abort) = Some(token.clone());
+        })?;
         self.emit(AgentSessionEvent::CompactionStart { reason });
         let outcome = self.compact_once(reason, None, &token, will_retry).await;
         *lock(&self.auto_compaction_abort) = None;
@@ -149,13 +157,14 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     error_message: None,
                 });
                 if will_retry {
-                    self.drop_trailing_assistant();
-                    return true;
+                    self.manager_read(|_| self.drop_trailing_assistant())?;
+                    return Ok(true);
                 }
-                self.agent.has_queued_messages()
+                Ok(self.agent.has_queued_messages())
             }
-            Ok(None) => false,
-            Err(error) => {
+            Ok(None) => Ok(false),
+            Err(super::SessionOperationError::ManagerAccess(error)) => Err(error),
+            Err(super::SessionOperationError::Operation(error)) => {
                 let aborted = error == "Compaction cancelled";
                 self.emit(AgentSessionEvent::CompactionEnd {
                     reason,
@@ -164,7 +173,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     will_retry: false,
                     error_message: (!aborted).then(|| format!("Auto-compaction failed: {error}")),
                 });
-                false
+                Ok(false)
             }
         }
     }
@@ -181,15 +190,19 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         }
     }
 
-    pub(crate) fn branch_entries(&self) -> Vec<SessionEntry> {
-        lock(&self.session_manager)
-            .get_branch(None)
-            .into_iter()
-            .filter_map(|entry| match entry {
-                FileEntry::Entry(entry) => Some(entry.clone()),
-                _ => None,
-            })
-            .collect()
+    pub(crate) fn branch_entries(
+        &self,
+    ) -> Result<Vec<SessionEntry>, crate::session_manager::ManagerAccessError> {
+        self.manager_read(|manager| {
+            manager
+                .get_branch(None)
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    FileEntry::Entry(entry) => Some(entry.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     /// Cancel an in-progress compaction.
@@ -213,10 +226,9 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         &self,
         reason: CompactionReason,
     ) -> pi_ai::utils::retry::RetryCallbacks {
-        let weak = self.self_weak();
         pi_ai::utils::retry::RetryCallbacks {
             on_retry_scheduled: Some(std::sync::Arc::new({
-                let weak = weak.clone();
+                let weak = self.self_weak();
                 move |attempt, max_attempts, delay_ms, error_message| {
                     if let Some(session) = weak.upgrade() {
                         session.emit(AgentSessionEvent::SummarizationRetryScheduled {
@@ -229,7 +241,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 }
             })),
             on_retry_attempt_start: Some(std::sync::Arc::new({
-                let weak = weak.clone();
+                let weak = self.self_weak();
                 move || {
                     if let Some(session) = weak.upgrade() {
                         session.emit(AgentSessionEvent::SummarizationRetryAttemptStart {
@@ -239,6 +251,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 }
             })),
             on_retry_finished: Some(std::sync::Arc::new({
+                let weak = self.self_weak();
                 move |_success, _attempt, _error| {
                     if let Some(session) = weak.upgrade() {
                         session.emit(AgentSessionEvent::SummarizationRetryFinished);

@@ -16,9 +16,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use futures_util::{
-    FutureExt, StreamExt, future::AbortHandle, future::Abortable, stream::FuturesUnordered,
-};
+#[cfg(test)]
+use futures_util::FutureExt;
+use futures_util::{StreamExt, future::AbortHandle, future::Abortable, stream::FuturesUnordered};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -34,8 +34,12 @@ use super::{
 };
 use crate::session_manager::transfer::ManagerTransfer;
 
+mod application;
+pub(crate) mod binding;
 mod io;
+mod runtime;
 mod state;
+pub use runtime::{NativeHostClient, NativeHostRuntime};
 #[cfg(test)]
 mod support;
 #[cfg(test)]
@@ -101,6 +105,84 @@ pub(crate) struct Closed {
     pub(crate) reaped: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct ProcessHandle {
+    control: Control,
+    state: watch::Receiver<io::ProcessState>,
+}
+
+impl ProcessHandle {
+    pub(crate) fn shutdown(&self) {
+        self.control.shutdown();
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        !matches!(*self.state.borrow(), io::ProcessState::Running)
+    }
+
+    pub(crate) fn was_reaped(&self) -> bool {
+        self.state.borrow().reaped()
+    }
+
+    pub(crate) async fn finished(&self) -> Result<Closed, TransportError> {
+        self.shutdown();
+        let mut state = self.state.clone();
+        let deadline = (*self.control.closing.borrow()).unwrap_or_else(Instant::now);
+        loop {
+            let current = *state.borrow_and_update();
+            match current {
+                io::ProcessState::Reaped => return Ok(Closed { reaped: true }),
+                io::ProcessState::ReapFailed => {
+                    return Err(TransportError::Io("child wait failed".to_owned()));
+                }
+                io::ProcessState::Running => {}
+            }
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => return Ok(Closed { reaped: state.borrow().reaped() }),
+                result = state.changed() => if result.is_err() { return Err(TransportError::Closed); },
+            }
+        }
+    }
+}
+
+struct SupervisedStdio {
+    reader: Option<Box<dyn AsyncRead + Unpin + Send>>,
+    writer: Option<Box<dyn AsyncWrite + Unpin + Send>>,
+    process: ProcessHandle,
+}
+
+impl SupervisedStdio {
+    fn new(mut child: tokio::process::Child, grace: Duration) -> Result<Self, TransportError> {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.is_some();
+        let control = control(grace);
+        let state = io::supervise(child, control.closing.subscribe());
+        let process = ProcessHandle { control, state };
+        if let (Some(stdin), Some(stdout), false) = (stdin, stdout, stderr) {
+            Ok(Self {
+                reader: Some(Box::new(stdout)),
+                writer: Some(Box::new(stdin)),
+                process,
+            })
+        } else {
+            process.shutdown();
+            Err(TransportError::Io(
+                "native child needs piped stdin/stdout and inherited stderr".to_owned(),
+            ))
+        }
+    }
+}
+
+impl Drop for SupervisedStdio {
+    fn drop(&mut self) {
+        if self.reader.is_some() || self.writer.is_some() {
+            self.process.shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) struct Driven<T> {
     pub(crate) output: T,
     pub(crate) closed: Closed,
@@ -206,6 +288,7 @@ impl Endpoint {
         Ok(receive.await.map_err(|_| TransportError::Closed)??.value)
     }
 
+    #[cfg(test)]
     pub(crate) async fn command(
         &self,
         name: String,
@@ -214,17 +297,27 @@ impl Endpoint {
         self.dispatch(Dispatch::Command { name, args }).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn dispatch(
         &self,
         operation: Dispatch,
     ) -> Result<DispatchTicket, TransportError> {
-        self.dispatch_to(operation, None).await
+        self.dispatch_to(operation, None, None).await
+    }
+
+    pub(crate) async fn dispatch_scoped(
+        &self,
+        operation: Dispatch,
+        capability: ScopeCapability,
+    ) -> Result<DispatchTicket, TransportError> {
+        self.dispatch_to(operation, None, Some(capability)).await
     }
 
     async fn dispatch_to(
         &self,
         operation: Dispatch,
         target: Option<RequestKey>,
+        capability: Option<ScopeCapability>,
     ) -> Result<DispatchTicket, TransportError> {
         let mode = self.control.admission.load(Ordering::SeqCst);
         if mode == 2 {
@@ -240,6 +333,7 @@ impl Endpoint {
             Intent::Dispatch {
                 operation,
                 target,
+                capability,
                 reply,
             },
             charge,
@@ -271,6 +365,13 @@ pub(crate) struct DispatchResult {
 
 pub(crate) struct DispatchTicket {
     terminal: oneshot::Receiver<Result<Charged<(Value, CallbackOutcome)>, TransportError>>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Retains the update channel until the dispatch ticket settles; inactive bindings do not consume updates"
+        )
+    )]
     updates: mpsc::Receiver<Charged<Value>>,
     cancelled: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -283,6 +384,7 @@ impl DispatchTicket {
         self.wake.notify_one();
     }
 
+    #[cfg(test)]
     pub(crate) async fn update(&mut self) -> Option<Value> {
         self.updates.recv().await.map(|value| value.value)
     }
@@ -306,24 +408,64 @@ impl Drop for DispatchTicket {
 }
 
 #[derive(Clone)]
+pub(crate) enum ScopeCapability {
+    Ordinary(crate::extensions::runtime::HandlerContext),
+    Command(Arc<crate::extensions::runner::ExtensionCommandContext>),
+}
+
+impl ScopeCapability {
+    fn ordinary(&self) -> &crate::extensions::runtime::HandlerContext {
+        match self {
+            Self::Ordinary(context) => context,
+            Self::Command(context) => context,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct RequestContext {
     endpoint: Endpoint,
     owner: RequestKey,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Retained transport metadata for prepared application integrations; native authority uses the actor-owned capability"
+        )
+    )]
     access: Access,
+    capability: Option<ScopeCapability>,
 }
 
 impl RequestContext {
+    #[cfg(test)]
     pub(crate) const fn access(&self) -> Access {
         self.access
     }
 
+    #[cfg(test)]
     pub(crate) async fn event(
         &self,
         channel: String,
         payload: Value,
     ) -> Result<DispatchTicket, TransportError> {
         self.endpoint
-            .dispatch_to(Dispatch::Event { channel, payload }, Some(self.owner))
+            .dispatch_to(Dispatch::Event { channel, payload }, Some(self.owner), None)
+            .await
+    }
+
+    pub(crate) async fn event_scoped(
+        &self,
+        channel: String,
+        payload: Value,
+        context: crate::extensions::runtime::HandlerContext,
+    ) -> Result<DispatchTicket, TransportError> {
+        self.endpoint
+            .dispatch_to(
+                Dispatch::Event { channel, payload },
+                Some(self.owner),
+                Some(ScopeCapability::Ordinary(context)),
+            )
             .await
     }
 
@@ -382,6 +524,13 @@ impl AppliedRequest {
         Ok(SetupCompletion { manager, outcome })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Prepared continuation transport remains outside the inactive new-session slice"
+        )
+    )]
     pub(crate) async fn with_session(
         &self,
         context: ContextSnapshot,
@@ -410,7 +559,18 @@ pub(crate) enum ApplicationRequest {
         action: LifecycleAction,
     },
     Message {
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Prepared awaited-message transport is rejected by the inactive application"
+            )
+        )]
         context: RequestContext,
+        #[expect(
+            dead_code,
+            reason = "Prepared awaited-message payload is retained for future application support"
+        )]
         message: AwaitedMessage,
     },
     Service {
@@ -444,6 +604,7 @@ enum Intent {
     Dispatch {
         operation: Dispatch,
         target: Option<RequestKey>,
+        capability: Option<ScopeCapability>,
         reply: oneshot::Sender<Result<DispatchTicket, TransportError>>,
     },
     Applied {
@@ -456,6 +617,13 @@ enum Intent {
         manager: ManagerTransfer,
         reply: Reply<(ManagerTransfer, CallbackOutcome)>,
     },
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Prepared continuation transport remains outside the inactive new-session slice"
+        )
+    )]
     Continuation {
         owner: RequestKey,
         generation: Generation,
@@ -470,42 +638,34 @@ pub(crate) struct Connection<'a> {
 }
 
 impl<'a> Connection<'a> {
+    #[cfg(test)]
     pub(crate) fn host(
-        mut child: tokio::process::Child,
+        child: tokio::process::Child,
         policy: TransportPolicy,
         application: &'a dyn LocalApplication,
     ) -> Result<Self, TransportError> {
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| TransportError::Io("missing piped stdin".into()));
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| TransportError::Io("missing piped stdout".into()));
-        let piped_stderr = child.stderr.is_some();
-        let control = control(policy.shutdown_grace);
-        let process = io::supervise(child, control.closing.subscribe());
-        if piped_stderr {
-            control.shutdown();
-            return Err(TransportError::Io(
-                "piped stderr is unsupported; inherit stderr to preserve diagnostics".into(),
-            ));
-        }
-        match (stdin, stdout) {
-            (Ok(stdin), Ok(stdout)) => Self::connect(
-                Box::new(stdout),
-                Box::new(stdin),
-                policy,
-                application,
-                control,
-                Some(process),
-            ),
-            (Err(error), _) | (_, Err(error)) => {
-                control.shutdown();
-                Err(error)
-            }
-        }
+        Self::supervised(
+            SupervisedStdio::new(child, policy.shutdown_grace)?,
+            policy,
+            application,
+        )
+    }
+
+    fn supervised(
+        mut parts: SupervisedStdio,
+        policy: TransportPolicy,
+        application: &'a dyn LocalApplication,
+    ) -> Result<Self, TransportError> {
+        let reader = parts.reader.take().ok_or(TransportError::Closed)?;
+        let writer = parts.writer.take().ok_or(TransportError::Closed)?;
+        Self::connect(
+            reader,
+            writer,
+            policy,
+            application,
+            parts.process.control.clone(),
+            Some(parts.process.state.clone()),
+        )
     }
 
     fn connect(
@@ -600,6 +760,7 @@ impl Drop for Driver<'_> {
 
 impl Driver<'_> {
     /// The driver must be polled wherever handle work is awaited.
+    #[cfg(test)]
     pub(crate) async fn drive_until<F: Future>(
         mut self,
         work: F,
@@ -950,6 +1111,11 @@ impl Driver<'_> {
             endpoint: self.endpoint.clone(),
             owner,
             access,
+            capability: self
+                .state
+                .calls
+                .get(&access.call)
+                .and_then(|call| call.capability.clone()),
         }
     }
 

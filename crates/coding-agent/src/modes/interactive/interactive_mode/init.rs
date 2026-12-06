@@ -270,7 +270,8 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 options.migrated_providers.join(", ")
             ));
         }
-        if let Some(error) = self.session().model_runtime().get_error() {
+        let model_error = self.session().model_runtime().get_error();
+        if let Some(error) = model_error {
             self.show_error(&format!("models.json error: {error}"));
         }
         if let Some(message) = &options.model_fallback_message {
@@ -411,11 +412,19 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Write the terminal title.
     pub fn update_terminal_title(&self) {
-        let session = self.session();
-        let manager = crate::core::agent_session::lock(&session.session_manager);
-        let cwd_basename = crate::utils::paths::basename_posix(manager.cwd());
-        let name = manager.get_session_name();
-        drop(manager);
+        let result = self.session().manager_read(|manager| {
+            (
+                crate::utils::paths::basename_posix(manager.cwd()),
+                manager.get_session_name(),
+            )
+        });
+        let (cwd_basename, name) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.show_manager_access_failure("terminal_title", error);
+                return;
+            }
+        };
         let title = name.map_or_else(
             || format!("{} - {cwd_basename}", crate::config::APP_TITLE),
             |name| format!("{} - {name} - {cwd_basename}", crate::config::APP_TITLE),
@@ -425,6 +434,16 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Apply the settings that change while the frame runs.
     pub fn apply_runtime_settings(&self) {
+        let result = self
+            .session()
+            .manager_read(|manager| manager.cwd().to_owned());
+        let cwd = match result {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                self.show_manager_access_failure("runtime_settings", error);
+                return;
+            }
+        };
         let (
             padding,
             visible,
@@ -472,10 +491,6 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
         }));
         self.footer
             .set_auto_compact_enabled(self.session().auto_compaction_enabled());
-        let session = self.session();
-        let cwd = crate::core::agent_session::lock(&session.session_manager)
-            .cwd()
-            .to_owned();
         self.footer_data_provider.set_cwd(&cwd);
         self.apply_fullscreen_scrollbar_setting();
     }
@@ -581,7 +596,8 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_fullscreen_exit_output(),
         );
-        if let Some(mut runtime) = self.runtime_host.borrow_mut().take() {
+        let runtime = self.runtime_host.borrow_mut().take();
+        if let Some(mut runtime) = runtime {
             runtime.dispose().await;
         }
     }

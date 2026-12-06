@@ -136,6 +136,7 @@ impl RpcHarness {
         let runtime: AgentSessionRuntime<InMemorySettingsStorage> = create_agent_session_runtime(
             factory,
             CreateAgentSessionRuntimeOptions {
+                lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
                 cwd: fixture.cwd.clone(),
                 agent_dir: fixture.agent_dir.clone(),
                 session_manager,

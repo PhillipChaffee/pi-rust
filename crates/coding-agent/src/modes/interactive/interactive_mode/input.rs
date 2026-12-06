@@ -392,6 +392,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             if let Err(error) = self.drive(session.prompt(text, Some(options))).await {
                 self.show_error(&error);
             }
+            drop(session);
             self.update_pending_messages_display();
             self.tui.request_render(false);
             return;
@@ -403,6 +404,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
         if let Err(error) = self.drive(session.prompt(text, None)).await {
             self.show_error(&error);
         }
+        drop(session);
         self.tui.request_render(false);
     }
 
@@ -612,6 +614,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             }
         }
         *self.bash_component.borrow_mut() = None;
+        drop(session);
         self.tui.request_render(false);
     }
 
