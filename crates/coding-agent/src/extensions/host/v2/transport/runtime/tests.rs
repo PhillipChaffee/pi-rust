@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{Notify, watch};
 
-use super::super::support::{assert_pid_reaped, read_pid_file, wait_for_pid_exit};
+use super::super::support::{assert_pid_reaped, raw_frame, read_pid_file, wait_for_pid_exit};
 use super::super::{
     Access, ApplicationCompletion, ApplicationRequest, CallId, CallbackOutcome, DeclarationKind,
     Dispatch, DispatchTicket, Frame, Generation, LocalFuture, ProcessHandle, RemoteError,
@@ -531,11 +531,12 @@ async fn loader_bootstrap_diagnostics_preserve_version_protocol_io_and_capacity_
     let cwd = workdir.path().to_string_lossy().into_owned();
 
     let mut wrong_version = ScriptedPeer::new();
-    wrong_version.send(&Frame::Hello {
-        protocol_version: 1,
-        name: "wrong-version".to_owned(),
-        version: "1".to_owned(),
-    });
+    wrong_version.send_raw(&raw_frame(&json!({
+        "type": "hello",
+        "protocol_version": 1,
+        "name": "wrong-version",
+        "version": "1",
+    })));
     wrong_version.hang();
     wrong_version.seal();
 
@@ -576,8 +577,12 @@ async fn loader_bootstrap_diagnostics_preserve_version_protocol_io_and_capacity_
             let result = loader.load(&paths, &cwd, None).await;
             assert!(result.extensions.is_empty(), "{:?}", result.errors);
             assert_eq!(result.errors.len(), 4, "{:?}", result.errors);
-            assert_bootstrap_error(&result.errors[0].error, "wrong handshake phase or version");
+            assert_bootstrap_error(
+                &result.errors[0].error,
+                "v2 requires exact protocol_version 2",
+            );
             assert_bootstrap_error(&result.errors[1].error, "protocol error");
+            assert!(!result.errors[1].error.contains("protocol_version"));
             assert_bootstrap_error(&result.errors[2].error, "io error");
             assert_bootstrap_error(&result.errors[3].error, "capacity");
             pids.push(wrong_version.pid().await);

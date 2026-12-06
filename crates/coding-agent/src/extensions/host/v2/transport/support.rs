@@ -88,6 +88,15 @@ pub(super) fn complete(value: u64, result: Value) -> Frame {
     }
 }
 
+pub(super) fn raw_frame(value: &Value) -> Vec<u8> {
+    let payload = pi_protocol::encode_cbor(
+        &super::super::super::json_to_cbor(value),
+        &pi_protocol::CborOptions::default(),
+    )
+    .expect("raw CBOR payload");
+    pi_protocol::encode_frame(&payload).expect("raw length-prefixed frame")
+}
+
 pub(super) fn snapshot(cwd: &str) -> ContextSnapshot {
     ContextSnapshot {
         cwd: cwd.into(),

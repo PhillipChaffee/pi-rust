@@ -55,7 +55,7 @@ async fn read(peer: &mut DuplexStream) -> Frame {
 }
 
 async fn handshake(peer: &mut DuplexStream) {
-    send_hello(peer, 2, "fixture").await;
+    send_hello(peer, "fixture").await;
     assert!(matches!(
         read(peer).await,
         Frame::Welcome {
@@ -107,11 +107,11 @@ async fn retired(peer: &mut DuplexStream, root: u64) {
         Frame::ScopeRetired { scope: ScopeId::Dispatch(id), reason: RetireReason::Completed } if id == call(root)));
 }
 
-async fn send_hello(peer: &mut DuplexStream, protocol_version: u64, name: &str) {
+async fn send_hello(peer: &mut DuplexStream, name: &str) {
     send(
         peer,
         Frame::Hello {
-            protocol_version,
+            protocol_version: PROTOCOL_VERSION,
             name: name.into(),
             version: "1".into(),
         },
@@ -996,15 +996,27 @@ async fn piped_stderr_rejection_supervises_and_reaps_lingering_child() {
 async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
     let (driver_result, declarations) =
         run_bootstrap_failure(TransportPolicy::default(), async |peer| {
-            send_hello(peer, 1, "wrong-version").await;
+            peer.write_all(&raw_frame(&json!({
+                "type": "hello",
+                "protocol_version": 1,
+                "name": "wrong-version",
+                "version": "1",
+            })))
+            .await
+            .expect("wrong-version bytes");
+            peer.flush().await.expect("flush");
         })
         .await;
     assert!(matches!(
         declarations,
         Err(TransportError::Protocol(ref message))
-            if message.contains("wrong handshake phase or version")
+            if message.contains("v2 requires exact protocol_version 2")
     ));
-    assert!(matches!(driver_result, Err(TransportError::Protocol(_))));
+    assert!(matches!(
+        driver_result,
+        Err(TransportError::Protocol(ref message))
+            if message.contains("v2 requires exact protocol_version 2")
+    ));
 
     let (driver_result, declarations) =
         run_bootstrap_failure(TransportPolicy::default(), async |peer| {
@@ -1014,12 +1026,18 @@ async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
             peer.flush().await.expect("flush");
         })
         .await;
-    assert!(matches!(declarations, Err(TransportError::Protocol(_))));
-    assert!(matches!(driver_result, Err(TransportError::Protocol(_))));
+    assert!(matches!(
+        declarations,
+        Err(TransportError::Protocol(ref message)) if !message.contains("protocol_version")
+    ));
+    assert!(matches!(
+        driver_result,
+        Err(TransportError::Protocol(ref message)) if !message.contains("protocol_version")
+    ));
 
     let (driver_result, declarations) =
         run_bootstrap_failure(TransportPolicy::default(), async |peer| {
-            send_hello(peer, 2, "eof").await;
+            send_hello(peer, "eof").await;
             let _ = read(peer).await;
             peer.shutdown().await.expect("eof");
         })
@@ -1035,7 +1053,7 @@ async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
         ..TransportPolicy::default()
     };
     let (driver_result, declarations) = run_bootstrap_failure(policy, async |peer| {
-        send_hello(peer, 2, "capacity").await;
+        send_hello(peer, "capacity").await;
         let _ = read(peer).await;
         for _ in 0..2 {
             send(
@@ -1395,7 +1413,7 @@ async fn declarations_are_delivered_with_bounded_storage() {
         &application,
         TransportPolicy::default(),
         async |peer| {
-            send_hello(peer, 2, "declarations").await;
+            send_hello(peer, "declarations").await;
             let _ = read(peer).await;
             send(
                 peer,
