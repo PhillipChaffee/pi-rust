@@ -26,21 +26,6 @@ async fn call(peer: &mut Peer, owner: Owner, object: ObjectId) -> Result<Request
     .await
 }
 
-async fn value(peer: &mut Peer, request: Request, expected: Value) -> Result<()> {
-    assert_eq!(
-        peer.read().await?,
-        Message::Reply {
-            generation: Generation(1),
-            request,
-            outcome: Outcome::Value {
-                payload: Payload::Data(expected),
-                offers: Vec::new(),
-            },
-        }
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn encoded_generic_publication_error_fences_uncertain_source() -> Result<()> {
     publication_failure(Outcome::Error {
@@ -55,13 +40,11 @@ async fn encoded_cancelled_publication_fences_uncertain_source() -> Result<()> {
 }
 
 async fn publication_failure(outcome: Outcome) -> Result<()> {
-    let mut service = ServiceBuilder::singleton("fixture.uncertain-publication")?;
-    let write = service.method::<(), Data<bool>>("write")?;
-    let service = service.finish()?;
+    let (service, write) =
+        singleton_method::<(), Data<bool>>("fixture.uncertain-publication", "write")?;
     let facet = FacetDefinition::new("fixture.uncertain-publication.facet", move |setup| {
         let source = setup.local_state(json!({"a":0,"b":0}))?;
-        let mut implementation = service.implementation();
-        implementation.method(&write, move |context, ()| {
+        provide_method(setup, &service, &write, move |context, ()| {
             let source = source.clone();
             Box::pin(async move {
                 let first = source
@@ -78,17 +61,11 @@ async fn publication_failure(outcome: Outcome) -> Result<()> {
                 assert_eq!(second, Err(PluginError::Retired));
                 Ok(Data(true))
             })
-        })?;
-        setup.provide(&service, implementation)
+        })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     bounded(async move {
         let peer = async move {
-            let mut peer = Peer {
-                io: host_io,
-                next: 0,
-            };
             let plans = peer.prepare().await?;
             let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
             let owner = peer.activate(plan).await?;
@@ -111,10 +88,10 @@ async fn publication_failure(outcome: Outcome) -> Result<()> {
             );
             peer.reply(request, outcome).await?;
             // The peer has not applied a=1. A b-only revision cannot recover it.
-            value(&mut peer, write, json!(true)).await?;
+            expect_value(&mut peer, write, json!(true)).await?;
             peer.dispose(owner).await
         };
-        let (child, peer) = tokio::join!(serve_over(definition(facet)?, input, output), peer);
+        let (child, peer) = tokio::join!(child, peer);
         peer?;
         child
     })
@@ -140,14 +117,9 @@ async fn encoded_caught_partial_provide_never_grants_undeclared_method() -> Resu
         assert!(setup.provide(&service, implementation).is_err());
         Ok(())
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     bounded(async move {
         let peer = async move {
-            let mut peer = Peer {
-                io: host_io,
-                next: 0,
-            };
             let plans = peer.prepare().await?;
             let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
             assert!(plan.declarations.is_empty());
@@ -166,7 +138,7 @@ async fn encoded_caught_partial_provide_never_grants_undeclared_method() -> Resu
             );
             Ok::<_, PluginError>(())
         };
-        let (child, peer) = tokio::join!(serve_over(definition(facet)?, input, output), peer);
+        let (child, peer) = tokio::join!(child, peer);
         peer?;
         assert_eq!(executions.get(), 0);
         assert_eq!(child, Err(protocol("undeclared method object")));
@@ -201,24 +173,17 @@ async fn encoded_retirement_joins_in_progress_resource_cleanup() -> Result<()> {
             })
         })
     });
-    let mut service = ServiceBuilder::singleton("fixture.cleanup-survivor")?;
-    let ping = service.method::<(), Data<bool>>("ping")?;
-    let service = service.finish()?;
+    let (service, ping) = singleton_method::<(), Data<bool>>("fixture.cleanup-survivor", "ping")?;
     let survivor = FacetDefinition::new("fixture.cleanup-survivor.facet", move |setup| {
-        let mut implementation = service.implementation();
-        implementation.method(&ping, |_, ()| Box::pin(async { Ok(Data(true)) }))?;
-        setup.provide(&service, implementation)
+        provide_method(setup, &service, &ping, |_, ()| {
+            Box::pin(async { Ok(Data(true)) })
+        })
     });
     let definition = PluginDefinition::new("fixture.native", "release-1", "bridge-1")?
         .entry(PluginEntry::Session, vec![facet, survivor])?;
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
+    let (child, mut peer) = connected_fixture(definition);
     bounded(async move {
         let peer = async move {
-            let mut peer = Peer {
-                io: host_io,
-                next: 0,
-            };
             let plans = peer.prepare().await?;
             let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
             let object = plan
@@ -291,7 +256,7 @@ async fn encoded_retirement_joins_in_progress_resource_cleanup() -> Result<()> {
             assert_eq!(finished.get(), 1);
             peer.dispose(surviving_owner).await
         };
-        let (child, peer) = tokio::join!(serve_over(definition, input, output), peer);
+        let (child, peer) = tokio::join!(child, peer);
         peer?;
         child
     })
@@ -300,33 +265,26 @@ async fn encoded_retirement_joins_in_progress_resource_cleanup() -> Result<()> {
 
 #[tokio::test]
 async fn encoded_sequential_calls_do_not_exhaust_live_request_capacity() -> Result<()> {
-    let mut service = ServiceBuilder::singleton("fixture.request-churn")?;
-    let ping = service.method::<(), Data<bool>>("ping")?;
-    let service = service.finish()?;
+    let (service, ping) = singleton_method::<(), Data<bool>>("fixture.request-churn", "ping")?;
     let facet = FacetDefinition::new("fixture.request-churn.facet", move |setup| {
-        let mut implementation = service.implementation();
-        implementation.method(&ping, |_, ()| Box::pin(async { Ok(Data(true)) }))?;
-        setup.provide(&service, implementation)
+        provide_method(setup, &service, &ping, |_, ()| {
+            Box::pin(async { Ok(Data(true)) })
+        })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     bounded(async move {
         let peer = async move {
-            let mut peer = Peer {
-                io: host_io,
-                next: 0,
-            };
             let plans = peer.prepare().await?;
             let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
             let owner = peer.activate(plan).await?;
             let object = method(plan, "ping")?;
             for _ in 0..=wire::LIMIT {
                 let request = call(&mut peer, owner, object).await?;
-                value(&mut peer, request, json!(true)).await?;
+                expect_value(&mut peer, request, json!(true)).await?;
             }
             peer.dispose(owner).await
         };
-        let (child, peer) = tokio::join!(serve_over(definition(facet)?, input, output), peer);
+        let (child, peer) = tokio::join!(child, peer);
         peer?;
         child
     })
@@ -347,29 +305,23 @@ async fn encoded_cancelled_release_allows_exact_lease_cleanup_retry() -> Result<
 }
 
 async fn release_failure(outcome: Outcome) -> Result<()> {
-    let mut service = ServiceBuilder::singleton("fixture.release-retry")?;
-    let release = service.method::<(Callback<(), Data<bool>>,), Data<bool>>("release")?;
-    let service = service.finish()?;
+    let (service, release) = singleton_method::<(Callback<(), Data<bool>>,), Data<bool>>(
+        "fixture.release-retry",
+        "release",
+    )?;
     let facet = FacetDefinition::new("fixture.release-retry.facet", move |setup| {
-        let mut implementation = service.implementation();
-        implementation.method(&release, |_, (callback,)| {
+        provide_method(setup, &service, &release, |_, (callback,)| {
             Box::pin(async move {
                 let retained = callback.clone();
                 assert!(callback.release().await.is_err());
                 retained.release().await?;
                 Ok(Data(true))
             })
-        })?;
-        setup.provide(&service, implementation)
+        })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     bounded(async move {
         let peer = async move {
-            let mut peer = Peer {
-                io: host_io,
-                next: 0,
-            };
             let plans = peer.prepare().await?;
             let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
             let owner = peer.activate(plan).await?;
@@ -409,10 +361,10 @@ async fn release_failure(outcome: Outcome) -> Result<()> {
                 assert_eq!(actual, capability);
                 peer.reply(request, reply).await?;
             }
-            value(&mut peer, original, json!(true)).await?;
+            expect_value(&mut peer, original, json!(true)).await?;
             peer.dispose(owner).await
         };
-        let (child, peer) = tokio::join!(serve_over(definition(facet)?, input, output), peer);
+        let (child, peer) = tokio::join!(child, peer);
         peer?;
         child
     })
@@ -435,28 +387,16 @@ async fn encoded_retirement_releases_source_payload_without_breaking_retained_st
     let survivor = FacetDefinition::new("fixture.survivor", |_| Ok(()));
     let definition = PluginDefinition::new("fixture.native", "release-1", "bridge-1")?
         .entry(PluginEntry::Session, vec![retired, survivor])?;
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
+    let (child, mut peer) = connected_fixture(definition);
     bounded(async move {
         let peer = async move {
-            let mut peer = Peer {
-                io: host_io,
-                next: 0,
-            };
             let plans = peer.prepare().await?;
             let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
             let other = plans.get(1).ok_or_else(|| protocol("missing survivor"))?;
             let owner = peer.activate(plan).await?;
             let survivor = peer.activate(other).await?;
             let retire = peer.request(owner, Operation::Retire).await?;
-            assert_eq!(
-                peer.read().await?,
-                Message::Reply {
-                    generation: Generation(1),
-                    request: retire,
-                    outcome: Outcome::Retired,
-                }
-            );
+            expect_outcome(&mut peer, retire, Outcome::Retired).await?;
             assert_eq!(
                 retained
                     .borrow()
@@ -476,7 +416,7 @@ async fn encoded_retirement_releases_source_payload_without_breaking_retained_st
             );
             peer.dispose(survivor).await
         };
-        let (child, peer) = tokio::join!(serve_over(definition, input, output), peer);
+        let (child, peer) = tokio::join!(child, peer);
         peer?;
         child
     })

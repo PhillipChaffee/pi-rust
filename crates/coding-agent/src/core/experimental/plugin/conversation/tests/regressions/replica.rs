@@ -12,15 +12,13 @@ async fn encoded_retirement_reclaims_replica_payload_while_other_facet_survives(
     let mut host = ServiceBuilder::singleton("fixture.replica-host")?;
     let state = host.state::<Value>("state")?;
     let host = host.finish()?;
-    let mut service = ServiceBuilder::singleton("fixture.replica-consumer")?;
-    let subscribe = service.method::<(), Data<bool>>("subscribe")?;
-    let service = service.finish()?;
+    let (service, subscribe) =
+        singleton_method::<(), Data<bool>>("fixture.replica-consumer", "subscribe")?;
     let facet = FacetDefinition::new("fixture.replica-consumer.facet", move |setup| {
         let requirement = setup.use_service(&host)?;
-        let mut implementation = service.implementation();
         let state = state.clone();
         let retained = retained.clone();
-        implementation.method(&subscribe, move |context, ()| {
+        provide_method(setup, &service, &subscribe, move |context, ()| {
             let state = state.clone();
             let requirement = requirement.clone();
             let retained = retained.clone();
@@ -33,8 +31,7 @@ async fn encoded_retirement_reclaims_replica_payload_while_other_facet_survives(
                 *retained.borrow_mut() = Some(subscription);
                 Ok(Data(true))
             })
-        })?;
-        setup.provide(&service, implementation)
+        })
     });
     let survivor = FacetDefinition::new("fixture.replica-survivor", |_| Ok(()));
     let definition = PluginDefinition::new("fixture.native", "release-1", "bridge-1")?
@@ -86,16 +83,9 @@ async fn encoded_retirement_reclaims_replica_payload_while_other_facet_survives(
                     sequence: 0,
                 }
             );
-            value(&mut peer, original, json!(true)).await?;
+            expect_value(&mut peer, original, json!(true)).await?;
             let retire = peer.request(owner, Operation::Retire).await?;
-            assert_eq!(
-                peer.read().await?,
-                Message::Reply {
-                    generation: Generation(1),
-                    request: retire,
-                    outcome: Outcome::Retired,
-                }
-            );
+            expect_outcome(&mut peer, retire, Outcome::Retired).await?;
             subscription_handle.borrow_mut().take();
             // EOF ends only the driver; inspect before fail() destroys the whole generation.
             peer.io

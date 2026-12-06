@@ -84,14 +84,7 @@ async fn encoded_explicit_cancel_does_not_stop_resource_cleanup() -> Result<()> 
                 settled: false,
             }
         );
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: dispose,
-                outcome: Outcome::Cancelled,
-            }
-        );
+        expect_outcome(&mut peer, dispose, Outcome::Cancelled).await?;
         let ping = peer
             .request(
                 owner,
@@ -119,14 +112,7 @@ async fn encoded_explicit_cancel_does_not_stop_resource_cleanup() -> Result<()> 
         let repeated = peer
             .request(owner, Operation::DisposeResource { object })
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: repeated,
-                outcome: Outcome::ResourceDisposed,
-            }
-        );
+        expect_outcome(&mut peer, repeated, Outcome::ResourceDisposed).await?;
         assert_eq!(fixture.count.get(), 1);
         peer.dispose(owner).await
     };

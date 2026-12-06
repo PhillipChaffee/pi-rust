@@ -2,10 +2,6 @@ use super::*;
 use crate::experimental::plugin::{LocalValue, State};
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the encoded trace includes origin completion, retained invocation, and idempotent release"
-)]
 async fn encoded_callback_result_retains_lease_until_release() -> Result<()> {
     let (service, make) = singleton_method::<(), Callback<(Data<String>,), Presence<Data<Value>>>>(
         "fixture.callback-result",
@@ -99,14 +95,7 @@ async fn encoded_callback_result_retains_lease_until_release() -> Result<()> {
                     },
                 )
                 .await?;
-            assert_eq!(
-                peer.read().await?,
-                Message::Reply {
-                    generation: Generation(1),
-                    request: release,
-                    outcome: Outcome::Released
-                }
-            );
+            expect_outcome(&mut peer, release, Outcome::Released).await?;
         }
         peer.dispose(owner).await
     };
@@ -236,17 +225,7 @@ async fn encoded_delivery_failed_consumes_sequence_without_replay() -> Result<()
             },
         )
         .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: run,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, run, json!(true)).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -536,17 +515,7 @@ async fn encoded_local_read_uses_actual_old_then_new_object() -> Result<()> {
             },
         )
         .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: read,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(20)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, read, json!(20)).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -636,17 +605,7 @@ async fn encoded_imported_callback_argument_survives_caller_and_clones_share_rel
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: register,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(Value::Null),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, register, Value::Null).await?;
         let use_saved = peer
             .request(
                 owner,
@@ -692,17 +651,7 @@ async fn encoded_imported_callback_argument_survives_caller_and_clones_share_rel
         };
         assert_eq!(actual, capability);
         peer.reply(release, Outcome::Released).await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: use_saved,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, use_saved, json!(true)).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -768,14 +717,7 @@ async fn coalesced_cancellation_before_dispatch_never_executes_the_method() -> R
                 settled: false
             }
         );
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request,
-                outcome: Outcome::Cancelled
-            }
-        );
+        expect_outcome(&mut peer, request, Outcome::Cancelled).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -793,10 +735,6 @@ impl Drop for CallbackDrop {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "two receiver leases must be proved independent while retaining one actual closure"
-)]
 async fn encoded_separate_callback_leases_release_one_closure_exactly_once() -> Result<()> {
     type BooleanCallback = Callback<(), Data<bool>>;
     let drops = Rc::new(std::cell::Cell::new(0));
@@ -860,14 +798,7 @@ async fn encoded_separate_callback_leases_release_one_closure_exactly_once() -> 
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: release,
-                outcome: Outcome::Released
-            }
-        );
+        expect_outcome(&mut peer, release, Outcome::Released).await?;
         assert_eq!(peer_drops.get(), 0);
         let invoke = peer
             .request(
@@ -879,17 +810,7 @@ async fn encoded_separate_callback_leases_release_one_closure_exactly_once() -> 
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: invoke,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, invoke, json!(true)).await?;
         let release = peer
             .request(
                 owner,
@@ -898,14 +819,7 @@ async fn encoded_separate_callback_leases_release_one_closure_exactly_once() -> 
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: release,
-                outcome: Outcome::Released
-            }
-        );
+        expect_outcome(&mut peer, release, Outcome::Released).await?;
         assert_eq!(peer_drops.get(), 1);
         peer.dispose(owner).await
     };
@@ -924,10 +838,6 @@ async fn encoded_delegation_and_bad_data_refuse_without_leaking_imported_leases(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "both typed-codec failure and denied delegation must prove correlated refusal and lease release"
-)]
 async fn callback_boundary(malformed: bool) -> Result<()> {
     type BooleanCallback = Callback<(), Data<bool>>;
     let executed = Rc::new(std::cell::Cell::new(0));
@@ -1018,17 +928,7 @@ async fn callback_boundary(malformed: bool) -> Result<()> {
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: ping,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, ping, json!(true)).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -1163,17 +1063,7 @@ async fn encoded_dropped_caller_cancels_once_and_retained_callback_stays_live() 
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: retained,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, retained, json!(true)).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -1314,17 +1204,7 @@ async fn encoded_cancel_after_reply_acceptance_releases_unreceived_callback() ->
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: ping,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, ping, json!(true)).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);

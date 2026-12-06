@@ -122,23 +122,9 @@ impl Peer {
         let bind = self
             .request(owner, Operation::Bind { uses, spawners })
             .await?;
-        assert_eq!(
-            self.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: bind,
-                outcome: Outcome::Bound
-            }
-        );
+        expect_outcome(self, bind, Outcome::Bound).await?;
         let activate = self.request(owner, Operation::Activate).await?;
-        assert_eq!(
-            self.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: activate,
-                outcome: Outcome::Activated
-            }
-        );
+        expect_outcome(self, activate, Outcome::Activated).await?;
         Ok(owner)
     }
     async fn dispose(&mut self, _owner: Owner) -> Result<()> {
@@ -152,14 +138,7 @@ impl Peer {
             request,
         })
         .await?;
-        assert_eq!(
-            self.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request,
-                outcome: Outcome::Disposed
-            }
-        );
+        expect_outcome(self, request, Outcome::Disposed).await?;
         self.send(Message::Close {
             generation: Generation(1),
         })
@@ -217,6 +196,30 @@ fn provide_method<A: Arguments, R: NativePayload>(
     let mut implementation = service.implementation();
     implementation.method(method, body)?;
     setup.provide(service, implementation)
+}
+
+async fn expect_outcome(peer: &mut Peer, request: Request, outcome: Outcome) -> Result<()> {
+    assert_eq!(
+        peer.read().await?,
+        Message::Reply {
+            generation: Generation(1),
+            request,
+            outcome,
+        }
+    );
+    Ok(())
+}
+
+async fn expect_value(peer: &mut Peer, request: Request, expected: Value) -> Result<()> {
+    expect_outcome(
+        peer,
+        request,
+        Outcome::Value {
+            payload: Payload::Data(expected),
+            offers: Vec::new(),
+        },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -316,17 +319,7 @@ async fn encoded_nested_reentry_and_original_publication_barrier() -> Result<()>
             },
         )
         .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: callback,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!("nested-result")),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, callback, json!("nested-result")).await?;
         peer.reply(
             outer,
             Outcome::Value {
@@ -371,14 +364,7 @@ async fn encoded_nested_reentry_and_original_publication_barrier() -> Result<()>
         let release = peer
             .request(owner, Operation::Release { capability })
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: release,
-                outcome: Outcome::Released
-            }
-        );
+        expect_outcome(&mut peer, release, Outcome::Released).await?;
         peer.reply(
             nested,
             Outcome::Value {

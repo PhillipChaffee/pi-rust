@@ -2,17 +2,13 @@ use super::*;
 
 #[tokio::test]
 async fn encoded_sequential_released_imports_do_not_exhaust_lease_capacity() -> Result<()> {
-    let mut host = ServiceBuilder::singleton("fixture.lease-factory")?;
-    let make = host.method::<(), Callback<(), Data<bool>>>("make")?;
-    let host = host.finish()?;
-    let mut service = ServiceBuilder::singleton("fixture.lease-churn")?;
-    let run = service.method::<(), Data<bool>>("run")?;
-    let service = service.finish()?;
+    let (host, make) =
+        singleton_method::<(), Callback<(), Data<bool>>>("fixture.lease-factory", "make")?;
+    let (service, run) = singleton_method::<(), Data<bool>>("fixture.lease-churn", "run")?;
     let facet = FacetDefinition::new("fixture.lease-churn.facet", move |setup| {
         let requirement = setup.use_service(&host)?;
-        let mut implementation = service.implementation();
         let make = make.clone();
-        implementation.method(&run, move |context, ()| {
+        provide_method(setup, &service, &run, move |context, ()| {
             let requirement = requirement.clone();
             let make = make.clone();
             Box::pin(async move {
@@ -23,17 +19,11 @@ async fn encoded_sequential_released_imports_do_not_exhaust_lease_capacity() -> 
                 }
                 Ok(Data(true))
             })
-        })?;
-        setup.provide(&service, implementation)
+        })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     bounded(async move {
         let peer = async move {
-            let mut peer = Peer {
-                io: host_io,
-                next: 0,
-            };
             let plans = peer.prepare().await?;
             let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
             let owner = peer.activate(plan).await?;
@@ -79,10 +69,10 @@ async fn encoded_sequential_released_imports_do_not_exhaust_lease_capacity() -> 
                 assert_eq!(actual, capability);
                 peer.reply(request, Outcome::Released).await?;
             }
-            value(&mut peer, original, json!(true)).await?;
+            expect_value(&mut peer, original, json!(true)).await?;
             peer.dispose(owner).await
         };
-        let (child, peer) = tokio::join!(serve_over(definition(facet)?, input, output), peer);
+        let (child, peer) = tokio::join!(child, peer);
         peer?;
         child
     })

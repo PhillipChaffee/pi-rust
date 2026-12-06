@@ -50,14 +50,7 @@ async fn encoded_observation_grants_reentry_and_retirement_fences_its_callback()
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: bind,
-                outcome: Outcome::Bound
-            }
-        );
+        expect_outcome(&mut peer, bind, Outcome::Bound).await?;
         let instance = InstanceId(501);
         let subscription = SubscriptionId(601);
         let capability =
@@ -68,14 +61,7 @@ async fn encoded_observation_grants_reentry_and_retirement_fences_its_callback()
         let close = peer
             .request(owner, Operation::ObservationClose { subscription })
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: close,
-                outcome: Outcome::ObservationClosed
-            }
-        );
+        expect_outcome(&mut peer, close, Outcome::ObservationClosed).await?;
         let stale = peer
             .request(
                 Owner::Observation {
@@ -113,26 +99,9 @@ async fn encoded_observation_grants_reentry_and_retirement_fences_its_callback()
                 },
             )
             .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: live,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, live, json!(true)).await?;
         let activate = peer.request(owner, Operation::Activate).await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: activate,
-                outcome: Outcome::Activated
-            }
-        );
+        expect_outcome(&mut peer, activate, Outcome::Activated).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -357,17 +326,7 @@ async fn encoded_snapshot_installation_precedes_updates_without_waiting_for_next
         };
         assert_eq!(closed, subscription);
         peer.reply(close, Outcome::Unsubscribed).await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: original,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!([{"count":0}, {"count":1}])),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, original, json!([{"count":0}, {"count":1}])).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -545,30 +504,10 @@ async fn encoded_runtime_resources_wait_for_acks_and_close_exact_instances() -> 
                     },
                 )
                 .await?;
-            assert_eq!(
-                peer.read().await?,
-                Message::Reply {
-                    generation: Generation(1),
-                    request: invocation,
-                    outcome: Outcome::Value {
-                        payload: Payload::Data(json!("live")),
-                        offers: Vec::new()
-                    }
-                }
-            );
+            expect_value(&mut peer, invocation, json!("live")).await?;
             peer.reply(close, Outcome::InstanceClosed).await?;
         }
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: original,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, original, json!(true)).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -591,17 +530,7 @@ async fn progress_before_resource_ack(peer: &mut Peer, owner: Owner, plan: &Plan
             },
         )
         .await?;
-    assert_eq!(
-        peer.read().await?,
-        Message::Reply {
-            generation: Generation(1),
-            request: ping,
-            outcome: Outcome::Value {
-                payload: Payload::Data(json!(true)),
-                offers: Vec::new()
-            }
-        }
-    );
+    expect_value(peer, ping, json!(true)).await?;
     Ok(())
 }
 
@@ -1078,17 +1007,12 @@ async fn encoded_source_unavailable_orders_delivery_before_explicit_rebinding() 
         };
         assert_eq!(closed, replacement);
         peer.reply(close, Outcome::Unsubscribed).await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: original,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!([{"count":0},{"count":1},{"count":2}])),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(
+            &mut peer,
+            original,
+            json!([{"count":0},{"count":1},{"count":2}]),
+        )
+        .await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);
@@ -1231,17 +1155,7 @@ async fn encoded_keyed_method_writes_a_captured_facet_producer_without_rebinding
             },
         )
         .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: update,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, update, json!(true)).await?;
         peer.reply(close, Outcome::InstanceClosed).await?;
         let Message::Request {
             request: publication,
@@ -1261,17 +1175,7 @@ async fn encoded_keyed_method_writes_a_captured_facet_producer_without_rebinding
             },
         )
         .await?;
-        assert_eq!(
-            peer.read().await?,
-            Message::Reply {
-                generation: Generation(1),
-                request: original,
-                outcome: Outcome::Value {
-                    payload: Payload::Data(json!(true)),
-                    offers: Vec::new()
-                }
-            }
-        );
+        expect_value(&mut peer, original, json!(true)).await?;
         peer.dispose(owner).await
     };
     let (child, peer) = tokio::join!(child, peer);

@@ -1,17 +1,5 @@
 use super::*;
 
-async fn expect_outcome(peer: &mut Peer, request: Request, outcome: Outcome) -> Result<()> {
-    assert_eq!(
-        peer.read().await?,
-        Message::Reply {
-            generation: Generation(1),
-            request,
-            outcome,
-        }
-    );
-    Ok(())
-}
-
 async fn observation_event(
     peer: &mut Peer,
     owner: Owner,
