@@ -63,6 +63,13 @@ enum Life {
     Deactivating,
     Retired,
 }
+
+#[derive(Clone, Copy)]
+enum ObservationAdmission<'a> {
+    Added(&'a [InstanceId]),
+    Replaced { old: InstanceId, new: InstanceId },
+}
+
 #[derive(Clone)]
 struct Lease {
     owner: Owner,
@@ -860,7 +867,13 @@ impl Conversation {
                 if !candidate.observations_seen.insert(*subscription) {
                     return Err(protocol("reused observation subscription"));
                 }
-                self.observation_instances(candidate, owner, *object, *subscription, instances)?;
+                self.observation_instances(
+                    candidate,
+                    owner,
+                    *object,
+                    *subscription,
+                    ObservationAdmission::Added(instances),
+                )?;
             }
             Operation::Observed {
                 subscription,
@@ -880,7 +893,7 @@ impl Conversation {
                         owner,
                         *object,
                         *subscription,
-                        &[*instance],
+                        ObservationAdmission::Added(&[*instance]),
                     )?,
                     ObservationEvent::Closed { instance } => {
                         if !instances.contains(instance) {
@@ -896,7 +909,10 @@ impl Conversation {
                             owner,
                             *object,
                             *subscription,
-                            &[*new],
+                            ObservationAdmission::Replaced {
+                                old: *old,
+                                new: *new,
+                            },
                         )?;
                     }
                     ObservationEvent::Unavailable => {}
@@ -937,14 +953,32 @@ impl Conversation {
         owner: Owner,
         object: ObjectId,
         subscription: SubscriptionId,
-        instances: &[InstanceId],
+        admission: ObservationAdmission<'_>,
     ) -> Result<()> {
+        let (instances, retiring) = match &admission {
+            ObservationAdmission::Added(instances) => (*instances, 0),
+            ObservationAdmission::Replaced { old, new } => {
+                let scope = Owner::Observation {
+                    facet: owner.facet(),
+                    subscription,
+                    instance: *old,
+                };
+                if authority
+                    .owners
+                    .get(&scope)
+                    .is_none_or(|life| *life == Life::Retired)
+                {
+                    return Err(protocol("unknown or retired observed replacement"));
+                }
+                (std::slice::from_ref(new), 1)
+            }
+        };
         let admitted = authority
             .owners
             .values()
             .filter(|life| **life != Life::Retired)
             .count();
-        if admitted + instances.len() > wire::LIMIT
+        if admitted - retiring + instances.len() > wire::LIMIT
             || instances.iter().collect::<BTreeSet<_>>().len() != instances.len()
         {
             return Err(PluginError::Limit);

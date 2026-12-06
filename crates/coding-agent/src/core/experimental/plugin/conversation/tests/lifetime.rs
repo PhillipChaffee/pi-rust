@@ -59,7 +59,13 @@ fn observation_admission_preserves_live_limit_and_exact_retired_refusal() -> Res
         );
     }
     let admit = |authority: &Authority, instance| {
-        conversation.observation_instances(authority, owner, object, subscription, &[instance])
+        conversation.observation_instances(
+            authority,
+            owner,
+            object,
+            subscription,
+            ObservationAdmission::Added(&[instance]),
+        )
     };
     let mut authority = conversation.authority.clone();
     assert!(matches!(
@@ -162,6 +168,212 @@ async fn encoded_observation_churn_reclaims_capacity_but_refuses_exact_retired_i
     })
     .await
     .map_err(|_| protocol("observation lifetime fixture exceeded its failure bound"))?
+}
+
+fn saturated_observation() -> Result<(Conversation, Owner, SubscriptionId)> {
+    let mut conversation = Conversation::new();
+    let owner = Owner::Facet { facet: FacetId(1) };
+    let subscription = SubscriptionId(2);
+    let object = ObjectId(3);
+    conversation.recorded.objects.insert(
+        object,
+        Object::Observe {
+            owner,
+            service: ServiceBuilder::keyed("fixture.observation-replacement")?.finish()?,
+            body: Rc::new(|_, _, _| Box::pin(async { Ok(()) })),
+        },
+    );
+    conversation.authority.accepted = true;
+    conversation.authority.generation = Some(Generation(1));
+    conversation.authority.owners.insert(owner, Life::Active);
+    let mut instances = BTreeSet::new();
+    for index in 1..wire::LIMIT {
+        let instance =
+            InstanceId(u64::try_from(index).map_err(crate::experimental::plugin::codec)?);
+        instances.insert(instance);
+        conversation.authority.owners.insert(
+            Owner::Observation {
+                facet: owner.facet(),
+                subscription,
+                instance,
+            },
+            Life::Active,
+        );
+    }
+    conversation
+        .observations
+        .insert(subscription, (owner, object, instances));
+    Ok((conversation, owner, subscription))
+}
+
+fn admit_observed(
+    conversation: &Conversation,
+    owner: Owner,
+    subscription: SubscriptionId,
+    event: ObservationEvent,
+) -> Result<()> {
+    conversation.admit(
+        &mut conversation.authority.clone(),
+        Request {
+            issuer: Issuer::Host,
+            id: RequestId(1),
+        },
+        owner,
+        CancellationId(1),
+        &Operation::Observed {
+            subscription,
+            event,
+        },
+    )
+}
+
+#[test]
+fn saturated_observation_replacement_preserves_live_capacity() -> Result<()> {
+    let (mut conversation, owner, subscription) = saturated_observation()?;
+    let old = InstanceId(1);
+    let new = InstanceId(9000);
+    let event = ObservationEvent::Replaced { old, new };
+    admit_observed(&conversation, owner, subscription, event.clone())?;
+    assert!(matches!(
+        admit_observed(
+            &conversation,
+            owner,
+            subscription,
+            ObservationEvent::Spawned { instance: new },
+        ),
+        Err(PluginError::Limit)
+    ));
+    conversation.incoming(
+        Generation(1),
+        Request {
+            issuer: Issuer::Host,
+            id: RequestId(1),
+        },
+        owner,
+        CancellationId(1),
+        None,
+        Operation::Observed {
+            subscription,
+            event,
+        },
+    )?;
+    for (instance, life) in [(old, Life::Retired), (new, Life::Active)] {
+        assert_eq!(
+            conversation.authority.owners[&Owner::Observation {
+                facet: owner.facet(),
+                subscription,
+                instance,
+            }],
+            life
+        );
+        assert_eq!(
+            conversation.observations[&subscription]
+                .2
+                .contains(&instance),
+            life == Life::Active
+        );
+    }
+    assert_eq!(
+        conversation
+            .authority
+            .owners
+            .values()
+            .filter(|life| **life != Life::Retired)
+            .count(),
+        wire::LIMIT
+    );
+    Ok(())
+}
+
+#[test]
+fn observation_replacement_refuses_unknown_retired_and_foreign_old() -> Result<()> {
+    let old = InstanceId(1);
+    let scope = Owner::Observation {
+        facet: FacetId(1),
+        subscription: SubscriptionId(2),
+        instance: old,
+    };
+    for (life, location, present) in [
+        (None, scope, true),
+        (Some(Life::Retired), scope, true),
+        (
+            Some(Life::Active),
+            Owner::Observation {
+                facet: FacetId(1),
+                subscription: SubscriptionId(4),
+                instance: old,
+            },
+            true,
+        ),
+        (
+            Some(Life::Active),
+            Owner::Observation {
+                facet: FacetId(5),
+                subscription: SubscriptionId(2),
+                instance: old,
+            },
+            true,
+        ),
+        (Some(Life::Active), scope, false),
+    ] {
+        let (mut conversation, owner, subscription) = saturated_observation()?;
+        conversation.authority.owners.remove(&scope);
+        if let Some(life) = life {
+            conversation.authority.owners.insert(location, life);
+        }
+        if !present {
+            conversation
+                .observations
+                .get_mut(&subscription)
+                .ok_or_else(|| protocol("missing observation"))?
+                .2
+                .remove(&old);
+        }
+        let owners = conversation.authority.owners.clone();
+        let observations = conversation.observations.clone();
+        assert!(matches!(
+            admit_observed(
+                &conversation,
+                owner,
+                subscription,
+                ObservationEvent::Replaced {
+                    old,
+                    new: InstanceId(9000),
+                },
+            ),
+            Err(PluginError::Protocol(_))
+        ));
+        assert_eq!(conversation.authority.owners, owners);
+        assert_eq!(conversation.observations, observations);
+    }
+    Ok(())
+}
+
+#[test]
+fn saturated_observation_replacement_refuses_retired_new_identity() -> Result<()> {
+    let (mut conversation, owner, subscription) = saturated_observation()?;
+    let new = InstanceId(9000);
+    conversation.authority.owners.insert(
+        Owner::Observation {
+            facet: owner.facet(),
+            subscription,
+            instance: new,
+        },
+        Life::Retired,
+    );
+    assert!(matches!(
+        admit_observed(
+            &conversation,
+            owner,
+            subscription,
+            ObservationEvent::Replaced {
+                old: InstanceId(1),
+                new,
+            },
+        ),
+        Err(PluginError::Protocol(message)) if message.contains("reused observation incarnation")
+    ));
+    Ok(())
 }
 
 fn spawn_reply(
