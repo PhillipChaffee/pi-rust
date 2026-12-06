@@ -22,6 +22,7 @@ mod protocol_boundaries;
 mod regressions;
 mod rejection;
 mod resources;
+mod state_boundaries;
 mod subscriptions;
 
 struct Peer {

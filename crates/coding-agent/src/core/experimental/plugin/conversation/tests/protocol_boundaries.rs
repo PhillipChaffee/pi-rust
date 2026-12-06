@@ -1,5 +1,38 @@
 use super::*;
 
+#[tokio::test]
+async fn encoded_unknown_owner_refuses_a_request_without_running_activation() -> Result<()> {
+    let activated = Rc::new(std::cell::Cell::new(false));
+    let activation = activated.clone();
+    let facet = FacetDefinition::new("fixture.unknown-owner", move |setup| {
+        let activation = activation.clone();
+        setup.on_activate(move |_| {
+            let activation = activation.clone();
+            Box::pin(async move {
+                activation.set(true);
+                Ok(())
+            })
+        })
+    });
+    let (child, mut peer) = connected_fixture(definition(facet)?);
+    let peer = async move {
+        peer.prepare_one().await?;
+        peer.request(
+            Owner::Facet {
+                facet: FacetId(999),
+            },
+            Operation::Activate,
+        )
+        .await?;
+        peer.expect_eof().await
+    };
+    let (child, peer) = tokio::join!(child, peer);
+    peer?;
+    assert_eq!(child, Err(protocol("unknown owner")));
+    assert!(!activated.get());
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum InvalidRequest {
     LateBind,
