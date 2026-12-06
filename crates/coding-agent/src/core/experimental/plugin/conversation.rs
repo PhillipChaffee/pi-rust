@@ -1018,8 +1018,20 @@ impl Conversation {
                     Some(Object::Own { cleanup, .. }) => Some(cleanup.clone()),
                     _ => None,
                 };
+                let cleanup: LocalFuture<Result<()>> =
+                    Box::pin(run_cleanups(cleanup.into_iter().collect()));
+                let cleanup = cleanup.shared();
+                let detached = cleanup.clone();
+                self.running.push(Box::pin(async move {
+                    Completion {
+                        request: None,
+                        result: detached
+                            .await
+                            .map(|()| CompletionValue::Outcome(Outcome::ResourceDisposed)),
+                    }
+                }));
                 Box::pin(async move {
-                    run_cleanups(cleanup.into_iter().collect()).await?;
+                    cleanup.await?;
                     Ok(CompletionValue::Outcome(Outcome::ResourceDisposed))
                 })
             }
@@ -1247,8 +1259,7 @@ impl Conversation {
     }
     fn completed(&mut self, completion: Completion) -> Result<()> {
         let Some(request) = completion.request else {
-            self.orphan_cleanups
-                .retain(|cleanup| cleanup.borrow().is_some());
+            self.orphan_cleanups.retain(CleanupSlot::pending);
             return completion.result.map(|_| ());
         };
         if self.authority.disposal == Some((request, false)) {
@@ -1892,8 +1903,7 @@ impl Conversation {
     }
     fn detached_cleanup(&mut self, cleanup: Cleanup) -> Result<()> {
         let cleanup = cleanup_slot(cleanup);
-        self.orphan_cleanups
-            .retain(|cleanup| cleanup.borrow().is_some());
+        self.orphan_cleanups.retain(CleanupSlot::pending);
         self.orphan_cleanups.push(cleanup.clone());
         if self.orphan_cleanups.len() > wire::LIMIT {
             return Err(PluginError::Limit);
@@ -2582,7 +2592,7 @@ impl Conversation {
 }
 
 fn cleanup_slot(cleanup: Cleanup) -> CleanupSlot {
-    Rc::new(std::cell::RefCell::new(Some(cleanup)))
+    CleanupSlot::new(cleanup)
 }
 
 fn cleanup_error(errors: &mut Vec<String>, error: &PluginError) {
@@ -2602,10 +2612,7 @@ async fn run_cleanups(cleanups: Vec<CleanupSlot>) -> Result<()> {
     let future = async move {
         let mut errors = Vec::new();
         for cleanup in cleanups {
-            let cleanup = cleanup.borrow_mut().take();
-            if let Some(cleanup) = cleanup
-                && let Err(error) = cleanup().await
-            {
+            if let Err(error) = cleanup.run().await {
                 cleanup_error(&mut errors, &error);
             }
         }
@@ -2619,10 +2626,8 @@ async fn run_cleanups(cleanups: Vec<CleanupSlot>) -> Result<()> {
         .await
         .unwrap_or_else(|_| {
             for slot in unattempted {
-                let cleanup = slot.borrow_mut().take();
-                if let Some(cleanup) = cleanup {
-                    let _ = cleanup().now_or_never();
-                }
+                let _ = slot.run().now_or_never();
+                slot.expire();
             }
             Err(PluginError::Remote(
                 "plugin cleanup grace expired; remaining cleanup was attempted without waiting"

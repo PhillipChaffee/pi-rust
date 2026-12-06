@@ -150,7 +150,58 @@ impl fmt::Debug for Spawner {
 }
 
 pub(super) type Cleanup = Box<dyn FnOnce() -> LocalFuture<Result<()>>>;
-pub(super) type CleanupSlot = Rc<std::cell::RefCell<Option<Cleanup>>>;
+#[derive(Clone)]
+pub(super) struct CleanupSlot(Rc<std::cell::RefCell<CleanupState>>);
+enum CleanupState {
+    Ready(Cleanup),
+    Running(futures_util::future::Shared<LocalFuture<Result<()>>>),
+    Done(Result<()>),
+}
+impl CleanupSlot {
+    pub(super) fn new(cleanup: Cleanup) -> Self {
+        Self(Rc::new(std::cell::RefCell::new(CleanupState::Ready(
+            cleanup,
+        ))))
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !matches!(*self.0.borrow(), CleanupState::Done(_))
+    }
+
+    pub(super) fn expire(&self) {
+        if self.pending() {
+            *self.0.borrow_mut() = CleanupState::Done(Err(PluginError::Remote(
+                "plugin cleanup grace expired".into(),
+            )));
+        }
+    }
+
+    pub(super) async fn run(&self) -> Result<()> {
+        use futures_util::FutureExt as _;
+        let run = {
+            let mut state = self.0.borrow_mut();
+            match std::mem::replace(&mut *state, CleanupState::Done(Ok(()))) {
+                CleanupState::Done(result) => {
+                    *state = CleanupState::Done(result.clone());
+                    return result;
+                }
+                CleanupState::Running(run) => {
+                    *state = CleanupState::Running(run.clone());
+                    run
+                }
+                CleanupState::Ready(cleanup) => {
+                    let future: LocalFuture<Result<()>> = Box::pin(async move { cleanup().await });
+                    let run = future.shared();
+                    *state = CleanupState::Running(run.clone());
+                    run
+                }
+            }
+        };
+        let result = run.await;
+        *self.0.borrow_mut() = CleanupState::Done(result.clone());
+        result
+    }
+}
 pub(super) type Activation = Rc<dyn Fn(Runtime) -> LocalFuture<Result<()>>>;
 pub(super) type Observation =
     Rc<dyn Fn(Runtime, ServiceView<Keyed>, Invocation) -> LocalFuture<Result<()>>>;
@@ -499,7 +550,7 @@ impl Setup<'_> {
     ) -> Result<()> {
         let object = self.recorded.object(Object::Own {
             owner: self.owner,
-            cleanup: Rc::new(std::cell::RefCell::new(Some(Box::new(cleanup)))),
+            cleanup: CleanupSlot::new(Box::new(cleanup)),
         })?;
         self.append(Declaration::Own { object })
     }
@@ -529,7 +580,7 @@ impl Setup<'_> {
     ) -> Result<()> {
         let object = self.recorded.object(Object::Deactivate {
             owner: self.owner,
-            cleanup: Rc::new(std::cell::RefCell::new(Some(Box::new(cleanup)))),
+            cleanup: CleanupSlot::new(Box::new(cleanup)),
         })?;
         self.append(Declaration::Deactivate { object })
     }
