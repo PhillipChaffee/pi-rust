@@ -17,9 +17,8 @@ use pi_agent_core::{Agent, AgentInitialState, AgentOptions};
 use pi_ai::auth::types::{ApiKeyAuth, AuthCheck, AuthType, ProviderAuth};
 use pi_ai::models::{Provider, ProviderModelError};
 use pi_ai::types::{
-    Api, AssistantBlock, AssistantMessage, Context, Message, Modality, Model, ModelCost,
-    ModelCostRates, ProviderId, SimpleStreamOptions, StopReason, StreamOptions, TextContent, Usage,
-    UserContent, UserMessage,
+    Api, AssistantBlock, AssistantMessage, Context, Message, Model, ProviderId,
+    SimpleStreamOptions, StopReason, StreamOptions, TextContent, Usage, UserContent, UserMessage,
 };
 use pi_ai::utils::event_stream::{AssistantMessageEventStream, assistant_message_event_stream};
 use tempfile::TempDir;
@@ -173,6 +172,50 @@ async fn run_at_barrier<F: Future>(
 
 type BarrierSlot = Arc<Mutex<Option<Barrier>>>;
 
+async fn await_barrier_slot(gate: &BarrierSlot) {
+    let barrier = lock(gate).take();
+    if let Some(barrier) = barrier {
+        barrier.enter_and_wait().await;
+    }
+}
+
+fn adopt_if_held(held: Option<(SessionManagerLease, SessionManager)>) {
+    if let Some((lease, manager)) = held {
+        lease.adopt(manager).expect("adopt");
+    }
+}
+
+fn adopt_and_assert_entries(
+    session: &Session,
+    held: Option<(SessionManagerLease, SessionManager)>,
+    expected: usize,
+) {
+    if let Some((lease, manager)) = held {
+        lease.adopt(manager).expect("adopt");
+        assert_eq!(
+            session
+                .manager_read(|manager| manager.entries().len())
+                .expect("entries"),
+            expected
+        );
+    }
+}
+
+fn assert_discovery_unchanged(
+    session: &Session,
+    skills_before: usize,
+    prompt_before: &str,
+    base_prompt_before: &str,
+) {
+    assert_eq!(
+        session.with_resource_loader(|loader| loader.get_skills().skills.len()),
+        skills_before
+    );
+    assert_eq!(session.system_prompt(), prompt_before);
+    assert_eq!(*lock(&session.base_system_prompt), base_prompt_before);
+    assert!(!session.system_prompt().contains("discovered-skill"));
+}
+
 #[derive(Clone, Debug)]
 struct RecordedError {
     event: String,
@@ -188,6 +231,31 @@ struct TestEnv {
 }
 
 impl TestEnv {
+    async fn minimal(initial_model: Model) -> Self {
+        Self::build(
+            Vec::new(),
+            None,
+            initial_model,
+            ThinkingLevel::Low,
+            Settings::new(),
+        )
+        .await
+    }
+
+    async fn with_extensions(
+        extensions: Vec<InlineExtension>,
+        skills_override: Option<SkillsOverrideFn>,
+    ) -> Self {
+        Self::build(
+            extensions,
+            skills_override,
+            anthropic_reasoning_model(),
+            ThinkingLevel::Low,
+            Settings::new(),
+        )
+        .await
+    }
+
     async fn build(
         extensions: Vec<InlineExtension>,
         skills_override: Option<SkillsOverrideFn>,
@@ -311,30 +379,15 @@ fn recording_error_listener(
 }
 
 fn test_model(provider: &str, id: &str, reasoning: bool) -> Model {
-    Model {
-        id: id.to_owned(),
-        name: id.to_owned(),
-        api: Api::from("openai-completions"),
-        provider: ProviderId(provider.to_owned()),
-        base_url: "https://example.test/v1".to_owned(),
-        reasoning,
-        thinking_level_map: None,
-        input: vec![Modality::Text],
-        cost: ModelCost {
-            rates: ModelCostRates {
-                input: 0.0,
-                output: 0.0,
-                cache_read: 0.0,
-                cache_write: 0.0,
-            },
-            tiers: None,
-        },
-        context_window: 100_000,
-        max_tokens: 4_096,
-        sampling_params: None,
-        headers: None,
-        compat: None,
-    }
+    let mut model = anthropic_reasoning_model();
+    model.id = id.to_owned();
+    model.name = id.to_owned();
+    model.api = Api::from("openai-completions");
+    model.provider = ProviderId(provider.to_owned());
+    model.base_url = "https://example.test/v1".to_owned();
+    model.reasoning = reasoning;
+    model.thinking_level_map = None;
+    model
 }
 
 fn anthropic_reasoning_model() -> Model {
@@ -586,10 +639,7 @@ fn handled_input_extension(gate: BarrierSlot) -> InlineExtension {
                     Arc::new(move |_event: ExtensionEvent, _ctx| {
                         let gate = Arc::clone(&gate);
                         Box::pin(async move {
-                            let barrier = lock(&gate).take();
-                            if let Some(barrier) = barrier {
-                                barrier.enter_and_wait().await;
-                            }
+                            await_barrier_slot(&gate).await;
                             HandlerResult::Input(InputResult::Handled)
                         })
                     }),
@@ -622,10 +672,7 @@ fn lifecycle_barrier_extension(
                     Arc::new(move |_event: ExtensionEvent, _ctx| {
                         let gate = Arc::clone(&start_gate);
                         Box::pin(async move {
-                            let barrier = lock(&gate).take();
-                            if let Some(barrier) = barrier {
-                                barrier.enter_and_wait().await;
-                            }
+                            await_barrier_slot(&gate).await;
                             HandlerResult::None
                         })
                     }),
@@ -640,10 +687,7 @@ fn lifecycle_barrier_extension(
                             let paths = Arc::clone(&discovered_skills);
                             Box::pin(async move {
                                 calls.fetch_add(1, Ordering::SeqCst);
-                                let barrier = lock(&gate).take();
-                                if let Some(barrier) = barrier {
-                                    barrier.enter_and_wait().await;
-                                }
+                                await_barrier_slot(&gate).await;
                                 HandlerResult::ResourcesDiscover(ResourcesDiscoverResult {
                                     skill_paths: lock(&paths).clone(),
                                     prompt_paths: Vec::new(),
@@ -729,60 +773,43 @@ async fn assert_unavailable_extension_actions(
     seed_entry: &str,
 ) {
     let expected_msg = mode.expected().to_string();
+    let assert_rejected = |operation: &'static str, error: Result<(), String>| {
+        assert_eq!(error, Err(expected_msg.clone()));
+        env.assert_single_reported_error(mode, operation);
+    };
     let actions = env.session.extension_actions();
-    assert_eq!(
-        (actions.append_entry)("k".to_owned(), None),
-        Err(expected_msg.clone())
-    );
-    env.assert_single_reported_error(mode, "append_entry");
-    assert_eq!(
+    assert_rejected("append_entry", (actions.append_entry)("k".to_owned(), None));
+    assert_rejected(
+        "set_session_name",
         (actions.set_session_name)("blocked".to_owned()),
-        Err(expected_msg.clone())
     );
-    env.assert_single_reported_error(mode, "set_session_name");
-    assert_eq!((actions.get_session_name)(), Err(expected_msg.clone()));
-    env.assert_single_reported_error(mode, "get_session_name");
-    assert_eq!(
+    assert_rejected("get_session_name", (actions.get_session_name)().map(|_| ()));
+    assert_rejected(
+        "set_label",
         (actions.set_label)(seed_entry.to_owned(), Some("label".to_owned())),
-        Err(expected_msg.clone())
     );
-    env.assert_single_reported_error(mode, "set_label");
-    assert_eq!(
+    assert_rejected(
+        "set_thinking_level",
         (actions.set_thinking_level)(ThinkingLevel::High),
-        Err(expected_msg.clone())
     );
-    env.assert_single_reported_error(mode, "set_thinking_level");
-    assert_eq!(
-        (actions.set_model)(model.clone()).await,
-        Err(expected_msg.clone())
+    assert_rejected(
+        "set_model",
+        (actions.set_model)(model.clone()).await.map(|_| ()),
     );
-    env.assert_single_reported_error(mode, "set_model");
 
     let context = env.session.context_actions();
-    assert_eq!(
-        context.get_context_usage.as_ref().expect("usage")(),
-        Err(expected_msg.clone())
+    assert_rejected(
+        "context_usage",
+        context.get_context_usage.as_ref().expect("usage")().map(|_| ()),
     );
-    env.assert_single_reported_error(mode, "context_usage");
-    assert_eq!(
-        context.compact.as_ref().expect("compact")(None),
-        Err(expected_msg)
-    );
-    env.assert_single_reported_error(mode, "compact");
+    assert_rejected("compact", context.compact.as_ref().expect("compact")(None));
 }
 
 #[tokio::test]
 async fn installed_session_access_reports_manager_unavailability() {
     for mode in Unavailability::ALL {
         let model = anthropic_reasoning_model();
-        let env = TestEnv::build(
-            Vec::new(),
-            None,
-            model.clone(),
-            ThinkingLevel::Low,
-            Settings::new(),
-        )
-        .await;
+        let env = TestEnv::minimal(model.clone()).await;
         env.bind().await;
         env.session.set_session_name("original").expect("seed name");
         let seed_entry = env
@@ -829,14 +856,7 @@ async fn assert_model_auth_transfer(
 ) {
     let initial = anthropic_reasoning_model();
     let target = test_model("barrier-provider", "barrier-plain", false);
-    let env = TestEnv::build(
-        Vec::new(),
-        None,
-        initial.clone(),
-        ThinkingLevel::Low,
-        Settings::new(),
-    )
-    .await;
+    let env = TestEnv::minimal(initial.clone()).await;
     {
         let mut settings = lock(&env.session.settings_manager);
         settings.set_default_model_and_provider(&initial.provider.0, &initial.id);
@@ -905,16 +925,7 @@ async fn assert_model_auth_transfer(
         );
     }
     assert_eq!(thinking_events.load(Ordering::SeqCst), 0);
-
-    if let Some((lease, manager)) = held {
-        lease.adopt(manager).expect("adopt");
-        assert_eq!(
-            env.session
-                .manager_read(|manager| manager.entries().len())
-                .expect("entries"),
-            entry_count_before
-        );
-    }
+    adopt_and_assert_entries(&env.session, held, entry_count_before);
     drop(env);
 }
 
@@ -923,14 +934,7 @@ async fn unavailable_model_and_thinking_mutations_have_no_side_effects() {
     let initial = anthropic_reasoning_model();
     let plain = test_model("barrier-provider", "barrier-plain", false);
     let reasoning = test_model("barrier-provider", "barrier-reasoning", true);
-    let env = TestEnv::build(
-        Vec::new(),
-        None,
-        initial.clone(),
-        ThinkingLevel::Low,
-        Settings::new(),
-    )
-    .await;
+    let env = TestEnv::minimal(initial.clone()).await;
     env.bind().await;
     let provider = BarrierAuthHandle::register(
         &env.session,
@@ -1009,14 +1013,7 @@ async fn unavailable_model_and_thinking_mutations_have_no_side_effects() {
 }
 
 async fn assert_queue_listener_transfer(mode: Unavailability, steering: bool) {
-    let env = TestEnv::build(
-        Vec::new(),
-        None,
-        anthropic_reasoning_model(),
-        ThinkingLevel::Low,
-        Settings::new(),
-    )
-    .await;
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
     env.bind().await;
 
     let held_slot: Arc<Mutex<Option<(SessionManagerLease, SessionManager)>>> =
@@ -1087,23 +1084,13 @@ async fn assert_queue_listener_transfer(mode: Unavailability, steering: bool) {
         "agent queue admission must be rejected"
     );
 
-    let held = lock(&held_slot).take();
-    if let Some((lease, manager)) = held {
-        lease.adopt(manager).expect("adopt");
-    }
+    adopt_if_held(lock(&held_slot).take());
     drop(env);
 }
 
 #[tokio::test]
 async fn queue_update_listener_transfer_keeps_display_commit_and_rejects_agent_admission() {
-    let env = TestEnv::build(
-        Vec::new(),
-        None,
-        anthropic_reasoning_model(),
-        ThinkingLevel::Low,
-        Settings::new(),
-    )
-    .await;
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
     env.bind().await;
     let reads = Arc::new(AtomicUsize::new(0));
     let session = Arc::clone(&env.session);
@@ -1143,14 +1130,7 @@ async fn queue_update_listener_transfer_keeps_display_commit_and_rejects_agent_a
 async fn event_persistence_unavailability_reports_runtime_error() {
     for mode in Unavailability::ALL {
         let model = anthropic_reasoning_model();
-        let env = TestEnv::build(
-            Vec::new(),
-            None,
-            model.clone(),
-            ThinkingLevel::Low,
-            Settings::new(),
-        )
-        .await;
+        let env = TestEnv::minimal(model.clone()).await;
         env.bind().await;
         let entry_count_before = env
             .session
@@ -1198,16 +1178,7 @@ async fn event_persistence_unavailability_reports_runtime_error() {
         );
         assert_eq!(env.session.retry_attempt.load(Ordering::SeqCst), 2);
 
-        let held = lock(&held_slot).take();
-        if let Some((lease, manager)) = held {
-            lease.adopt(manager).expect("adopt");
-            assert_eq!(
-                env.session
-                    .manager_read(|manager| manager.entries().len())
-                    .expect("entries"),
-                entry_count_before
-            );
-        }
+        adopt_and_assert_entries(&env.session, lock(&held_slot).take(), entry_count_before);
         drop(env);
     }
 }
@@ -1221,14 +1192,8 @@ enum InputPath {
 
 async fn assert_suspended_handled_input(mode: Unavailability, path: InputPath) {
     let gate: BarrierSlot = Arc::new(Mutex::new(None));
-    let env = TestEnv::build(
-        vec![handled_input_extension(Arc::clone(&gate))],
-        None,
-        anthropic_reasoning_model(),
-        ThinkingLevel::Low,
-        Settings::new(),
-    )
-    .await;
+    let env =
+        TestEnv::with_extensions(vec![handled_input_extension(Arc::clone(&gate))], None).await;
     env.bind().await;
 
     let barrier = Barrier::new();
@@ -1288,9 +1253,7 @@ async fn assert_suspended_handled_input(mode: Unavailability, path: InputPath) {
     assert!(env.session.steering_messages().is_empty());
     assert!(env.session.follow_up_messages().is_empty());
     assert!(!env.session.agent().has_queued_messages());
-    if let Some((lease, manager)) = held {
-        lease.adopt(manager).expect("adopt");
-    }
+    adopt_if_held(held);
     drop(env);
 }
 
@@ -1322,7 +1285,7 @@ async fn assert_suspended_binding_or_reload(
     let discovered_skills = Arc::new(Mutex::new(Vec::new()));
     let register_discover = !matches!(schedule, DiscoverySchedule::StartNoDiscoveryHandlers);
 
-    let env = TestEnv::build(
+    let env = TestEnv::with_extensions(
         vec![lifecycle_barrier_extension(
             Arc::clone(&start_gate),
             Arc::clone(&discover_gate),
@@ -1331,9 +1294,6 @@ async fn assert_suspended_binding_or_reload(
             register_discover,
         )],
         None,
-        anthropic_reasoning_model(),
-        ThinkingLevel::Low,
-        Settings::new(),
     )
     .await;
 
@@ -1402,18 +1362,13 @@ async fn assert_suspended_binding_or_reload(
             "resources_discover must not run after rejected session_start"
         );
     }
-    assert_eq!(
-        env.session
-            .with_resource_loader(|loader| loader.get_skills().skills.len()),
-        skills_before
+    assert_discovery_unchanged(
+        &env.session,
+        skills_before,
+        &prompt_before,
+        &base_prompt_before,
     );
-    assert_eq!(env.session.system_prompt(), prompt_before);
-    assert_eq!(*lock(&env.session.base_system_prompt), base_prompt_before);
-    assert!(!env.session.system_prompt().contains("discovered-skill"));
-
-    if let Some((lease, manager)) = held {
-        lease.adopt(manager).expect("adopt");
-    }
+    adopt_if_held(held);
     drop(env);
 }
 
@@ -1468,7 +1423,7 @@ async fn discovery_loader_override_runs_unlocked_and_rechecks_before_commit() {
         loaded
     });
 
-    let env = TestEnv::build(
+    let env = TestEnv::with_extensions(
         vec![lifecycle_barrier_extension(
             start_gate,
             discover_gate,
@@ -1477,9 +1432,6 @@ async fn discovery_loader_override_runs_unlocked_and_rechecks_before_commit() {
             true,
         )],
         Some(skills_override),
-        anthropic_reasoning_model(),
-        ThinkingLevel::Low,
-        Settings::new(),
     )
     .await;
     *lock(&session_slot) = Some(Arc::clone(&env.session));
@@ -1497,14 +1449,7 @@ async fn discovery_loader_override_runs_unlocked_and_rechecks_before_commit() {
     assert_eq!(error, ManagerAccessError::CheckedOut.to_string());
     assert_eq!(override_ran.load(Ordering::SeqCst), 1);
     env.assert_single_reported_error(Unavailability::CheckedOut, "bind_extensions");
-    assert_eq!(
-        env.session
-            .with_resource_loader(|loader| loader.get_skills().skills.len()),
-        0
-    );
-    assert_eq!(env.session.system_prompt(), prompt_before);
-    assert_eq!(*lock(&env.session.base_system_prompt), base_prompt_before);
-    assert!(!env.session.system_prompt().contains("discovered-skill"));
+    assert_discovery_unchanged(&env.session, 0, &prompt_before, &base_prompt_before);
 
     let (lease, manager) = lock(&held_slot).take().expect("held lease");
     lease.adopt(manager).expect("adopt");
@@ -1548,14 +1493,7 @@ async fn build_runtime_factory_runs_unlocked_and_gates_session_start() {
             })
         }),
     };
-    let env = TestEnv::build(
-        vec![extension],
-        None,
-        anthropic_reasoning_model(),
-        ThinkingLevel::Low,
-        Settings::new(),
-    )
-    .await;
+    let env = TestEnv::with_extensions(vec![extension], None).await;
     let held_slot: Arc<Mutex<Option<(SessionManagerLease, SessionManager)>>> =
         Arc::new(Mutex::new(None));
     let session = Arc::clone(&env.session);
@@ -1580,9 +1518,6 @@ async fn build_runtime_factory_runs_unlocked_and_gates_session_start() {
         "session_start must not run after rejected build_runtime recheck"
     );
     env.assert_single_reported_error(Unavailability::CheckedOut, "bind_extensions");
-    let held = lock(&held_slot).take();
-    if let Some((lease, manager)) = held {
-        lease.adopt(manager).expect("adopt");
-    }
+    adopt_if_held(lock(&held_slot).take());
     drop(env);
 }

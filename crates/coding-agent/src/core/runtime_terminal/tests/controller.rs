@@ -18,7 +18,7 @@ use crate::core::agent_session_services::{
 };
 use crate::core::sdk::CreateAgentSessionError;
 use crate::extensions::lifecycle::NewSessionInvocation;
-use crate::extensions::runner::{NewSessionOptions, SetupSessionFn};
+use crate::extensions::runner::{CommandContextActions, NewSessionOptions, SetupSessionFn};
 use crate::modes::session_commands::{RuntimeSessionState, SessionCommandHandle};
 use crate::resource_loader::DefaultResourceLoaderOptions;
 use crate::session_manager::{ManagerAccessError, SessionManager};
@@ -160,6 +160,21 @@ impl Fixture {
         );
     }
 
+    pub(crate) async fn spawn_with_command_actions() -> (
+        Self,
+        SessionCommandHandle<InMemorySettingsStorage>,
+        CommandContextActions,
+    ) {
+        let (fixture, runtime) = Self::runtime().await;
+        let initial = runtime.session().clone();
+        let handle =
+            SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
+                .expect("owner");
+        let actions = handle.command_context_factory(&initial)(Arc::new(|| Ok(())));
+        drop(initial);
+        (fixture, handle, actions)
+    }
+
     pub(crate) async fn finish_cleanup(&self) {
         self.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), self.lifecycle.finished())
@@ -175,6 +190,43 @@ impl Fixture {
                 > 0
         );
     }
+
+    pub(crate) fn assert_ownership_interrupted(error: &AgentSessionRuntimeError) {
+        assert!(matches!(
+            error,
+            AgentSessionRuntimeError::ManagerAccess(ManagerAccessError::OwnershipInterrupted)
+        ));
+        assert_eq!(
+            error.to_string(),
+            "Session manager ownership was interrupted"
+        );
+    }
+
+    pub(crate) async fn assert_closed_and_terminate(
+        handle: &SessionCommandHandle<InMemorySettingsStorage>,
+    ) {
+        assert!(matches!(
+            handle.state_snapshot(),
+            RuntimeSessionState::Closed
+        ));
+        handle.terminate().await;
+    }
+
+    async fn await_new_session_error(
+        &self,
+        handle: &SessionCommandHandle<InMemorySettingsStorage>,
+    ) -> String {
+        let requester = handle.clone();
+        let request = async move { requester.new_session(NewSessionOptions::default()).await };
+        tokio::pin!(request);
+        tokio::select! {
+            () = self.assert_cleanup_pending(handle) => {}
+            result = &mut request => panic!("reply must wait for cleanup: {result:?}"),
+        }
+        assert!(futures_util::poll!(&mut request).is_pending());
+        self.finish_cleanup().await;
+        request.await.expect_err("new_session failure")
+    }
 }
 
 #[tokio::test]
@@ -184,21 +236,11 @@ async fn controller_retains_exact_factory_error_while_cleanup_is_pending() {
         SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
             .expect("owner");
     fixture.fail_factory.store(true, Ordering::SeqCst);
-    let requester = handle.clone();
-    let request = async move { requester.new_session(NewSessionOptions::default()).await };
-    tokio::pin!(request);
-    tokio::select! {
-        () = fixture.assert_cleanup_pending(&handle) => {}
-        result = &mut request => panic!("reply must wait for cleanup: {result:?}"),
-    }
-    assert!(futures_util::poll!(&mut request).is_pending());
-    fixture.finish_cleanup().await;
-    assert_eq!(request.await.expect_err("factory failure"), "factory boom");
-    assert!(matches!(
-        handle.state_snapshot(),
-        RuntimeSessionState::Closed
-    ));
-    handle.terminate().await;
+    assert_eq!(
+        fixture.await_new_session_error(&handle).await,
+        "factory boom"
+    );
+    Fixture::assert_closed_and_terminate(&handle).await;
     drop(handle);
 }
 
@@ -210,33 +252,17 @@ async fn controller_retains_exact_rebind_error_while_cleanup_is_pending() {
         Arc::new(|_, _, _| Box::pin(async { Err("rebind boom".to_owned()) })),
     )
     .expect("owner");
-    let requester = handle.clone();
-    let request = async move { requester.new_session(NewSessionOptions::default()).await };
-    tokio::pin!(request);
-    tokio::select! {
-        () = fixture.assert_cleanup_pending(&handle) => {}
-        result = &mut request => panic!("reply must wait for cleanup: {result:?}"),
-    }
-    assert!(futures_util::poll!(&mut request).is_pending());
-    fixture.finish_cleanup().await;
-    assert_eq!(request.await.expect_err("rebind failure"), "rebind boom");
-    assert!(matches!(
-        handle.state_snapshot(),
-        RuntimeSessionState::Closed
-    ));
-    handle.terminate().await;
+    assert_eq!(
+        fixture.await_new_session_error(&handle).await,
+        "rebind boom"
+    );
+    Fixture::assert_closed_and_terminate(&handle).await;
     drop(handle);
 }
 
 #[tokio::test]
 async fn controller_retains_typed_native_lease_interruption_while_cleanup_is_pending() {
-    let (fixture, runtime) = Fixture::runtime().await;
-    let initial = runtime.session().clone();
-    let handle =
-        SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
-            .expect("owner");
-    let actions = handle.command_context_factory(&initial)(Arc::new(|| Ok(())));
-    drop(initial);
+    let (fixture, handle, actions) = Fixture::spawn_with_command_actions().await;
     let installed = fixture.installed.clone();
     let setup: SetupSessionFn = Arc::new(move |_| {
         let session = installed
@@ -263,31 +289,14 @@ async fn controller_retains_typed_native_lease_interruption_while_cleanup_is_pen
     assert!(futures_util::poll!(&mut request).is_pending());
     fixture.finish_cleanup().await;
     let error = request.await.expect_err("typed interruption");
-    assert!(matches!(
-        error,
-        AgentSessionRuntimeError::ManagerAccess(ManagerAccessError::OwnershipInterrupted)
-    ));
-    assert_eq!(
-        error.to_string(),
-        "Session manager ownership was interrupted"
-    );
-    assert!(matches!(
-        handle.state_snapshot(),
-        RuntimeSessionState::Closed
-    ));
-    handle.terminate().await;
+    Fixture::assert_ownership_interrupted(&error);
+    Fixture::assert_closed_and_terminate(&handle).await;
     drop(handle);
 }
 
 #[tokio::test]
 async fn termination_drops_hung_setup_lease_but_retains_typed_reply() {
-    let (fixture, runtime) = Fixture::runtime().await;
-    let initial = runtime.session().clone();
-    let handle =
-        SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
-            .expect("owner");
-    let actions = handle.command_context_factory(&initial)(Arc::new(|| Ok(())));
-    drop(initial);
+    let (fixture, handle, actions) = Fixture::spawn_with_command_actions().await;
     let installed = fixture.installed.clone();
     let checked_out = Arc::new(Notify::new());
     let setup_started = checked_out.clone();
@@ -329,14 +338,7 @@ async fn termination_drops_hung_setup_lease_but_retains_typed_reply() {
     assert!(futures_util::poll!(&mut request).is_pending());
     fixture.finish_cleanup().await;
     let error = request.await.expect_err("lease lost on cancellation");
-    assert!(matches!(
-        error,
-        AgentSessionRuntimeError::ManagerAccess(ManagerAccessError::OwnershipInterrupted)
-    ));
-    assert_eq!(
-        error.to_string(),
-        "Session manager ownership was interrupted"
-    );
+    Fixture::assert_ownership_interrupted(&error);
     termination.await;
     assert!(matches!(
         handle.state_snapshot(),

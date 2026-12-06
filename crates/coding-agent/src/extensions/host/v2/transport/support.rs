@@ -1,5 +1,12 @@
 #![expect(clippy::expect_used, reason = "fixture failures must panic the test")]
 
+use std::path::Path;
+
+use nix::errno::Errno;
+use nix::sys::signal::kill;
+use nix::sys::wait::{WaitPidFlag, waitpid};
+use nix::unistd::Pid;
+
 use super::super::RequestId;
 use super::*;
 
@@ -105,4 +112,52 @@ pub(super) async fn command_result(endpoint: &Endpoint, name: &str) -> DispatchR
         .result()
         .await
         .expect("result")
+}
+
+pub(super) async fn read_pid_file(path: &Path) -> i32 {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("peer pid barrier")
+}
+
+pub(super) fn assert_pid_reaped(pid: i32) {
+    let pid = Pid::from_raw(pid);
+    assert_eq!(kill(pid, None), Err(Errno::ESRCH));
+    assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
+}
+
+pub(super) async fn wait_for_pid_exit(pid: i32) {
+    let pid = Pid::from_raw(pid);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !matches!(kill(pid, None), Err(Errno::ESRCH)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("child process exit");
+}
+
+pub(super) async fn wait_for_pid_reaped(pid: i32) {
+    let pid = Pid::from_raw(pid);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(kill(pid, None), Err(Errno::ESRCH))
+                && matches!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("independent supervisor must kill and reap rejected child");
 }

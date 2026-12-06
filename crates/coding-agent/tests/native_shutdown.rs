@@ -8,8 +8,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -17,31 +15,24 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use pi_coding_agent::core::agent_session_runtime::{
-    AgentSessionRuntime, CreateAgentSessionRuntimeFactory, CreateAgentSessionRuntimeOptions,
-    CreateAgentSessionRuntimeResult, create_agent_session_runtime,
-};
-use pi_coding_agent::core::agent_session_services::{
-    CreateAgentSessionFromServicesOptions, CreateAgentSessionServicesOptions,
-    create_agent_session_from_services, create_agent_session_services,
-};
+use pi_coding_agent::core::agent_session_runtime::AgentSessionRuntime;
 use pi_coding_agent::core::runtime_terminal::RuntimeLifecycle;
-use pi_coding_agent::core::sdk::CreateAgentSessionError;
 use pi_coding_agent::extensions::api::InlineExtension;
 use pi_coding_agent::extensions::events::ExtensionEvent;
+use pi_coding_agent::extensions::host::spawn::NativeExtensionBackend;
 use pi_coding_agent::extensions::reasons::SessionShutdownReason;
 use pi_coding_agent::extensions::results::HandlerResult;
 use pi_coding_agent::extensions::runner::NewSessionOptions;
 use pi_coding_agent::modes::session_commands::{RuntimeSessionState, SessionCommandHandle};
-use pi_coding_agent::package_manager::{INSTALL_RECEIPT_FILE, InstallReceipt};
-use pi_coding_agent::resource_loader::DefaultResourceLoaderOptions;
-use pi_coding_agent::session_manager::SessionManager;
 use pi_coding_agent::settings_manager::InMemorySettingsStorage;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
-use common::sdk_fixture::{Fixture, faux_model, registry_with_faux};
+use common::sdk_fixture::Fixture;
+use common::sdk_fixture::native_peer::{
+    NativeRuntimeConfig, assert_cleanup_report, assert_spawned_pids_reaped, create_native_runtime,
+    read_records, seal_peer_package, write_peer_script,
+};
 
 struct Peer {
     root: PathBuf,
@@ -54,49 +45,22 @@ impl Peer {
         let state = PathBuf::from(&fixture.cwd).join(format!("{name}-control"));
         std::fs::create_dir_all(&root).expect("peer directory");
         std::fs::create_dir_all(&state).expect("control directory");
-        let entry = root.join("peer");
-        std::fs::write(&entry, include_str!("common/native_shutdown_child.py")).expect("peer");
-        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755))
-            .expect("executable");
-        std::fs::write(
-            root.join("config.json"),
-            serde_json::to_vec(&json!({
+        let _entry = write_peer_script(&root, include_str!("common/native_shutdown_child.py"));
+        seal_peer_package(
+            &root,
+            "crate:shutdown-peer",
+            1,
+            &json!({
                 "hold_switch": hold_switch,
                 "hold_quit": hold_quit,
                 "state": state,
-            }))
-            .expect("config"),
-        )
-        .expect("write config");
-        let files = ["peer", "config.json"]
-            .into_iter()
-            .map(|name| {
-                let bytes = std::fs::read(root.join(name)).expect("artifact");
-                (name.to_owned(), format!("{:x}", Sha256::digest(bytes)))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let receipt = InstallReceipt {
-            channel: "crate".to_owned(),
-            source: "crate:shutdown-peer".to_owned(),
-            resolved_version: Some("1".to_owned()),
-            resolved_ref: None,
-            protocol_version: Some(1),
-            files,
-        };
-        std::fs::write(
-            root.join(INSTALL_RECEIPT_FILE),
-            serde_json::to_vec(&receipt.to_value()).expect("receipt"),
-        )
-        .expect("write receipt");
+            }),
+        );
         Self { root, state }
     }
 
     fn records(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.state.join("events.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect()
+        read_records(&self.state)
     }
 
     async fn pending(&self, channel: &str) {
@@ -131,26 +95,7 @@ impl Peer {
     }
 
     fn assert_reaped(&self, expected: usize) {
-        let records = self.records();
-        let pids: Vec<_> = records
-            .iter()
-            .filter(|value| value["kind"] == "spawn")
-            .map(|value| i32::try_from(value["pid"].as_i64().expect("pid")).expect("pid range"))
-            .collect();
-        assert_eq!(pids.len(), expected, "{records:?}");
-        for pid in pids {
-            assert_eq!(
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-                Err(nix::errno::Errno::ESRCH)
-            );
-            assert_eq!(
-                nix::sys::wait::waitpid(
-                    nix::unistd::Pid::from_raw(pid),
-                    Some(nix::sys::wait::WaitPidFlag::WNOHANG)
-                ),
-                Err(nix::errno::Errno::ECHILD)
-            );
-        }
+        assert_spawned_pids_reaped(&self.records(), expected);
     }
 }
 
@@ -195,92 +140,67 @@ async fn runtime(
         .iter()
         .map(|peer| peer.root.join("peer").display().to_string())
         .collect();
-    let registry = registry_with_faux().await;
-    let model_runtime = registry.runtime().clone();
-    let factory: CreateAgentSessionRuntimeFactory<InMemorySettingsStorage> =
-        Arc::new(move |options| {
-            let paths = paths.clone();
-            let model_runtime = model_runtime.clone();
-            let quits = quits.clone();
-            Box::pin(async move {
-                let services = create_agent_session_services::<InMemorySettingsStorage>(
-                    CreateAgentSessionServicesOptions {
-                        lifecycle: options.lifecycle,
-                        cwd: options.cwd.clone(),
-                        agent_dir: Some(options.agent_dir.clone()),
-                        model_runtime: Some(model_runtime),
-                        resource_loader_options: Some(DefaultResourceLoaderOptions {
-                            cwd: options.cwd,
-                            agent_dir: options.agent_dir,
-                            additional_extension_paths: paths,
-                            extension_factories: vec![quit_observer(quits)],
-                            no_extensions: true,
-                            no_skills: true,
-                            no_prompt_templates: true,
-                            no_themes: true,
-                            no_context_files: true,
-                            ..DefaultResourceLoaderOptions::default()
-                        }),
-                        ..CreateAgentSessionServicesOptions::default()
-                    },
-                )
-                .await
-                .map_err(CreateAgentSessionError::ModelRuntime)?;
-                let result =
-                    create_agent_session_from_services(CreateAgentSessionFromServicesOptions {
-                        services: services.clone(),
-                        session_manager: options.session_manager,
-                        session_start_event: options.session_start_event,
-                        model: Some(faux_model()),
-                        thinking_level: None,
-                        scoped_models: None,
-                        tools: Some(Vec::new()),
-                        exclude_tools: None,
-                        no_tools: None,
-                        custom_tools: None,
-                    })
-                    .await?;
+    create_native_runtime(
+        fixture,
+        lifecycle,
+        NativeRuntimeConfig {
+            extension_paths: paths,
+            native_backend: NativeExtensionBackend::default(),
+            no_extensions: true,
+            inline_extensions: Arc::new(move || vec![quit_observer(quits.clone())]),
+            on_session: Arc::new(|result| {
                 assert!(result.extensions_result.errors.is_empty());
-                Ok(CreateAgentSessionRuntimeResult {
-                    session: result.session,
-                    extensions_result: result.extensions_result,
-                    model_fallback_message: result.model_fallback_message,
-                    diagnostics: services.diagnostics.clone(),
-                    services,
-                })
-            })
-        });
-    create_agent_session_runtime(
-        factory,
-        CreateAgentSessionRuntimeOptions {
-            lifecycle,
-            cwd: fixture.cwd.clone(),
-            agent_dir: fixture.agent_dir.clone(),
-            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
-                .expect("manager"),
-            session_start_event: None,
-            project_trust_context: None,
+            }),
         },
     )
     .await
-    .expect("native runtime")
 }
 
-fn assert_cleanup(lifecycle: &RuntimeLifecycle, reaped: usize) {
-    let report = lifecycle.cleanup_report().expect("actual cleanup report");
-    assert_eq!(report.reaped, reaped, "{report:?}");
-    assert_eq!(report.reap_failed, 0, "{report:?}");
-    assert_eq!(report.reaping_incomplete, 0, "{report:?}");
+struct TwoPeerSetup {
+    _fixture: Fixture,
+    a: Peer,
+    b: Peer,
+    lifecycle: RuntimeLifecycle,
+    quits: Arc<AtomicUsize>,
 }
 
-#[tokio::test]
-async fn cancelled_inline_rebind_preserves_both_healthy_native_quit_callbacks() {
+async fn setup_two_peers(
+    hold_a_switch: bool,
+) -> (TwoPeerSetup, AgentSessionRuntime<InMemorySettingsStorage>) {
     let fixture = Fixture::new();
-    let a = Peer::new(&fixture, "a", false, false);
+    let a = Peer::new(&fixture, "a", hold_a_switch, false);
     let b = Peer::new(&fixture, "b", false, false);
     let lifecycle = RuntimeLifecycle::new();
     let quits = Arc::new(AtomicUsize::new(0));
     let runtime = runtime(&fixture, &[&a, &b], quits.clone(), lifecycle.clone()).await;
+    (
+        TwoPeerSetup {
+            _fixture: fixture,
+            a,
+            b,
+            lifecycle,
+            quits,
+        },
+        runtime,
+    )
+}
+
+async fn terminate_and_assert_closed(
+    handle: &SessionCommandHandle<InMemorySettingsStorage>,
+    message: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(10), handle.terminate())
+        .await
+        .expect(message);
+    assert!(matches!(
+        handle.state_snapshot(),
+        RuntimeSessionState::Closed
+    ));
+}
+
+#[tokio::test]
+async fn cancelled_inline_rebind_preserves_both_healthy_native_quit_callbacks() {
+    let (setup, runtime) = setup_two_peers(false).await;
     let entered = Arc::new(Notify::new());
     let barrier = entered.clone();
     let handle = SessionCommandHandle::spawn(
@@ -300,53 +220,40 @@ async fn cancelled_inline_rebind_preserves_both_healthy_native_quit_callbacks() 
     tokio::time::timeout(Duration::from_secs(10), entered.notified())
         .await
         .expect("inline rebind entered");
-    tokio::time::timeout(Duration::from_secs(10), handle.terminate())
-        .await
-        .expect("termination completes");
-    assert!(matches!(
-        handle.state_snapshot(),
-        RuntimeSessionState::Closed
-    ));
+    terminate_and_assert_closed(&handle, "termination completes").await;
     drop(handle);
     assert!(request.await.expect("request task").is_err());
-    a.assert_quit(1);
-    b.assert_quit(1);
-    assert_eq!(quits.load(Ordering::SeqCst), 1);
-    a.assert_reaped(2);
-    b.assert_reaped(2);
-    assert_cleanup(&lifecycle, 4);
+    setup.a.assert_quit(1);
+    setup.b.assert_quit(1);
+    assert_eq!(setup.quits.load(Ordering::SeqCst), 1);
+    setup.a.assert_reaped(2);
+    setup.b.assert_reaped(2);
+    assert_cleanup_report(&setup.lifecycle, 4);
 }
 
 #[tokio::test]
 async fn interrupted_native_call_preserves_other_child_and_inline_quit_callbacks() {
-    let fixture = Fixture::new();
-    let a = Peer::new(&fixture, "a", true, false);
-    let b = Peer::new(&fixture, "b", false, false);
-    let lifecycle = RuntimeLifecycle::new();
-    let quits = Arc::new(AtomicUsize::new(0));
-    let runtime = runtime(&fixture, &[&a, &b], quits.clone(), lifecycle.clone()).await;
+    let (setup, runtime) = setup_two_peers(true).await;
     let handle =
         SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
             .expect("owner");
     let requester = handle.clone();
     let request =
         tokio::spawn(async move { requester.new_session(NewSessionOptions::default()).await });
-    a.pending("session_before_switch").await;
-    tokio::time::timeout(Duration::from_secs(10), handle.terminate())
-        .await
-        .expect("stubborn interrupted child cannot hang termination");
-    assert!(matches!(
-        handle.state_snapshot(),
-        RuntimeSessionState::Closed
-    ));
+    setup.a.pending("session_before_switch").await;
+    terminate_and_assert_closed(
+        &handle,
+        "stubborn interrupted child cannot hang termination",
+    )
+    .await;
     drop(handle);
     assert!(request.await.expect("request task").is_err());
-    a.assert_quit(0);
-    b.assert_quit(1);
-    assert_eq!(quits.load(Ordering::SeqCst), 1);
-    a.assert_reaped(1);
-    b.assert_reaped(1);
-    assert_cleanup(&lifecycle, 2);
+    setup.a.assert_quit(0);
+    setup.b.assert_quit(1);
+    assert_eq!(setup.quits.load(Ordering::SeqCst), 1);
+    setup.a.assert_reaped(1);
+    setup.b.assert_reaped(1);
+    assert_cleanup_report(&setup.lifecycle, 2);
 }
 
 #[tokio::test]
@@ -381,13 +288,7 @@ async fn terminate_cancels_pending_native_quit_but_retains_rebind_error() {
         "Session runtime is closed"
     );
     assert!(futures_util::poll!(&mut request).is_pending());
-    tokio::time::timeout(Duration::from_secs(10), handle.terminate())
-        .await
-        .expect("explicit stop interrupts callback work");
-    assert!(matches!(
-        handle.state_snapshot(),
-        RuntimeSessionState::Closed
-    ));
+    terminate_and_assert_closed(&handle, "explicit stop interrupts callback work").await;
     drop(handle);
     assert_eq!(
         request
@@ -398,5 +299,5 @@ async fn terminate_cancels_pending_native_quit_but_retains_rebind_error() {
     );
     peer.assert_quit(1);
     peer.assert_reaped(2);
-    assert_cleanup(&lifecycle, 2);
+    assert_cleanup_report(&lifecycle, 2);
 }

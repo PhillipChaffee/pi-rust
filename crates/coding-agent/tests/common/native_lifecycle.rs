@@ -3,24 +3,14 @@
     reason = "shared acceptance helpers are compiled as a private integration-test module"
 )]
 
-use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use pi_coding_agent::core::agent_session::{AgentSession, AgentSessionEvent};
-use pi_coding_agent::core::agent_session_runtime::{
-    AgentSessionRuntime, CreateAgentSessionRuntimeFactory, CreateAgentSessionRuntimeOptions,
-    CreateAgentSessionRuntimeResult, create_agent_session_runtime,
-};
-use pi_coding_agent::core::agent_session_services::{
-    CreateAgentSessionFromServicesOptions, CreateAgentSessionServicesOptions,
-    create_agent_session_from_services, create_agent_session_services,
-};
+use pi_coding_agent::core::agent_session_runtime::AgentSessionRuntime;
 use pi_coding_agent::core::output_guard::{RawStdoutWriter, set_raw_writer_for_test};
 use pi_coding_agent::core::runtime_terminal::RuntimeLifecycle;
-use pi_coding_agent::core::sdk::CreateAgentSessionError;
 use pi_coding_agent::extensions::api::InlineExtension;
 use pi_coding_agent::extensions::host::spawn::NativeExtensionBackend;
 use pi_coding_agent::extensions::host::v2::{
@@ -28,16 +18,15 @@ use pi_coding_agent::extensions::host::v2::{
     RemoteError,
 };
 use pi_coding_agent::modes::print_mode::PrintModeOptions;
-use pi_coding_agent::package_manager::{INSTALL_RECEIPT_FILE, InstallReceipt};
-use pi_coding_agent::resource_loader::DefaultResourceLoaderOptions;
 use pi_coding_agent::session_manager::{SessionManager, transfer::ManagerTransfer};
 use pi_coding_agent::settings_manager::InMemorySettingsStorage;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
-use super::common::sdk_fixture::{
-    Fixture, assistant_message, faux_model, registry_with_faux, user_message,
+use super::common::sdk_fixture::native_peer::{
+    NativeRuntimeConfig, assert_cleanup_report, assert_spawned_pids_reaped, create_native_runtime,
+    read_records, seal_peer_package, write_peer_script,
 };
+use super::common::sdk_fixture::{Fixture, assistant_message, user_message};
 
 pub type Session = AgentSession<InMemorySettingsStorage>;
 pub type Sessions = Arc<Mutex<Vec<Arc<Session>>>>;
@@ -60,9 +49,7 @@ impl Package {
         let state = Path::new(&fixture.cwd).join("control");
         std::fs::create_dir_all(&root).expect("package");
         std::fs::create_dir_all(&state).expect("control");
-        let entry = root.join("peer");
-        std::fs::write(&entry, include_str!("native_lifecycle_child.py")).expect("peer");
-        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let entry = write_peer_script(&root, include_str!("native_lifecycle_child.py"));
         let mut manager =
             SessionManager::in_memory(Some(&fixture.cwd), None, None).expect("seed manager");
         manager.append_session_info("C2 seeded").expect("seed name");
@@ -117,31 +104,7 @@ impl Package {
     }
 
     pub(super) fn seal(&self, version: u64) {
-        std::fs::write(
-            self.root.join("config.json"),
-            serde_json::to_vec(&self.config).expect("config"),
-        )
-        .expect("write config");
-        let files = ["peer", "config.json"]
-            .into_iter()
-            .map(|name| {
-                let bytes = std::fs::read(self.root.join(name)).expect("artifact");
-                (name.to_owned(), format!("{:x}", Sha256::digest(bytes)))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let receipt = InstallReceipt {
-            channel: "crate".to_owned(),
-            source: "crate:c2-peer".to_owned(),
-            resolved_version: Some("1".to_owned()),
-            resolved_ref: None,
-            protocol_version: Some(version),
-            files,
-        };
-        std::fs::write(
-            self.root.join(INSTALL_RECEIPT_FILE),
-            serde_json::to_vec(&receipt.to_value()).expect("receipt"),
-        )
-        .expect("write receipt");
+        seal_peer_package(&self.root, "crate:c2-peer", version, &self.config);
     }
 
     pub(super) fn ordinary_error(&mut self) {
@@ -155,10 +118,7 @@ impl Package {
     }
 
     pub(super) fn records(&self) -> Vec<Value> {
-        let text = std::fs::read_to_string(self.state.join("events.jsonl")).unwrap_or_default();
-        text.lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect()
+        read_records(&self.state)
     }
 
     pub(super) async fn wait(&self, kind: &str) -> Vec<Value> {
@@ -176,36 +136,8 @@ impl Package {
     }
 
     pub(super) fn assert_reaped(&self, lifecycle: &RuntimeLifecycle, count: usize) {
-        let report = lifecycle.cleanup_report().expect("retained cleanup report");
-        assert_eq!(report.reaped, count, "{report:?}");
-        assert_eq!(report.reap_failed, 0, "{report:?}");
-        assert_eq!(report.reaping_incomplete, 0, "{report:?}");
-        let records = self.records();
-        let pids: Vec<_> = records
-            .iter()
-            .filter(|record| record["kind"] == "spawn")
-            .map(|record| i32::try_from(record["pid"].as_i64().expect("pid")).expect("pid range"))
-            .collect();
-        assert_eq!(pids.len(), count, "{records:?}");
-        for pid in pids {
-            assert!(
-                matches!(
-                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-                    Err(nix::errno::Errno::ESRCH)
-                ),
-                "child {pid} still exists after supervisor wait"
-            );
-            assert!(
-                matches!(
-                    nix::sys::wait::waitpid(
-                        nix::unistd::Pid::from_raw(pid),
-                        Some(nix::sys::wait::WaitPidFlag::WNOHANG)
-                    ),
-                    Err(nix::errno::Errno::ECHILD)
-                ),
-                "supervisor did not consume child {pid} wait status"
-            );
-        }
+        assert_cleanup_report(lifecycle, count);
+        assert_spawned_pids_reaped(&self.records(), count);
     }
 
     pub(super) fn assert_peer_completed(&self, count: usize) {
@@ -295,62 +227,22 @@ pub async fn runtime(
     lifecycle: RuntimeLifecycle,
     sessions: Sessions,
 ) -> AgentSessionRuntime<InMemorySettingsStorage> {
-    let registry = registry_with_faux().await;
-    let model_runtime = registry.runtime().clone();
-    let path = package.entry.to_string_lossy().into_owned();
-    let loads = package.loads.clone();
     let starts = package.starts.clone();
+    let observed_sessions = Arc::downgrade(&sessions);
+    let loads = package.loads.clone();
     let stream_observations = package.stream_observations.clone();
-    let factory: CreateAgentSessionRuntimeFactory<InMemorySettingsStorage> =
-        Arc::new(move |options| {
-            let model_runtime = model_runtime.clone();
-            let path = path.clone();
-            let client = client.clone();
-            let observed_sessions = Arc::downgrade(&sessions);
-            let sessions = sessions.clone();
-            let loads = loads.clone();
-            let starts = starts.clone();
-            let stream_observations = stream_observations.clone();
-            Box::pin(async move {
-                let services = create_agent_session_services::<InMemorySettingsStorage>(
-                    CreateAgentSessionServicesOptions {
-                        lifecycle: options.lifecycle.clone(),
-                        cwd: options.cwd.clone(),
-                        agent_dir: Some(options.agent_dir.clone()),
-                        model_runtime: Some(model_runtime),
-                        resource_loader_options: Some(DefaultResourceLoaderOptions {
-                            cwd: options.cwd,
-                            agent_dir: options.agent_dir,
-                            additional_extension_paths: vec![path],
-                            native_extension_backend: NativeExtensionBackend::InactiveV2(client),
-                            extension_factories: vec![start_observer(starts, observed_sessions)],
-                            no_skills: true,
-                            no_prompt_templates: true,
-                            no_themes: true,
-                            no_context_files: true,
-                            ..DefaultResourceLoaderOptions::default()
-                        }),
-                        ..CreateAgentSessionServicesOptions::default()
-                    },
-                )
-                .await
-                .map_err(CreateAgentSessionError::ModelRuntime)?;
-                let diagnostics = services.diagnostics.clone();
-                let result =
-                    create_agent_session_from_services(CreateAgentSessionFromServicesOptions {
-                        services: services.clone(),
-                        session_manager: options.session_manager,
-                        session_start_event: options.session_start_event,
-                        model: Some(faux_model()),
-                        thinking_level: None,
-                        scoped_models: None,
-                        tools: Some(Vec::new()),
-                        exclude_tools: None,
-                        no_tools: None,
-                        custom_tools: None,
-                    })
-                    .await?;
-                observe_stream(&result.session, stream_observations);
+    create_native_runtime(
+        &package.fixture,
+        lifecycle,
+        NativeRuntimeConfig {
+            extension_paths: vec![package.entry.to_string_lossy().into_owned()],
+            native_backend: NativeExtensionBackend::InactiveV2(client),
+            no_extensions: false,
+            inline_extensions: Arc::new(move || {
+                vec![start_observer(starts.clone(), observed_sessions.clone())]
+            }),
+            on_session: Arc::new(move |result| {
+                observe_stream(&result.session, stream_observations.clone());
                 loads.lock().expect("loads").push(
                     result
                         .extensions_result
@@ -363,29 +255,10 @@ pub async fn runtime(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(result.session.clone());
-                Ok(CreateAgentSessionRuntimeResult {
-                    session: result.session,
-                    extensions_result: result.extensions_result,
-                    model_fallback_message: result.model_fallback_message,
-                    services,
-                    diagnostics,
-                })
-            })
-        });
-    create_agent_session_runtime(
-        factory,
-        CreateAgentSessionRuntimeOptions {
-            lifecycle,
-            cwd: package.fixture.cwd.clone(),
-            agent_dir: package.fixture.agent_dir.clone(),
-            session_manager: SessionManager::in_memory(Some(&package.fixture.cwd), None, None)
-                .expect("manager"),
-            session_start_event: None,
-            project_trust_context: None,
+            }),
         },
     )
     .await
-    .expect("runtime")
 }
 
 pub async fn print_mode(

@@ -14,10 +14,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{Notify, watch};
 
+use super::super::support::{assert_pid_reaped, read_pid_file, wait_for_pid_exit};
 use super::super::{
     Access, ApplicationCompletion, ApplicationRequest, CallId, CallbackOutcome, DeclarationKind,
-    Dispatch, Frame, Generation, LocalFuture, ProcessHandle, RemoteError, RequestKey, RetireReason,
-    ScopeId, Service, encode_frame, io::ProcessState,
+    Dispatch, DispatchTicket, Frame, Generation, LocalFuture, ProcessHandle, RemoteError,
+    RequestKey, RetireReason, ScopeId, Service, encode_frame, io::ProcessState,
 };
 use super::*;
 use crate::extensions::host::spawn::{ExtensionLoader, NativeExtensionBackend};
@@ -31,81 +32,6 @@ use crate::model_registry::ModelRegistry;
 use crate::model_runtime::{CreateModelRuntimeOptions, ModelRuntime};
 use crate::session_manager::SessionManager;
 use pi_ai::auth::credential_store::InMemoryCredentialStore;
-
-struct Peer {
-    root: TempDir,
-    entry: PathBuf,
-}
-
-impl Peer {
-    fn new(frames: Vec<(&str, Frame)>, linger: bool) -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let root = TempDir::new().expect("peer root");
-        let entry = root.path().join("peer");
-        let script = format!(
-            "#!/usr/bin/env python3\nimport os, sys\nfrom pathlib import Path\nroot = Path({:?})\n(root / 'pid').write_text(str(os.getpid()))\nsys.argv = [__file__, str(root)]\n{}",
-            root.path().to_string_lossy(),
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/common/native_v2_peer.py"
-            )),
-        );
-        std::fs::write(&entry, script).expect("peer executable");
-        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let mut plan = Vec::new();
-        for (index, (direction, frame)) in frames.into_iter().enumerate() {
-            let name = format!("{index}.bin");
-            std::fs::write(
-                root.path().join(&name),
-                encode_frame(&frame).expect("frame"),
-            )
-            .expect("write");
-            plan.push(json!({direction: name}));
-        }
-        if linger {
-            plan.push(json!({"hang":true}));
-        } else {
-            plan.push(json!({"eof":true}));
-            plan.push(json!({"mark":"finished"}));
-        }
-        std::fs::write(
-            root.path().join("plan.json"),
-            serde_json::to_vec(&plan).expect("plan"),
-        )
-        .expect("write plan");
-        Self { root, entry }
-    }
-
-    async fn pid(&self) -> i32 {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Ok(text) = std::fs::read_to_string(self.root.path().join("pid"))
-                    && let Ok(pid) = text.parse()
-                {
-                    return pid;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("spawn barrier")
-    }
-
-    fn assert_reaped(pid: i32) {
-        assert!(matches!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-            Err(nix::errno::Errno::ESRCH)
-        ));
-        assert!(matches!(
-            nix::sys::wait::waitpid(
-                nix::unistd::Pid::from_raw(pid),
-                Some(nix::sys::wait::WaitPidFlag::WNOHANG)
-            ),
-            Err(nix::errno::Errno::ECHILD)
-        ));
-    }
-}
 
 struct LocalProbe {
     application: NativeApplication,
@@ -123,12 +49,12 @@ impl LocalApplication for LocalProbe {
     }
 }
 
-fn service_probe_peer() -> Peer {
+fn service_probe_peer() -> ScriptedPeer {
     let call = CallId::new(1).expect("call");
     let generation = Generation::new(1).expect("generation");
     let scope = ScopeId::Dispatch(call);
     let request = RequestId::new(1).expect("request");
-    Peer::new(
+    ScriptedPeer::from_frames(
         vec![
             (
                 "send",
@@ -203,6 +129,36 @@ fn service_probe_peer() -> Peer {
     )
 }
 
+async fn attach_and_dispatch(
+    client: &NativeHostClient,
+    peer: &ScriptedPeer,
+    command: &str,
+) -> DispatchTicket {
+    let (endpoint, _) = client
+        .attach(
+            peer.entry.to_str().expect("path"),
+            peer.root.path().to_str().expect("cwd"),
+        )
+        .await
+        .expect("attach");
+    endpoint.declarations().await.expect("handshake");
+    endpoint
+        .command(command.to_owned(), String::new())
+        .await
+        .expect("dispatch")
+}
+
+fn assert_cleanup_reaped(lifecycle: &RuntimeLifecycle, expected: usize, pids: &[i32]) {
+    let report = lifecycle.cleanup_report().expect("actual cleanup report");
+    assert_eq!(report.reaped, expected, "{report:?}");
+    assert_eq!(report.reap_failed, 0);
+    assert_eq!(report.reaping_incomplete, 0);
+    assert_eq!(pids.len(), expected);
+    for &pid in pids {
+        assert_pid_reaped(pid);
+    }
+}
+
 #[tokio::test]
 async fn local_owner_polls_a_genuinely_non_send_borrowed_application_future() {
     let peer = service_probe_peer();
@@ -212,18 +168,7 @@ async fn local_owner_polls_a_genuinely_non_send_borrowed_application_future() {
     NativeHostRuntime::new(lifecycle.clone())
         .run_with_application(
             |client| async move {
-                let (endpoint, _) = client
-                    .attach(
-                        peer_ref.entry.to_str().expect("path"),
-                        peer_ref.root.path().to_str().expect("cwd"),
-                    )
-                    .await
-                    .expect("attach");
-                endpoint.declarations().await.expect("handshake");
-                let ticket = endpoint
-                    .command("probe".to_owned(), String::new())
-                    .await
-                    .expect("dispatch");
+                let ticket = attach_and_dispatch(&client, peer_ref, "probe").await;
                 assert_eq!(
                     ticket.result().await.expect("child reply").value,
                     json!("actual child completed")
@@ -245,8 +190,7 @@ async fn local_owner_polls_a_genuinely_non_send_borrowed_application_future() {
         .await
         .expect("local host");
     assert_eq!(completions.get(), 1);
-    assert_eq!(lifecycle.cleanup_report().expect("report").reaped, 1);
-    Peer::assert_reaped(peer.pid().await);
+    assert_cleanup_reaped(&lifecycle, 1, &[peer.pid().await]);
     assert!(
         peer.root.path().join("finished").is_file(),
         "peer observed exact terminal frames"
@@ -255,7 +199,7 @@ async fn local_owner_polls_a_genuinely_non_send_borrowed_application_future() {
 
 #[tokio::test]
 async fn rejected_attach_handoff_retains_the_supervised_child() {
-    let peer = Peer::new(Vec::new(), true);
+    let peer = ScriptedPeer::from_frames(Vec::new(), true);
     let lifecycle = RuntimeLifecycle::new();
     lifecycle.ensure_started().expect("coordinator");
     let (sender, mut incoming) = mpsc::channel(1);
@@ -283,16 +227,12 @@ async fn rejected_attach_handoff_retains_the_supervised_child() {
         .await
         .ensure_reaped()
         .expect("cleanup completed");
-    let report = lifecycle.cleanup_report().expect("actual cleanup report");
-    assert_eq!(report.reaped, 1, "{report:?}");
-    assert_eq!(report.reap_failed, 0);
-    assert_eq!(report.reaping_incomplete, 0);
-    Peer::assert_reaped(pid);
+    assert_cleanup_reaped(&lifecycle, 1, &[pid]);
 }
 
 #[tokio::test]
 async fn local_host_surfaces_incomplete_cleanup_instead_of_success() {
-    let peer = Peer::new(Vec::new(), true);
+    let peer = ScriptedPeer::from_frames(Vec::new(), true);
     let lifecycle = RuntimeLifecycle::new();
     // Withhold the observation, not kill/wait ownership, so this error branch
     // does not depend on OS scheduler delays.
@@ -332,20 +272,8 @@ async fn local_host_surfaces_incomplete_cleanup_instead_of_success() {
     assert_eq!(report.reaping_incomplete, 1);
     assert_eq!(report.reap_failed, 0);
     let pid = peer.pid().await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if matches!(
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-                Err(nix::errno::Errno::ESRCH)
-            ) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("independent real child exit");
-    Peer::assert_reaped(pid);
+    wait_for_pid_exit(pid).await;
+    assert_pid_reaped(pid);
 }
 
 const SCRIPTED_PEER_BODY: &str = r#"#!/usr/bin/env python3
@@ -429,6 +357,22 @@ impl ScriptedPeer {
             entry,
             steps: Vec::new(),
         }
+    }
+
+    fn from_frames(frames: Vec<(&str, Frame)>, linger: bool) -> Self {
+        let mut peer = Self::new();
+        for (direction, frame) in frames {
+            let name = peer.write_frame(&frame);
+            peer.steps.push(json!({direction: name}));
+        }
+        if linger {
+            peer.hang();
+        } else {
+            peer.steps.push(json!({"eof": true}));
+            peer.mark("finished");
+        }
+        peer.seal();
+        peer
     }
 
     fn write_frame(&self, frame: &Frame) -> String {
@@ -522,18 +466,7 @@ impl ScriptedPeer {
     }
 
     async fn pid(&self) -> i32 {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Ok(text) = std::fs::read_to_string(self.root.path().join("pid"))
-                    && let Ok(pid) = text.parse()
-                {
-                    return pid;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("scripted peer pid")
+        read_pid_file(&self.root.path().join("pid")).await
     }
 
     async fn wait_mark(&self, name: &str) {
@@ -568,20 +501,28 @@ async fn test_handler_context(cwd: &str) -> HandlerContext {
     )
 }
 
-async fn wait_for_exit(pid: i32) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if matches!(
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-                Err(nix::errno::Errno::ESRCH)
-            ) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("child process exit");
+async fn bind_collecting_loader(
+    client: NativeHostClient,
+    cwd: &str,
+    captured: &Arc<Mutex<Vec<ExtensionError>>>,
+) -> (ExtensionLoader, HandlerContext) {
+    let loader = ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
+    let context = test_handler_context(cwd).await;
+    let sink = captured.clone();
+    loader.bind(
+        context.clone(),
+        Some(Arc::new(move |error: &ExtensionError| {
+            sink.lock().expect("captured errors").push(error.clone());
+        })),
+    );
+    (loader, context)
+}
+
+fn assert_bootstrap_error(message: &str, expected_cause: &str) {
+    assert!(
+        message.contains("native handshake failed") && message.contains(expected_cause),
+        "expected {expected_cause} in {message}"
+    );
 }
 
 #[tokio::test]
@@ -627,50 +568,18 @@ async fn loader_bootstrap_diagnostics_preserve_version_protocol_io_and_capacity_
         capacity.path_string(),
     ];
     let relay_errors: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
-    let captured_relay = relay_errors.clone();
     let lifecycle = RuntimeLifecycle::new();
     let mut pids = Vec::new();
     NativeHostRuntime::new(lifecycle.clone())
         .run(|client| async {
-            let loader = ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
-            loader.bind(
-                test_handler_context(&cwd).await,
-                Some(Arc::new(move |error: &ExtensionError| {
-                    captured_relay
-                        .lock()
-                        .expect("relay errors")
-                        .push(error.clone());
-                })),
-            );
+            let (loader, _) = bind_collecting_loader(client, &cwd, &relay_errors).await;
             let result = loader.load(&paths, &cwd, None).await;
             assert!(result.extensions.is_empty(), "{:?}", result.errors);
             assert_eq!(result.errors.len(), 4, "{:?}", result.errors);
-            assert!(
-                result.errors[0].error.contains("native handshake failed")
-                    && result.errors[0]
-                        .error
-                        .contains("wrong handshake phase or version"),
-                "{:?}",
-                result.errors[0]
-            );
-            assert!(
-                result.errors[1].error.contains("native handshake failed")
-                    && result.errors[1].error.contains("protocol error"),
-                "{:?}",
-                result.errors[1]
-            );
-            assert!(
-                result.errors[2].error.contains("native handshake failed")
-                    && result.errors[2].error.contains("io error"),
-                "{:?}",
-                result.errors[2]
-            );
-            assert!(
-                result.errors[3].error.contains("native handshake failed")
-                    && result.errors[3].error.contains("capacity"),
-                "{:?}",
-                result.errors[3]
-            );
+            assert_bootstrap_error(&result.errors[0].error, "wrong handshake phase or version");
+            assert_bootstrap_error(&result.errors[1].error, "protocol error");
+            assert_bootstrap_error(&result.errors[2].error, "io error");
+            assert_bootstrap_error(&result.errors[3].error, "capacity");
             pids.push(wrong_version.pid().await);
             pids.push(malformed.pid().await);
             pids.push(bootstrap_eof.pid().await);
@@ -682,13 +591,7 @@ async fn loader_bootstrap_diagnostics_preserve_version_protocol_io_and_capacity_
         relay_errors.lock().expect("relay errors").is_empty(),
         "bootstrap failures must report via load errors without stray transport diagnostics"
     );
-    let report = lifecycle.cleanup_report().expect("cleanup report");
-    assert_eq!(report.reaped, 4, "{report:?}");
-    assert_eq!(report.reap_failed, 0);
-    assert_eq!(report.reaping_incomplete, 0);
-    for pid in pids {
-        Peer::assert_reaped(pid);
-    }
+    assert_cleanup_reaped(&lifecycle, 4, &pids);
 }
 
 fn build_idle_failure_peers() -> (ScriptedPeer, ScriptedPeer, ScriptedPeer, ScriptedPeer) {
@@ -738,6 +641,16 @@ fn build_idle_failure_peers() -> (ScriptedPeer, ScriptedPeer, ScriptedPeer, Scri
     (early_exit, malformed, idle_exit, healthy)
 }
 
+fn assert_single_transport_diagnostic(errors: &[ExtensionError], path: &str, expected_cause: &str) {
+    let entries: Vec<&ExtensionError> = errors
+        .iter()
+        .filter(|entry| entry.extension_path == path)
+        .collect();
+    assert_eq!(entries.len(), 1, "{errors:?}");
+    assert_eq!(entries[0].event, "transport");
+    assert!(entries[0].error.contains(expected_cause), "{entries:?}");
+}
+
 fn assert_idle_diagnostics(
     errors: &[ExtensionError],
     early_path: &str,
@@ -746,34 +659,15 @@ fn assert_idle_diagnostics(
     healthy_path: &str,
 ) {
     assert_eq!(errors.len(), 3, "{errors:?}");
-    let for_path = |path: &str| -> Vec<&ExtensionError> {
-        errors
+    assert_single_transport_diagnostic(errors, early_path, "io error");
+    assert_single_transport_diagnostic(errors, malformed_path, "protocol error");
+    assert_single_transport_diagnostic(errors, idle_exit_path, "io error");
+    assert!(
+        !errors
             .iter()
-            .filter(|entry| entry.extension_path == path)
-            .collect()
-    };
-    let early_entries = for_path(early_path);
-    assert_eq!(early_entries.len(), 1, "{errors:?}");
-    assert_eq!(early_entries[0].event, "transport");
-    assert!(
-        early_entries[0].error.contains("io error"),
-        "{early_entries:?}"
+            .any(|entry| entry.extension_path == healthy_path),
+        "{errors:?}"
     );
-    let malformed_entries = for_path(malformed_path);
-    assert_eq!(malformed_entries.len(), 1, "{errors:?}");
-    assert_eq!(malformed_entries[0].event, "transport");
-    assert!(
-        malformed_entries[0].error.contains("protocol error"),
-        "{malformed_entries:?}"
-    );
-    let idle_exit_entries = for_path(idle_exit_path);
-    assert_eq!(idle_exit_entries.len(), 1, "{errors:?}");
-    assert_eq!(idle_exit_entries[0].event, "transport");
-    assert!(
-        idle_exit_entries[0].error.contains("io error"),
-        "{idle_exit_entries:?}"
-    );
-    assert!(for_path(healthy_path).is_empty(), "{errors:?}");
 }
 
 async fn invoke_first_command(
@@ -842,7 +736,7 @@ async fn idle_post_ready_malformed_frame_and_exit_emit_one_diagnostic_unlocked()
             let early_pid = early_exit.pid().await;
             pids.push(early_pid);
             early_exit.trigger("go");
-            wait_for_exit(early_pid).await;
+            wait_for_pid_exit(early_pid).await;
             for _ in 0..8 {
                 tokio::task::yield_now().await;
             }
@@ -913,13 +807,7 @@ async fn idle_post_ready_malformed_frame_and_exit_emit_one_diagnostic_unlocked()
     );
     drop(errors);
 
-    let report = lifecycle.cleanup_report().expect("cleanup report");
-    assert_eq!(report.reaped, 4, "{report:?}");
-    assert_eq!(report.reap_failed, 0);
-    assert_eq!(report.reaping_incomplete, 0);
-    for pid in pids {
-        Peer::assert_reaped(pid);
-    }
+    assert_cleanup_reaped(&lifecycle, 4, &pids);
 }
 
 #[tokio::test]
@@ -945,21 +833,13 @@ async fn pending_command_failure_reports_actual_transport_cause_once() {
     let mut pid = 0;
     NativeHostRuntime::new(lifecycle.clone())
         .run(|client| async {
-            let loader = ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
-            let context = test_handler_context(&cwd).await;
-            let sink = captured.clone();
-            loader.bind(
-                context.clone(),
-                Some(Arc::new(move |error: &ExtensionError| {
-                    sink.lock().expect("captured").push(error.clone());
-                })),
-            );
+            let (loader, context) = bind_collecting_loader(client, &cwd, &captured).await;
             let result = loader.load(std::slice::from_ref(&path), &cwd, None).await;
             assert!(result.errors.is_empty(), "{:?}", result.errors);
             pid = peer.pid().await;
             let extension = result.extensions[0].record.clone().expect("record");
             invoke_first_command(&extension, context).await;
-            wait_for_exit(pid).await;
+            wait_for_pid_exit(pid).await;
         })
         .await
         .expect("pending command transport failure must not fail host");
@@ -971,11 +851,7 @@ async fn pending_command_failure_reports_actual_transport_cause_once() {
     assert!(errors[0].error.contains("protocol error"), "{errors:?}");
     drop(errors);
 
-    let report = lifecycle.cleanup_report().expect("cleanup report");
-    assert_eq!(report.reaped, 1, "{report:?}");
-    assert_eq!(report.reap_failed, 0);
-    assert_eq!(report.reaping_incomplete, 0);
-    Peer::assert_reaped(pid);
+    assert_cleanup_reaped(&lifecycle, 1, &[pid]);
 }
 
 #[tokio::test]
@@ -1000,14 +876,7 @@ async fn normal_retirement_and_owner_shutdown_remain_quiet() {
     let mut pids = Vec::new();
     NativeHostRuntime::new(lifecycle.clone())
         .run(|client| async {
-            let loader = ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
-            let sink = captured.clone();
-            loader.bind(
-                test_handler_context(&cwd).await,
-                Some(Arc::new(move |error: &ExtensionError| {
-                    sink.lock().expect("captured").push(error.clone());
-                })),
-            );
+            let (loader, _) = bind_collecting_loader(client, &cwd, &captured).await;
             let first = loader
                 .load(
                     &[retained_out.path_string(), invalidated.path_string()],
@@ -1045,13 +914,7 @@ async fn normal_retirement_and_owner_shutdown_remain_quiet() {
         "expected retirement and shutdown must remain quiet"
     );
     owner_shutdown.wait_mark("finished").await;
-    let report = lifecycle.cleanup_report().expect("cleanup report");
-    assert_eq!(report.reaped, 3, "{report:?}");
-    assert_eq!(report.reap_failed, 0);
-    assert_eq!(report.reaping_incomplete, 0);
-    for pid in pids {
-        Peer::assert_reaped(pid);
-    }
+    assert_cleanup_reaped(&lifecycle, 3, &pids);
 }
 
 #[tokio::test]
@@ -1094,18 +957,7 @@ async fn unexpected_local_task_panic_is_not_swallowed_and_still_reaps_child() {
     let result = NativeHostRuntime::new(lifecycle.clone())
         .run_with_application(
             |client| async move {
-                let (endpoint, _) = client
-                    .attach(
-                        peer_ref.entry.to_str().expect("path"),
-                        peer_ref.root.path().to_str().expect("cwd"),
-                    )
-                    .await
-                    .expect("attach");
-                endpoint.declarations().await.expect("handshake");
-                let ticket = endpoint
-                    .command("panic".to_owned(), String::new())
-                    .await
-                    .expect("dispatch");
+                let ticket = attach_and_dispatch(&client, peer_ref, "panic").await;
                 let error = ticket
                     .result()
                     .await
@@ -1121,11 +973,30 @@ async fn unexpected_local_task_panic_is_not_swallowed_and_still_reaps_child() {
     let error = result.expect_err("panicking local task must not return Ok");
     assert!(error.contains("Native host task panicked"), "{error}");
     assert!(error.contains("fixture application panic"), "{error}");
-    let report = lifecycle.cleanup_report().expect("cleanup report");
-    assert_eq!(report.reaped, 1, "{report:?}");
-    assert_eq!(report.reap_failed, 0);
-    assert_eq!(report.reaping_incomplete, 0);
-    Peer::assert_reaped(peer.pid().await);
+    assert_cleanup_reaped(&lifecycle, 1, &[peer.pid().await]);
+}
+
+fn spawn_pending_terminal(
+    path: &str,
+    tasks: &mut JoinSet<()>,
+    task_terminals: &mut HashMap<Id, TerminalState>,
+) -> (
+    TerminalState,
+    Arc<Mutex<Vec<ExtensionError>>>,
+    tokio::task::AbortHandle,
+) {
+    let errors: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
+    let terminal = TerminalState::default();
+    let sink = errors.clone();
+    terminal.bind_reporter(
+        path.to_owned(),
+        Arc::new(move |error| {
+            sink.lock().expect("errors").push(error);
+        }),
+    );
+    let handle = tasks.spawn_local(std::future::pending::<()>());
+    task_terminals.insert(handle.id(), terminal.clone());
+    (terminal, errors, handle)
 }
 
 #[tokio::test]
@@ -1135,18 +1006,9 @@ async fn unexpected_join_cancellation_is_recorded_while_shutdown_abort_stays_qui
             let mut tasks = JoinSet::new();
             let mut task_terminals = HashMap::new();
             let mut task_failure = None;
-            let errors: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
 
-            let unexpected_terminal = TerminalState::default();
-            let sink = errors.clone();
-            unexpected_terminal.bind_reporter(
-                "ext-unexpected".to_owned(),
-                Arc::new(move |error| {
-                    sink.lock().expect("errors").push(error);
-                }),
-            );
-            let handle = tasks.spawn_local(std::future::pending::<()>());
-            task_terminals.insert(handle.id(), unexpected_terminal.clone());
+            let (unexpected_terminal, errors, handle) =
+                spawn_pending_terminal("ext-unexpected", &mut tasks, &mut task_terminals);
             handle.abort();
             let joined = tasks.join_next_with_id().await.expect("cancelled join");
             record_join_outcome(joined, false, &mut task_terminals, &mut task_failure);
@@ -1168,17 +1030,8 @@ async fn unexpected_join_cancellation_is_recorded_while_shutdown_abort_stays_qui
             }
 
             let mut shutdown_failure = None;
-            let quiet_errors: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
-            let shutdown_terminal = TerminalState::default();
-            let sink = quiet_errors.clone();
-            shutdown_terminal.bind_reporter(
-                "ext-shutdown".to_owned(),
-                Arc::new(move |error| {
-                    sink.lock().expect("errors").push(error);
-                }),
-            );
-            let handle = tasks.spawn_local(std::future::pending::<()>());
-            task_terminals.insert(handle.id(), shutdown_terminal);
+            let (_shutdown_terminal, quiet_errors, _handle) =
+                spawn_pending_terminal("ext-shutdown", &mut tasks, &mut task_terminals);
             tasks.abort_all();
             let joined = tasks.join_next_with_id().await.expect("shutdown abort");
             record_join_outcome(joined, true, &mut task_terminals, &mut shutdown_failure);

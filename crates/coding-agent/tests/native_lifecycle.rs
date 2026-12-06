@@ -11,6 +11,7 @@ mod common;
 #[path = "common/native_lifecycle.rs"]
 mod fixture;
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +43,101 @@ fn command(tx: &mpsc::UnboundedSender<String>) {
         tx,
         &json!({"id":"slash","type":"prompt","message":"/native-c2"}),
     );
+}
+
+fn command_print_options() -> PrintModeOptions {
+    PrintModeOptions {
+        messages: vec!["/native-c2".to_owned()],
+        ..PrintModeOptions::default()
+    }
+}
+
+async fn run_print_acceptance(
+    package: &Package,
+    lifecycle: &RuntimeLifecycle,
+    created: &Sessions,
+    options: PrintModeOptions,
+    expect_msg: &str,
+) -> (i32, Capture) {
+    let capture = Capture::new();
+    let code = NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| async {
+            let runtime = runtime(package, client, lifecycle.clone(), created.clone()).await;
+            Box::pin(run_print_mode(runtime, options)).await
+        })
+        .await
+        .expect(expect_msg);
+    (code, capture)
+}
+
+async fn run_rpc_acceptance<F, Fut>(
+    package: &Package,
+    lifecycle: &RuntimeLifecycle,
+    body: F,
+) -> (i32, Sessions)
+where
+    F: FnOnce(mpsc::UnboundedSender<String>, Arc<Capture>, Sessions) -> Fut,
+    Fut: Future<Output = mpsc::UnboundedSender<String>>,
+{
+    let created = sessions();
+    take_over_stdout();
+    let capture = Arc::new(Capture::new());
+    let code = NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| {
+            let capture = Arc::clone(&capture);
+            let sessions = created.clone();
+            async move {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let mode = tokio::spawn(run_rpc_mode(
+                    runtime(package, client, lifecycle.clone(), sessions.clone()).await,
+                    rx,
+                ));
+                let tx = body(tx, capture, sessions).await;
+                drop(tx);
+                mode.await.expect("RPC")
+            }
+        })
+        .await
+        .expect("host cleanup");
+    (code, created)
+}
+
+async fn wait_for_cleanup_report(lifecycle: &RuntimeLifecycle, expect_msg: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while lifecycle.cleanup_report().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(expect_msg);
+}
+
+fn damage_package(package: &Package, damage: &str) -> &'static str {
+    match damage {
+        "version" => {
+            package.seal(1);
+            "host speaks 2"
+        }
+        "changed" => {
+            std::fs::write(package.root.join("config.json"), b"changed").expect("change");
+            "changed since install"
+        }
+        "missing" => {
+            std::fs::remove_file(package.root.join("config.json")).expect("remove");
+            "file is missing"
+        }
+        _ => {
+            std::fs::write(package.root.join("extra"), b"unlisted").expect("extra");
+            "file the receipt does not list"
+        }
+    }
+}
+
+fn package_with_hold() -> Package {
+    let mut package = Package::new();
+    package.config["hold"] = json!(true);
+    package.seal(2);
+    package
 }
 
 fn assert_setup_publication(package: &Package, created: &Sessions) {
@@ -79,22 +175,18 @@ async fn native_setup_rebuilds_messages_before_rebind() {
     let package = Package::new();
     let lifecycle = RuntimeLifecycle::new();
     let created = sessions();
-    let capture = Capture::new();
-    let code = NativeHostRuntime::new(lifecycle.clone())
-        .run(|client| async {
-            let runtime = runtime(&package, client, lifecycle.clone(), created.clone()).await;
-            Box::pin(run_print_mode(
-                runtime,
-                PrintModeOptions {
-                    mode: PrintModeKind::Json,
-                    messages: vec!["/native-c2".to_owned(), "C2 next turn".to_owned()],
-                    ..PrintModeOptions::default()
-                },
-            ))
-            .await
-        })
-        .await
-        .expect("host cleanup");
+    let (code, capture) = run_print_acceptance(
+        &package,
+        &lifecycle,
+        &created,
+        PrintModeOptions {
+            mode: PrintModeKind::Json,
+            messages: vec!["/native-c2".to_owned(), "C2 next turn".to_owned()],
+            ..PrintModeOptions::default()
+        },
+        "host cleanup",
+    )
+    .await;
     assert_eq!(code, 0);
     assert_setup_publication(&package, &created);
     let records = package.records();
@@ -157,75 +249,65 @@ async fn native_setup_adopts_returned_manager_before_ordinary_error() {
     let mut package = Package::new();
     package.ordinary_error();
     let lifecycle = RuntimeLifecycle::new();
-    let created = sessions();
-    take_over_stdout();
-    let capture = Capture::new();
-    NativeHostRuntime::new(lifecycle.clone())
-        .run(|client| async {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let mode = tokio::spawn(run_rpc_mode(
-                runtime(&package, client, lifecycle.clone(), created.clone()).await,
-                rx,
-            ));
-            command(&tx);
-            package.wait("command_done").await;
-            let replacement = created.lock().expect("sessions")[1].clone();
-            assert_eq!(
-                replacement.session_name().expect("adopted").as_deref(),
-                Some("C2 seeded")
-            );
-            assert_eq!(
-                replacement.session_stats().expect("adopted").user_messages,
-                1
-            );
-            assert!(
-                replacement.agent().state().messages.is_empty(),
-                "error must skip rebuild"
-            );
-            assert!(!replacement.is_disposed());
-            assert_eq!(
-                std::fs::read_to_string(package.state.join("immediate-effect"))
-                    .expect("disk effect"),
-                "written before callback return"
-            );
-            send(&tx, &json!({"id":"state","type":"get_state"}));
-            assert_eq!(
-                capture.response("state").await["data"]["sessionName"],
-                "C2 seeded"
-            );
-            send(&tx, &json!({"id":"entries","type":"get_entries"}));
-            let actual = capture.response("entries").await;
-            let manager = package.returned_manager();
-            assert_eq!(actual["success"], true, "{actual}");
-            assert_eq!(
-                actual["data"]["entries"],
-                serde_json::to_value(manager.entries()).expect("returned entries")
-            );
-            assert_eq!(
-                replacement.leaf_id().expect("leaf").as_deref(),
-                manager.get_leaf_id()
-            );
-            assert_eq!(
-                replacement.session_file().expect("path").as_deref(),
-                manager.session_file()
-            );
-            send(&tx, &json!({"id":"tree","type":"get_tree"}));
-            assert_eq!(
-                capture.response("tree").await["data"]["tree"],
-                serde_json::to_value(manager.get_tree()).expect("returned indices and labels")
-            );
-            send(
-                &tx,
-                &json!({"id":"usable","type":"bash","command":"printf C2-usable"}),
-            );
-            let usable = capture.response("usable").await;
-            assert_eq!(usable["success"], true);
-            assert_eq!(usable["data"]["output"], "C2-usable");
-            drop(tx);
-            assert_eq!(mode.await.expect("RPC"), 0);
-        })
-        .await
-        .expect("host cleanup");
+    let pkg = &package;
+    let (code, created) = run_rpc_acceptance(pkg, &lifecycle, |tx, capture, sessions| async move {
+        command(&tx);
+        pkg.wait("command_done").await;
+        let replacement = sessions.lock().expect("sessions")[1].clone();
+        assert_eq!(
+            replacement.session_name().expect("adopted").as_deref(),
+            Some("C2 seeded")
+        );
+        assert_eq!(
+            replacement.session_stats().expect("adopted").user_messages,
+            1
+        );
+        assert!(
+            replacement.agent().state().messages.is_empty(),
+            "error must skip rebuild"
+        );
+        assert!(!replacement.is_disposed());
+        assert_eq!(
+            std::fs::read_to_string(pkg.state.join("immediate-effect")).expect("disk effect"),
+            "written before callback return"
+        );
+        send(&tx, &json!({"id":"state","type":"get_state"}));
+        assert_eq!(
+            capture.response("state").await["data"]["sessionName"],
+            "C2 seeded"
+        );
+        send(&tx, &json!({"id":"entries","type":"get_entries"}));
+        let actual = capture.response("entries").await;
+        let manager = pkg.returned_manager();
+        assert_eq!(actual["success"], true, "{actual}");
+        assert_eq!(
+            actual["data"]["entries"],
+            serde_json::to_value(manager.entries()).expect("returned entries")
+        );
+        assert_eq!(
+            replacement.leaf_id().expect("leaf").as_deref(),
+            manager.get_leaf_id()
+        );
+        assert_eq!(
+            replacement.session_file().expect("path").as_deref(),
+            manager.session_file()
+        );
+        send(&tx, &json!({"id":"tree","type":"get_tree"}));
+        assert_eq!(
+            capture.response("tree").await["data"]["tree"],
+            serde_json::to_value(manager.get_tree()).expect("returned indices and labels")
+        );
+        send(
+            &tx,
+            &json!({"id":"usable","type":"bash","command":"printf C2-usable"}),
+        );
+        let usable = capture.response("usable").await;
+        assert_eq!(usable["success"], true);
+        assert_eq!(usable["data"]["output"], "C2-usable");
+        tx
+    })
+    .await;
+    assert_eq!(code, 0);
     assert_setup_publication(&package, &created);
     let records = package.records();
     assert!(records.iter().any(|record| {
@@ -257,49 +339,39 @@ async fn native_setup_interruption_closes_runtime_and_rejects_queued_work() {
     package.config["eof"] = json!(true);
     package.seal(2);
     let lifecycle = RuntimeLifecycle::new();
-    let created = sessions();
-    take_over_stdout();
-    let capture = Capture::new();
-    NativeHostRuntime::new(lifecycle.clone())
-        .run(|client| async {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let mode = tokio::spawn(run_rpc_mode(
-                runtime(&package, client, lifecycle.clone(), created.clone()).await,
-                rx,
-            ));
-            command(&tx);
-            package.wait("setup").await;
-            let replacement = created.lock().expect("sessions")[1].clone();
-            assert_eq!(
-                replacement.session_id(),
-                Err(ManagerAccessError::CheckedOut)
-            );
-            assert_eq!(
-                replacement.set_session_name("must not be committed"),
-                Err(ManagerAccessError::CheckedOut)
-            );
-            let thinking = replacement.thinking_level();
-            assert_eq!(
-                replacement.set_thinking_level(
-                    pi_agent_core::types::ThinkingLevel::High,
-                    ModelMutationOptions::default(),
-                ),
-                Err(ManagerAccessError::CheckedOut)
-            );
-            assert_eq!(replacement.thinking_level(), thinking);
-            send(&tx, &json!({"id":"queued","type":"get_state"}));
-            std::fs::write(package.state.join("release"), b"release").expect("release child");
-            let response = capture.response("queued").await;
-            assert_eq!(response["success"], false, "{response}");
-            assert_eq!(
-                replacement.session_id(),
-                Err(ManagerAccessError::OwnershipInterrupted)
-            );
-            drop(tx);
-            let _ = mode.await.expect("RPC");
-        })
-        .await
-        .expect("host cleanup");
+    let pkg = &package;
+    let _ = run_rpc_acceptance(pkg, &lifecycle, |tx, capture, sessions| async move {
+        command(&tx);
+        pkg.wait("setup").await;
+        let replacement = sessions.lock().expect("sessions")[1].clone();
+        assert_eq!(
+            replacement.session_id(),
+            Err(ManagerAccessError::CheckedOut)
+        );
+        assert_eq!(
+            replacement.set_session_name("must not be committed"),
+            Err(ManagerAccessError::CheckedOut)
+        );
+        let thinking = replacement.thinking_level();
+        assert_eq!(
+            replacement.set_thinking_level(
+                pi_agent_core::types::ThinkingLevel::High,
+                ModelMutationOptions::default(),
+            ),
+            Err(ManagerAccessError::CheckedOut)
+        );
+        assert_eq!(replacement.thinking_level(), thinking);
+        send(&tx, &json!({"id":"queued","type":"get_state"}));
+        std::fs::write(pkg.state.join("release"), b"release").expect("release child");
+        let response = capture.response("queued").await;
+        assert_eq!(response["success"], false, "{response}");
+        assert_eq!(
+            replacement.session_id(),
+            Err(ManagerAccessError::OwnershipInterrupted)
+        );
+        tx
+    })
+    .await;
     assert!(
         !package
             .records()
@@ -326,24 +398,15 @@ async fn native_immediate_request_and_ordinary_event_authority_are_distinct() {
     package.seal(2);
     let lifecycle = RuntimeLifecycle::new();
     let created = sessions();
-    let _capture = Capture::new();
-    NativeHostRuntime::new(lifecycle.clone())
-        .run(|client| async {
-            let runtime = runtime(&package, client, lifecycle.clone(), created.clone()).await;
-            assert_eq!(
-                Box::pin(run_print_mode(
-                    runtime,
-                    PrintModeOptions {
-                        messages: vec!["/native-c2".to_owned()],
-                        ..PrintModeOptions::default()
-                    }
-                ))
-                .await,
-                0
-            );
-        })
-        .await
-        .expect("host cleanup");
+    let (code, _capture) = run_print_acceptance(
+        &package,
+        &lifecycle,
+        &created,
+        command_print_options(),
+        "host cleanup",
+    )
+    .await;
+    assert_eq!(code, 0);
     assert_eq!(created.lock().expect("sessions").len(), 2);
     let records = package.records();
     assert!(
@@ -393,21 +456,14 @@ async fn native_unsupported_offers_and_actions_do_not_mutate_session() {
     package.seal(2);
     let lifecycle = RuntimeLifecycle::new();
     let created = sessions();
-    let _capture = Capture::new();
-    NativeHostRuntime::new(lifecycle.clone())
-        .run(|client| async {
-            let runtime = runtime(&package, client, lifecycle.clone(), created.clone()).await;
-            Box::pin(run_print_mode(
-                runtime,
-                PrintModeOptions {
-                    messages: vec!["/native-c2".to_owned()],
-                    ..PrintModeOptions::default()
-                },
-            ))
-            .await
-        })
-        .await
-        .expect("host cleanup");
+    let _ = run_print_acceptance(
+        &package,
+        &lifecycle,
+        &created,
+        command_print_options(),
+        "host cleanup",
+    )
+    .await;
     assert_eq!(created.lock().expect("sessions").len(), 1);
     let records = package.records();
     let results: Vec<_> = records
@@ -435,23 +491,14 @@ async fn native_inactive_v2_receipts_remain_fail_closed_on_replacement_spawn() {
         let lifecycle = RuntimeLifecycle::new();
         let created = sessions();
         let _capture = Capture::new();
+        let mut expected = "";
         NativeHostRuntime::new(lifecycle.clone())
             .run(|client| async {
                 let (tx, rx) = mpsc::unbounded_channel();
                 let mode = {
                     let runtime =
                         runtime(&package, client, lifecycle.clone(), created.clone()).await;
-                    match damage {
-                        "version" => package.seal(1),
-                        "changed" => std::fs::write(package.root.join("config.json"), b"changed")
-                            .expect("change"),
-                        "missing" => {
-                            std::fs::remove_file(package.root.join("config.json")).expect("remove");
-                        }
-                        _ => {
-                            std::fs::write(package.root.join("extra"), b"unlisted").expect("extra");
-                        }
-                    }
+                    expected = damage_package(&package, damage);
                     tokio::spawn(run_rpc_mode(runtime, rx))
                 };
                 command(&tx);
@@ -478,12 +525,6 @@ async fn native_inactive_v2_receipts_remain_fail_closed_on_replacement_spawn() {
         let loads = package.loads.lock().expect("loads");
         assert!(loads[0].is_empty(), "{loads:?}");
         let diagnostic = loads[1].join("\n");
-        let expected = match damage {
-            "version" => "host speaks 2",
-            "changed" => "changed since install",
-            "missing" => "file is missing",
-            _ => "file the receipt does not list",
-        };
         assert!(diagnostic.contains(expected), "{damage}: {diagnostic}");
         drop(loads);
         package.assert_reaped(&lifecycle, 1);
@@ -493,23 +534,14 @@ async fn native_inactive_v2_receipts_remain_fail_closed_on_replacement_spawn() {
 #[tokio::test]
 async fn native_local_owner_drop_retains_active_and_retired_reaping_ownership() {
     let _output = OUTPUT.lock().await;
-    let mut package = Package::new();
-    package.config["hold"] = json!(true);
-    package.seal(2);
+    let package = package_with_hold();
     let lifecycle = RuntimeLifecycle::new();
     let created = sessions();
     let _capture = Capture::new();
     let mut owner = Box::pin(
         NativeHostRuntime::new(lifecycle.clone()).run(|client| async {
             let runtime = runtime(&package, client, lifecycle.clone(), created.clone()).await;
-            Box::pin(run_print_mode(
-                runtime,
-                PrintModeOptions {
-                    messages: vec!["/native-c2".to_owned()],
-                    ..PrintModeOptions::default()
-                },
-            ))
-            .await
+            Box::pin(run_print_mode(runtime, command_print_options())).await
         }),
     );
     tokio::select! {
@@ -517,22 +549,14 @@ async fn native_local_owner_drop_retains_active_and_retired_reaping_ownership() 
         _ = package.wait("setup") => {}
     }
     drop(owner);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while lifecycle.cleanup_report().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("independent cleanup");
+    wait_for_cleanup_report(&lifecycle, "independent cleanup").await;
     package.assert_reaped(&lifecycle, 2);
 }
 
 #[tokio::test]
 async fn native_outer_mode_owner_drop_interrupts_setup_while_local_host_stays_alive() {
     let _output = OUTPUT.lock().await;
-    let mut package = Package::new();
-    package.config["hold"] = json!(true);
-    package.seal(2);
+    let package = package_with_hold();
     let lifecycle = RuntimeLifecycle::new();
     let created = sessions();
     let _capture = Capture::new();
@@ -540,14 +564,7 @@ async fn native_outer_mode_owner_drop_interrupts_setup_while_local_host_stays_al
         .run(|client| async {
             let runtime = runtime(&package, client, lifecycle.clone(), created.clone()).await;
             let mode = tokio::spawn(async move {
-                Box::pin(run_print_mode(
-                    runtime,
-                    PrintModeOptions {
-                        messages: vec!["/native-c2".to_owned()],
-                        ..PrintModeOptions::default()
-                    },
-                ))
-                .await
+                Box::pin(run_print_mode(runtime, command_print_options())).await
             });
             package.wait("setup").await;
             mode.abort();
@@ -556,13 +573,7 @@ async fn native_outer_mode_owner_drop_interrupts_setup_while_local_host_stays_al
                     .expect_err("outer owner cancelled")
                     .is_cancelled()
             );
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while lifecycle.cleanup_report().is_none() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("cleanup without dropping native host");
+            wait_for_cleanup_report(&lifecycle, "cleanup without dropping native host").await;
             let replacement = created.lock().expect("sessions")[1].clone();
             assert_eq!(
                 replacement.session_id(),
@@ -581,29 +592,16 @@ async fn native_initial_receipt_refusal_is_a_load_diagnostic_without_spawn() {
     let _output = OUTPUT.lock().await;
     for damage in ["version", "changed", "missing", "additional"] {
         let package = Package::new();
-        match damage {
-            "version" => package.seal(1),
-            "changed" => {
-                std::fs::write(package.root.join("config.json"), b"changed").expect("change");
-            }
-            "missing" => std::fs::remove_file(package.root.join("config.json")).expect("remove"),
-            _ => std::fs::write(package.root.join("extra"), b"unlisted").expect("extra"),
-        }
+        let expected = damage_package(&package, damage);
         let lifecycle = RuntimeLifecycle::new();
-        let _capture = Capture::new();
-        NativeHostRuntime::new(lifecycle.clone())
-            .run(|client| async {
-                let runtime = runtime(&package, client, lifecycle.clone(), sessions()).await;
-                Box::pin(run_print_mode(runtime, PrintModeOptions::default())).await
-            })
-            .await
-            .expect("host without admitted child");
-        let expected = match damage {
-            "version" => "host speaks 2",
-            "changed" => "changed since install",
-            "missing" => "file is missing",
-            _ => "file the receipt does not list",
-        };
+        let _ = run_print_acceptance(
+            &package,
+            &lifecycle,
+            &sessions(),
+            PrintModeOptions::default(),
+            "host without admitted child",
+        )
+        .await;
         let loads = package.loads.lock().expect("loads");
         assert_eq!(loads.len(), 1);
         assert!(loads[0].join("\n").contains(expected), "{loads:?}");
@@ -623,14 +621,14 @@ async fn native_handshake_refusal_retains_real_child_reaping() {
     package.config["hello"]["protocol_version"] = json!(1);
     package.seal(2);
     let lifecycle = RuntimeLifecycle::new();
-    let _capture = Capture::new();
-    NativeHostRuntime::new(lifecycle.clone())
-        .run(|client| async {
-            let runtime = runtime(&package, client, lifecycle.clone(), sessions()).await;
-            Box::pin(run_print_mode(runtime, PrintModeOptions::default())).await
-        })
-        .await
-        .expect("refused child cleanup");
+    let _ = run_print_acceptance(
+        &package,
+        &lifecycle,
+        &sessions(),
+        PrintModeOptions::default(),
+        "refused child cleanup",
+    )
+    .await;
     let loads = package.loads.lock().expect("loads");
     assert_eq!(loads.len(), 1);
     assert_eq!(loads[0].len(), 1, "{loads:?}");
@@ -682,13 +680,7 @@ async fn native_local_owner_drop_cancels_supported_pending_rpc_dialog() {
     let ui = ui.downcast::<RpcUiContext>().expect("actual RPC UI");
     drop(owner);
     drop(tx);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while lifecycle.cleanup_report().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("dialog cleanup");
+    wait_for_cleanup_report(&lifecycle, "dialog cleanup").await;
     assert!(
         !tokio::time::timeout(
             Duration::from_secs(30),
