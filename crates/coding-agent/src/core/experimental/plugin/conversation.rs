@@ -67,8 +67,14 @@ struct Lease {
     capability: Capability,
     args: Layout,
     result: Layout,
-    live: bool,
-    released: bool,
+    state: LeaseState,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseState {
+    Live,
+    Releasing,
+    NeedsCleanup,
+    Released,
 }
 #[derive(Clone)]
 struct Incoming {
@@ -199,7 +205,9 @@ impl Authority {
             .values_mut()
             .filter(|lease| lease.owner == owner)
         {
-            lease.live = false;
+            if lease.state == LeaseState::Live {
+                lease.state = LeaseState::NeedsCleanup;
+            }
         }
         for (_, _, live) in self
             .sources
@@ -472,8 +480,7 @@ impl Conversation {
                     capability: offer.capability.clone(),
                     args: offer.args.clone(),
                     result: offer.result.clone(),
-                    live: true,
-                    released: false,
+                    state: LeaseState::Live,
                 },
             );
         }
@@ -511,7 +518,7 @@ impl Conversation {
                     .leases
                     .get(&(capability.issuer, capability.lease))
                     .ok_or_else(|| protocol("unknown callback offer"))?;
-                if !lease.live
+                if lease.state != LeaseState::Live
                     || lease.owner != owner
                     || lease.capability != *capability
                     || lease.args != **args
@@ -721,7 +728,7 @@ impl Conversation {
                     .leases
                     .get(&(capability.issuer, capability.lease))
                     .filter(|lease| {
-                        lease.live
+                        lease.state == LeaseState::Live
                             && lease.owner == owner
                             && lease.capability == *capability
                             && capability.issuer == Issuer::Child
@@ -741,8 +748,7 @@ impl Conversation {
                             && capability.issuer == Issuer::Child
                     })
                     .ok_or_else(|| protocol("foreign callback release"))?;
-                lease.live = false;
-                lease.released = true;
+                lease.state = LeaseState::Released;
             }
             Operation::DisposeResource { object } => {
                 if !candidate.resources.contains(object)
@@ -1484,7 +1490,7 @@ impl Conversation {
     fn reap_callbacks(&mut self) {
         self.callbacks.retain(|id, _| {
             self.authority.leases.values().any(|lease| {
-                lease.live
+                lease.state == LeaseState::Live
                     && lease.capability.issuer == Issuer::Child
                     && lease.capability.callback == *id
             })
@@ -1615,16 +1621,11 @@ impl Conversation {
                                     && capability.issuer == Issuer::Host
                             })
                             .ok_or_else(|| protocol("unknown imported lease"))?;
-                        if !lease.live {
-                            let result = if lease.released {
-                                Ok(Answer::Wire(Outcome::Released))
-                            } else {
-                                Err(PluginError::Retired)
-                            };
-                            let _ = command.reply.send(result);
+                        if lease.state == LeaseState::Released {
+                            let _ = command.reply.send(Ok(Answer::Wire(Outcome::Released)));
                             return Ok(());
                         }
-                        lease.live = false;
+                        lease.state = LeaseState::Releasing;
                     }
                     Operation::CloseInstance { instance, lease } => {
                         let instance = candidate
@@ -1695,7 +1696,7 @@ impl Conversation {
                     .leases
                     .get(&(capability.issuer, capability.lease))
                     .filter(|lease| {
-                        lease.live
+                        lease.state == LeaseState::Live
                             && lease.owner == command.owner
                             && lease.capability == capability
                             && capability.issuer == Issuer::Host
@@ -1967,7 +1968,14 @@ impl Conversation {
                     .leases
                     .get_mut(&(capability.issuer, capability.lease))
                     .ok_or_else(|| protocol("unknown release acknowledgement"))?
-                    .released = true;
+                    .state = LeaseState::Released;
+            }
+            (RequestMeta::Release(capability), Outcome::Error { .. } | Outcome::Cancelled) => {
+                candidate
+                    .leases
+                    .get_mut(&(capability.issuer, capability.lease))
+                    .ok_or_else(|| protocol("unknown failed release"))?
+                    .state = LeaseState::NeedsCleanup;
             }
             (
                 RequestMeta::Publish {

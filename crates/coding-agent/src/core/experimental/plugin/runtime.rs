@@ -585,6 +585,9 @@ impl<A: Arguments, R: NativePayload> Callback<A, R> {
                 "origin callbacks have no imported lease to release",
             )),
             CallbackValue::Imported(imported) => {
+                if imported.released.get() {
+                    return Ok(());
+                }
                 expect(
                     imported
                         .runtime

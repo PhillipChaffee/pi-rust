@@ -543,8 +543,7 @@ fn exact_local_instance_retirement_fences_dependent_observers_not_their_other_ow
             capability,
             args: Layout::Tuple(Vec::new()),
             result: Layout::Data,
-            live: true,
-            released: false,
+            state: LeaseState::Live,
         },
     );
     authority.sources.insert(SourceId(700), (observer, 3, true));
@@ -554,7 +553,12 @@ fn exact_local_instance_retirement_fences_dependent_observers_not_their_other_ow
     assert_eq!(authority.owners.get(&provider), Some(&Life::Active));
     assert_eq!(authority.owners.get(&consumer), Some(&Life::Active));
     assert_eq!(authority.owners.get(&new), Some(&Life::Active));
-    assert!(authority.leases.values().all(|lease| !lease.live));
+    assert!(
+        authority
+            .leases
+            .values()
+            .all(|lease| lease.state != LeaseState::Live)
+    );
     assert_eq!(
         authority.sources.get(&SourceId(700)),
         Some(&(observer, 3, false))
