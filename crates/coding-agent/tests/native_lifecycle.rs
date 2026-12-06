@@ -1,4 +1,6 @@
-//! CI-only process acceptance for the explicit inactive native backend.
+//! Inactive native v2 setup fixture invariants: sealed receipt-verified
+//! packages stay separate from mutable peer logs, and tests serialize stdout
+//! capture through `OUTPUT`.
 
 #![expect(
     clippy::expect_used,

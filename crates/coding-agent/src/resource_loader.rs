@@ -389,6 +389,413 @@ pub type PromptsOverrideFn = Box<dyn Fn(LoadedPromptsResult) -> LoadedPromptsRes
 /// The themes override, upstream's `themesOverride`.
 pub type ThemesOverrideFn = Box<dyn Fn(LoadedThemesResult) -> LoadedThemesResult + Send + Sync>;
 
+type SharedSkillsOverrideFn = Arc<dyn Fn(LoadedSkillsResult) -> LoadedSkillsResult + Send + Sync>;
+type SharedPromptsOverrideFn =
+    Arc<dyn Fn(LoadedPromptsResult) -> LoadedPromptsResult + Send + Sync>;
+type SharedThemesOverrideFn = Arc<dyn Fn(LoadedThemesResult) -> LoadedThemesResult + Send + Sync>;
+
+struct ResourceResolver {
+    cwd: String,
+    agent_dir: String,
+    no_skills: bool,
+    no_prompt_templates: bool,
+    no_themes: bool,
+    skills_override: Option<SharedSkillsOverrideFn>,
+    prompts_override: Option<SharedPromptsOverrideFn>,
+    themes_override: Option<SharedThemesOverrideFn>,
+    theme_load_fn: ThemeLoadFn,
+}
+
+struct PreparedSkills {
+    last_paths: Vec<String>,
+    skills: Vec<Skill>,
+    diagnostics: Vec<ResourceDiagnostic>,
+}
+
+struct PreparedPrompts {
+    last_paths: Vec<String>,
+    prompts: Vec<PromptTemplate>,
+    diagnostics: Vec<ResourceDiagnostic>,
+}
+
+struct PreparedThemes {
+    last_paths: Vec<String>,
+    themes: Vec<ThemeHandle>,
+    diagnostics: Vec<ResourceDiagnostic>,
+}
+
+pub(crate) struct StagedResourceExtension {
+    resolver: ResourceResolver,
+    resource_metadata_by_path: HashMap<String, PathMetadata>,
+    last_skill_paths: Vec<String>,
+    last_prompt_paths: Vec<String>,
+    last_theme_paths: Vec<String>,
+    extension_skill_source_infos: HashMap<String, SourceInfo>,
+    extension_prompt_source_infos: HashMap<String, SourceInfo>,
+    extension_theme_source_infos: HashMap<String, SourceInfo>,
+    paths: ResourceExtensionPaths,
+}
+
+pub(crate) struct PreparedResourceExtension {
+    extension_skill_source_infos: HashMap<String, SourceInfo>,
+    extension_prompt_source_infos: HashMap<String, SourceInfo>,
+    extension_theme_source_infos: HashMap<String, SourceInfo>,
+    skills: Option<PreparedSkills>,
+    prompts: Option<PreparedPrompts>,
+    themes: Option<PreparedThemes>,
+}
+
+fn record_extension_source_infos(
+    entries: &[PathWithMetadata],
+    existing: &mut HashMap<String, SourceInfo>,
+) -> HashMap<String, SourceInfo> {
+    let mut added = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        let info = create_source_info(&entry.path, &entry.metadata);
+        existing.insert(entry.path.clone(), info.clone());
+        added.insert(entry.path.clone(), info);
+    }
+    added
+}
+
+impl StagedResourceExtension {
+    pub(crate) fn resolve(mut self) -> PreparedResourceExtension {
+        let skill_paths = normalize_extension_paths(&self.resolver.cwd, &self.paths.skill_paths);
+        let prompt_paths = normalize_extension_paths(&self.resolver.cwd, &self.paths.prompt_paths);
+        let theme_paths = normalize_extension_paths(&self.resolver.cwd, &self.paths.theme_paths);
+
+        let added_skill_infos =
+            record_extension_source_infos(&skill_paths, &mut self.extension_skill_source_infos);
+        let added_prompt_infos =
+            record_extension_source_infos(&prompt_paths, &mut self.extension_prompt_source_infos);
+        let added_theme_infos =
+            record_extension_source_infos(&theme_paths, &mut self.extension_theme_source_infos);
+
+        let skills = (!skill_paths.is_empty()).then(|| {
+            let extra: Vec<String> = skill_paths.iter().map(|entry| entry.path.clone()).collect();
+            let last_paths = merge_paths_for(&self.resolver.cwd, &self.last_skill_paths, &extra);
+            let resolved = self.resolver.resolve_skills(
+                &last_paths,
+                &self.extension_skill_source_infos,
+                Some(&self.resource_metadata_by_path),
+            );
+            PreparedSkills {
+                last_paths,
+                skills: resolved.skills,
+                diagnostics: resolved.diagnostics,
+            }
+        });
+        let prompts = (!prompt_paths.is_empty()).then(|| {
+            let extra: Vec<String> = prompt_paths
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
+            let last_paths = merge_paths_for(&self.resolver.cwd, &self.last_prompt_paths, &extra);
+            let resolved = self.resolver.resolve_prompts(
+                &last_paths,
+                &self.extension_prompt_source_infos,
+                Some(&self.resource_metadata_by_path),
+            );
+            PreparedPrompts {
+                last_paths,
+                prompts: resolved.prompts,
+                diagnostics: resolved.diagnostics,
+            }
+        });
+        let themes = (!theme_paths.is_empty()).then(|| {
+            let extra: Vec<String> = theme_paths.iter().map(|entry| entry.path.clone()).collect();
+            let last_paths = merge_paths_for(&self.resolver.cwd, &self.last_theme_paths, &extra);
+            let resolved = self.resolver.resolve_themes(
+                &last_paths,
+                &self.extension_theme_source_infos,
+                Some(&self.resource_metadata_by_path),
+            );
+            PreparedThemes {
+                last_paths,
+                themes: resolved.themes,
+                diagnostics: resolved.diagnostics,
+            }
+        });
+
+        PreparedResourceExtension {
+            extension_skill_source_infos: added_skill_infos,
+            extension_prompt_source_infos: added_prompt_infos,
+            extension_theme_source_infos: added_theme_infos,
+            skills,
+            prompts,
+            themes,
+        }
+    }
+}
+
+impl ResourceResolver {
+    fn resolve_skills(
+        &self,
+        skill_paths: &[String],
+        extension_skill_source_infos: &HashMap<String, SourceInfo>,
+        metadata_by_path: Option<&HashMap<String, PathMetadata>>,
+    ) -> LoadedSkillsResult {
+        let skills_result = if self.no_skills && skill_paths.is_empty() {
+            LoadedSkillsResult::default()
+        } else {
+            let loaded = load_skills(&crate::skills::LoadSkillsOptions {
+                cwd: &self.cwd,
+                agent_dir: &self.agent_dir,
+                skill_paths,
+                include_defaults: false,
+            });
+            LoadedSkillsResult {
+                skills: loaded.skills,
+                diagnostics: loaded.diagnostics,
+            }
+        };
+        let resolved_skills = match &self.skills_override {
+            Some(skills_override) => skills_override(skills_result),
+            None => skills_result,
+        };
+        let skills = resolved_skills
+            .skills
+            .into_iter()
+            .map(|mut skill| {
+                skill.source_info = find_source_info_for(
+                    &self.cwd,
+                    &self.agent_dir,
+                    &skill.file_path,
+                    Some(extension_skill_source_infos),
+                    metadata_by_path,
+                )
+                .or(Some(skill.source_info))
+                .unwrap_or_else(|| {
+                    get_default_source_info_for(&self.cwd, &self.agent_dir, &skill.file_path)
+                });
+                skill
+            })
+            .collect();
+        LoadedSkillsResult {
+            skills,
+            diagnostics: resolved_skills.diagnostics,
+        }
+    }
+
+    fn resolve_prompts(
+        &self,
+        prompt_paths: &[String],
+        extension_prompt_source_infos: &HashMap<String, SourceInfo>,
+        metadata_by_path: Option<&HashMap<String, PathMetadata>>,
+    ) -> LoadedPromptsResult {
+        let prompts_result = if self.no_prompt_templates && prompt_paths.is_empty() {
+            LoadedPromptsResult::default()
+        } else {
+            let all_prompts =
+                load_prompt_templates(&crate::prompt_templates::LoadPromptTemplatesOptions {
+                    cwd: &self.cwd,
+                    agent_dir: &self.agent_dir,
+                    prompt_paths,
+                    include_defaults: false,
+                });
+            let (prompts, diagnostics) = dedupe_prompts(all_prompts);
+            LoadedPromptsResult {
+                prompts,
+                diagnostics,
+            }
+        };
+        let resolved_prompts = match &self.prompts_override {
+            Some(prompts_override) => prompts_override(prompts_result),
+            None => prompts_result,
+        };
+        let prompts = resolved_prompts
+            .prompts
+            .into_iter()
+            .map(|mut prompt| {
+                prompt.source_info = find_source_info_for(
+                    &self.cwd,
+                    &self.agent_dir,
+                    &prompt.file_path,
+                    Some(extension_prompt_source_infos),
+                    metadata_by_path,
+                )
+                .or(Some(prompt.source_info))
+                .unwrap_or_else(|| {
+                    get_default_source_info_for(&self.cwd, &self.agent_dir, &prompt.file_path)
+                });
+                prompt
+            })
+            .collect();
+        LoadedPromptsResult {
+            prompts,
+            diagnostics: resolved_prompts.diagnostics,
+        }
+    }
+
+    fn resolve_themes(
+        &self,
+        theme_paths: &[String],
+        extension_theme_source_infos: &HashMap<String, SourceInfo>,
+        metadata_by_path: Option<&HashMap<String, PathMetadata>>,
+    ) -> LoadedThemesResult {
+        let themes_result = if self.no_themes && theme_paths.is_empty() {
+            LoadedThemesResult::default()
+        } else {
+            let loaded = self.load_themes(theme_paths);
+            let (themes, dedupe_diagnostics) = dedupe_themes(loaded.themes);
+            let mut diagnostics = loaded.diagnostics;
+            diagnostics.extend(dedupe_diagnostics);
+            LoadedThemesResult {
+                themes,
+                diagnostics,
+            }
+        };
+        let resolved_themes = match &self.themes_override {
+            Some(themes_override) => themes_override(themes_result),
+            None => themes_result,
+        };
+        let themes = resolved_themes
+            .themes
+            .into_iter()
+            .map(|mut theme| {
+                if let Some(source_path) = theme.source_path.clone() {
+                    theme.source_info = find_source_info_for(
+                        &self.cwd,
+                        &self.agent_dir,
+                        &source_path,
+                        Some(extension_theme_source_infos),
+                        metadata_by_path,
+                    )
+                    .or(theme.source_info)
+                    .or_else(|| {
+                        Some(get_default_source_info_for(
+                            &self.cwd,
+                            &self.agent_dir,
+                            &source_path,
+                        ))
+                    });
+                }
+                theme
+            })
+            .collect();
+        LoadedThemesResult {
+            themes,
+            diagnostics: resolved_themes.diagnostics,
+        }
+    }
+
+    /// Load theme files and directories, upstream's `loadThemes`.
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "upstream's json ends-with probe is case-sensitive; the 1:1 shape keeps it"
+    )]
+    fn load_themes(&self, paths: &[String]) -> LoadedThemesResult {
+        let mut themes: Vec<ThemeHandle> = Vec::new();
+        let mut diagnostics: Vec<ResourceDiagnostic> = Vec::new();
+
+        for p in paths {
+            let resolved = resolve_resource_path_for(&self.cwd, p);
+            if !Path::new(&resolved).exists() {
+                diagnostics.push(ResourceDiagnostic {
+                    kind: ResourceDiagnosticKind::Warning,
+                    message: "theme path does not exist".to_string(),
+                    path: Some(resolved.clone()),
+                    collision: None,
+                });
+                continue;
+            }
+
+            let Ok(stats) = std::fs::metadata(&resolved) else {
+                diagnostics.push(ResourceDiagnostic {
+                    kind: ResourceDiagnosticKind::Warning,
+                    message: "failed to read theme path".to_string(),
+                    path: Some(resolved.clone()),
+                    collision: None,
+                });
+                continue;
+            };
+            if stats.is_dir() {
+                self.load_themes_from_dir(&resolved, &mut themes, &mut diagnostics);
+            } else if stats.is_file() && resolved.ends_with(".json") {
+                self.load_theme_from_file(&resolved, &mut themes, &mut diagnostics);
+            } else {
+                diagnostics.push(ResourceDiagnostic {
+                    kind: ResourceDiagnosticKind::Warning,
+                    message: "theme path is not a json file".to_string(),
+                    path: Some(resolved.clone()),
+                    collision: None,
+                });
+            }
+        }
+
+        LoadedThemesResult {
+            themes,
+            diagnostics,
+        }
+    }
+
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "upstream's json ends-with probe is case-sensitive; the 1:1 shape keeps it"
+    )]
+    fn load_themes_from_dir(
+        &self,
+        dir: &str,
+        themes: &mut Vec<ThemeHandle>,
+        diagnostics: &mut Vec<ResourceDiagnostic>,
+    ) {
+        if !Path::new(dir).exists() {
+            return;
+        }
+
+        let Ok(read) = std::fs::read_dir(dir) else {
+            diagnostics.push(ResourceDiagnostic {
+                kind: ResourceDiagnosticKind::Warning,
+                message: "failed to read theme directory".to_string(),
+                path: Some(dir.to_string()),
+                collision: None,
+            });
+            return;
+        };
+
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let mut is_file = file_type.is_file();
+            if file_type.is_symlink() {
+                let full_path = entry.path();
+                match std::fs::metadata(&full_path) {
+                    Ok(stats) => is_file = stats.is_file(),
+                    Err(_) => continue,
+                }
+            }
+            if !is_file || !name.ends_with(".json") {
+                continue;
+            }
+            let file_path = entry.path().to_string_lossy().into_owned();
+            self.load_theme_from_file(&file_path, themes, diagnostics);
+        }
+    }
+
+    fn load_theme_from_file(
+        &self,
+        file_path: &str,
+        themes: &mut Vec<ThemeHandle>,
+        diagnostics: &mut Vec<ResourceDiagnostic>,
+    ) {
+        match (self.theme_load_fn)(file_path) {
+            Ok(name) => themes.push(ThemeHandle {
+                name,
+                source_path: Some(file_path.to_string()),
+                source_info: None,
+            }),
+            Err(message) => diagnostics.push(ResourceDiagnostic {
+                kind: ResourceDiagnosticKind::Warning,
+                message,
+                path: Some(file_path.to_string()),
+                collision: None,
+            }),
+        }
+    }
+}
+
 /// The context-files override, upstream's `agentsFilesOverride`.
 pub type AgentsFilesOverrideFn = Box<dyn Fn(Vec<ContextFile>) -> Vec<ContextFile> + Send + Sync>;
 
@@ -651,9 +1058,9 @@ pub struct DefaultResourceLoader<S: SettingsStorage> {
     no_context_files: bool,
     system_prompt_source: Option<String>,
     append_system_prompt_source: Option<Vec<String>>,
-    skills_override: Option<SkillsOverrideFn>,
-    prompts_override: Option<PromptsOverrideFn>,
-    themes_override: Option<ThemesOverrideFn>,
+    skills_override: Option<SharedSkillsOverrideFn>,
+    prompts_override: Option<SharedPromptsOverrideFn>,
+    themes_override: Option<SharedThemesOverrideFn>,
     agents_files_override: Option<AgentsFilesOverrideFn>,
     system_prompt_override: Option<SystemPromptOverrideFn>,
     append_system_prompt_override: Option<AppendSystemPromptOverrideFn>,
@@ -732,9 +1139,9 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
             no_context_files: options.no_context_files,
             system_prompt_source: options.system_prompt,
             append_system_prompt_source: options.append_system_prompt,
-            skills_override: options.skills_override,
-            prompts_override: options.prompts_override,
-            themes_override: options.themes_override,
+            skills_override: options.skills_override.map(Arc::from),
+            prompts_override: options.prompts_override.map(Arc::from),
+            themes_override: options.themes_override.map(Arc::from),
             agents_files_override: options.agents_files_override,
             system_prompt_override: options.system_prompt_override,
             append_system_prompt_override: options.append_system_prompt_override,
@@ -851,63 +1258,62 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
     /// and re-run the affected loads. Paths normalize against the cwd,
     /// base dirs included.
     pub fn extend_resources(&mut self, paths: &ResourceExtensionPaths) {
-        let skill_paths = self.normalize_extension_paths(&paths.skill_paths);
-        let prompt_paths = self.normalize_extension_paths(&paths.prompt_paths);
-        let theme_paths = self.normalize_extension_paths(&paths.theme_paths);
+        let prepared = self.stage_extend_resources(paths).resolve();
+        self.apply_extended_resources(prepared);
+    }
 
-        for entry in &skill_paths {
-            self.extension_skill_source_infos.insert(
-                entry.path.clone(),
-                create_source_info(&entry.path, &entry.metadata),
-            );
+    pub(crate) fn stage_extend_resources(
+        &self,
+        paths: &ResourceExtensionPaths,
+    ) -> StagedResourceExtension {
+        StagedResourceExtension {
+            resolver: self.resolver(),
+            resource_metadata_by_path: self.resource_metadata_by_path.clone(),
+            last_skill_paths: self.last_skill_paths.clone(),
+            last_prompt_paths: self.last_prompt_paths.clone(),
+            last_theme_paths: self.last_theme_paths.clone(),
+            extension_skill_source_infos: self.extension_skill_source_infos.clone(),
+            extension_prompt_source_infos: self.extension_prompt_source_infos.clone(),
+            extension_theme_source_infos: self.extension_theme_source_infos.clone(),
+            paths: paths.clone(),
         }
-        for entry in &prompt_paths {
-            self.extension_prompt_source_infos.insert(
-                entry.path.clone(),
-                create_source_info(&entry.path, &entry.metadata),
-            );
-        }
-        for entry in &theme_paths {
-            self.extension_theme_source_infos.insert(
-                entry.path.clone(),
-                create_source_info(&entry.path, &entry.metadata),
-            );
-        }
+    }
 
-        if !skill_paths.is_empty() {
-            self.last_skill_paths = self.merge_paths(
-                &self.last_skill_paths.clone(),
-                &skill_paths
-                    .iter()
-                    .map(|entry| entry.path.clone())
-                    .collect::<Vec<_>>(),
-            );
-            let metadata = self.resource_metadata_by_path.clone();
-            self.update_skills_from_paths(&self.last_skill_paths.clone(), Some(&metadata));
+    pub(crate) fn apply_extended_resources(&mut self, prepared: PreparedResourceExtension) {
+        self.extension_skill_source_infos
+            .extend(prepared.extension_skill_source_infos);
+        self.extension_prompt_source_infos
+            .extend(prepared.extension_prompt_source_infos);
+        self.extension_theme_source_infos
+            .extend(prepared.extension_theme_source_infos);
+        if let Some(skills) = prepared.skills {
+            self.last_skill_paths = skills.last_paths;
+            self.skills = skills.skills;
+            self.skill_diagnostics = skills.diagnostics;
         }
-
-        if !prompt_paths.is_empty() {
-            self.last_prompt_paths = self.merge_paths(
-                &self.last_prompt_paths.clone(),
-                &prompt_paths
-                    .iter()
-                    .map(|entry| entry.path.clone())
-                    .collect::<Vec<_>>(),
-            );
-            let metadata = self.resource_metadata_by_path.clone();
-            self.update_prompts_from_paths(&self.last_prompt_paths.clone(), Some(&metadata));
+        if let Some(prompts) = prepared.prompts {
+            self.last_prompt_paths = prompts.last_paths;
+            self.prompts = prompts.prompts;
+            self.prompt_diagnostics = prompts.diagnostics;
         }
+        if let Some(themes) = prepared.themes {
+            self.last_theme_paths = themes.last_paths;
+            self.themes = themes.themes;
+            self.theme_diagnostics = themes.diagnostics;
+        }
+    }
 
-        if !theme_paths.is_empty() {
-            self.last_theme_paths = self.merge_paths(
-                &self.last_theme_paths.clone(),
-                &theme_paths
-                    .iter()
-                    .map(|entry| entry.path.clone())
-                    .collect::<Vec<_>>(),
-            );
-            let metadata = self.resource_metadata_by_path.clone();
-            self.update_themes_from_paths(&self.last_theme_paths.clone(), Some(&metadata));
+    fn resolver(&self) -> ResourceResolver {
+        ResourceResolver {
+            cwd: self.cwd.clone(),
+            agent_dir: self.agent_dir.clone(),
+            no_skills: self.no_skills,
+            no_prompt_templates: self.no_prompt_templates,
+            no_themes: self.no_themes,
+            skills_override: self.skills_override.clone(),
+            prompts_override: self.prompts_override.clone(),
+            themes_override: self.themes_override.clone(),
+            theme_load_fn: Arc::clone(&self.theme_load_fn),
         }
     }
 
@@ -1515,29 +1921,6 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         resource.path.clone()
     }
 
-    /// Normalize extension-supplied resource entries, upstream's
-    /// `normalizeExtensionPaths`: paths and base dirs resolve against the
-    /// cwd.
-    fn normalize_extension_paths(&self, entries: &[PathWithMetadata]) -> Vec<PathWithMetadata> {
-        entries
-            .iter()
-            .map(|entry| {
-                let metadata = PathMetadata {
-                    base_dir: entry
-                        .metadata
-                        .base_dir
-                        .as_ref()
-                        .map(|base_dir| self.resolve_resource_path(base_dir)),
-                    ..entry.metadata.clone()
-                };
-                PathWithMetadata {
-                    path: self.resolve_resource_path(&entry.path),
-                    metadata,
-                }
-            })
-            .collect()
-    }
-
     /// Reload the skill set from paths, upstream's
     /// `updateSkillsFromPaths`, stamping each skill's provenance from the
     /// extension metadata, the skill's own loader attribution, or the
@@ -1547,41 +1930,13 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         skill_paths: &[String],
         metadata_by_path: Option<&HashMap<String, PathMetadata>>,
     ) {
-        let skills_result = if self.no_skills && skill_paths.is_empty() {
-            LoadedSkillsResult::default()
-        } else {
-            let loaded = load_skills(&crate::skills::LoadSkillsOptions {
-                cwd: &self.cwd,
-                agent_dir: &self.agent_dir,
-                skill_paths,
-                include_defaults: false,
-            });
-            LoadedSkillsResult {
-                skills: loaded.skills,
-                diagnostics: loaded.diagnostics,
-            }
-        };
-        let resolved_skills = match &self.skills_override {
-            Some(skills_override) => skills_override(skills_result),
-            None => skills_result,
-        };
-        let extension_skill_source_infos = self.extension_skill_source_infos.clone();
-        self.skills = resolved_skills
-            .skills
-            .into_iter()
-            .map(|mut skill| {
-                skill.source_info = self
-                    .find_source_info_for_path(
-                        &skill.file_path,
-                        Some(&extension_skill_source_infos),
-                        metadata_by_path,
-                    )
-                    .or(Some(skill.source_info))
-                    .unwrap_or_else(|| self.get_default_source_info_for_path(&skill.file_path));
-                skill
-            })
-            .collect();
-        self.skill_diagnostics = resolved_skills.diagnostics;
+        let resolved = self.resolver().resolve_skills(
+            skill_paths,
+            &self.extension_skill_source_infos,
+            metadata_by_path,
+        );
+        self.skills = resolved.skills;
+        self.skill_diagnostics = resolved.diagnostics;
     }
 
     /// Reload the prompt set from paths, upstream's
@@ -1591,43 +1946,13 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         prompt_paths: &[String],
         metadata_by_path: Option<&HashMap<String, PathMetadata>>,
     ) {
-        let prompts_result = if self.no_prompt_templates && prompt_paths.is_empty() {
-            LoadedPromptsResult::default()
-        } else {
-            let all_prompts =
-                load_prompt_templates(&crate::prompt_templates::LoadPromptTemplatesOptions {
-                    cwd: &self.cwd,
-                    agent_dir: &self.agent_dir,
-                    prompt_paths,
-                    include_defaults: false,
-                });
-            let (prompts, diagnostics) = dedupe_prompts(all_prompts);
-            LoadedPromptsResult {
-                prompts,
-                diagnostics,
-            }
-        };
-        let resolved_prompts = match &self.prompts_override {
-            Some(prompts_override) => prompts_override(prompts_result),
-            None => prompts_result,
-        };
-        let extension_prompt_source_infos = self.extension_prompt_source_infos.clone();
-        self.prompts = resolved_prompts
-            .prompts
-            .into_iter()
-            .map(|mut prompt| {
-                prompt.source_info = self
-                    .find_source_info_for_path(
-                        &prompt.file_path,
-                        Some(&extension_prompt_source_infos),
-                        metadata_by_path,
-                    )
-                    .or(Some(prompt.source_info))
-                    .unwrap_or_else(|| self.get_default_source_info_for_path(&prompt.file_path));
-                prompt
-            })
-            .collect();
-        self.prompt_diagnostics = resolved_prompts.diagnostics;
+        let resolved = self.resolver().resolve_prompts(
+            prompt_paths,
+            &self.extension_prompt_source_infos,
+            metadata_by_path,
+        );
+        self.prompts = resolved.prompts;
+        self.prompt_diagnostics = resolved.diagnostics;
     }
 
     /// Reload the theme set from paths, upstream's
@@ -1637,41 +1962,13 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         theme_paths: &[String],
         metadata_by_path: Option<&HashMap<String, PathMetadata>>,
     ) {
-        let themes_result = if self.no_themes && theme_paths.is_empty() {
-            LoadedThemesResult::default()
-        } else {
-            let loaded = self.load_themes(theme_paths);
-            let (themes, dedupe_diagnostics) = dedupe_themes(loaded.themes);
-            let mut diagnostics = loaded.diagnostics;
-            diagnostics.extend(dedupe_diagnostics);
-            LoadedThemesResult {
-                themes,
-                diagnostics,
-            }
-        };
-        let resolved_themes = match &self.themes_override {
-            Some(themes_override) => themes_override(themes_result),
-            None => themes_result,
-        };
-        let extension_theme_source_infos = self.extension_theme_source_infos.clone();
-        self.themes = resolved_themes
-            .themes
-            .into_iter()
-            .map(|mut theme| {
-                if let Some(source_path) = theme.source_path.clone() {
-                    theme.source_info = self
-                        .find_source_info_for_path(
-                            &source_path,
-                            Some(&extension_theme_source_infos),
-                            metadata_by_path,
-                        )
-                        .or(theme.source_info)
-                        .or_else(|| Some(self.get_default_source_info_for_path(&source_path)));
-                }
-                theme
-            })
-            .collect();
-        self.theme_diagnostics = resolved_themes.diagnostics;
+        let resolved = self.resolver().resolve_themes(
+            theme_paths,
+            &self.extension_theme_source_infos,
+            metadata_by_path,
+        );
+        self.themes = resolved.themes;
+        self.theme_diagnostics = resolved.diagnostics;
     }
 
     /// The provenance for a resource path, upstream's
@@ -1683,48 +1980,13 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         extra_source_infos: Option<&HashMap<String, SourceInfo>>,
         metadata_by_path: Option<&HashMap<String, PathMetadata>>,
     ) -> Option<SourceInfo> {
-        if resource_path.is_empty() {
-            return None;
-        }
-
-        if resource_path.starts_with('<') {
-            return Some(self.get_default_source_info_for_path(resource_path));
-        }
-
-        let normalized_resource_path = resolve_default(resource_path);
-        if let Some(extra_source_infos) = extra_source_infos {
-            for (source_path, source_info) in extra_source_infos {
-                let normalized_source_path = resolve_default(source_path);
-                if normalized_resource_path == normalized_source_path
-                    || normalized_resource_path.starts_with(&format!("{normalized_source_path}/"))
-                {
-                    return Some(SourceInfo {
-                        path: resource_path.to_string(),
-                        ..source_info.clone()
-                    });
-                }
-            }
-        }
-
-        if let Some(metadata_by_path) = metadata_by_path {
-            if let Some(exact) = metadata_by_path
-                .get(&normalized_resource_path)
-                .or_else(|| metadata_by_path.get(resource_path))
-            {
-                return Some(create_source_info(resource_path, exact));
-            }
-
-            for (source_path, metadata) in metadata_by_path {
-                let normalized_source_path = resolve_default(source_path);
-                if normalized_resource_path == normalized_source_path
-                    || normalized_resource_path.starts_with(&format!("{normalized_source_path}/"))
-                {
-                    return Some(create_source_info(resource_path, metadata));
-                }
-            }
-        }
-
-        None
+        find_source_info_for(
+            &self.cwd,
+            &self.agent_dir,
+            resource_path,
+            extra_source_infos,
+            metadata_by_path,
+        )
     }
 
     /// The default provenance for a resource path, upstream's
@@ -1732,237 +1994,19 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
     /// user, the project `.pi` trees read project, everything else reads
     /// temporary with its containing directory as the base.
     fn get_default_source_info_for_path(&self, file_path: &str) -> SourceInfo {
-        if file_path.starts_with('<') && file_path.ends_with('>') {
-            let inner = &file_path[1..file_path.len().saturating_sub(1)];
-            let source = inner.split(':').next().unwrap_or_default();
-            return SourceInfo {
-                path: file_path.to_string(),
-                source: if source.is_empty() {
-                    "temporary".to_string()
-                } else {
-                    source.to_string()
-                },
-                scope: SourceScope::Temporary,
-                origin: SourceOrigin::TopLevel,
-                base_dir: None,
-            };
-        }
-
-        let normalized_path = resolve_default(file_path);
-        let agent_roots = ["skills", "prompts", "themes", "extensions"]
-            .iter()
-            .map(|name| {
-                Path::new(&self.agent_dir)
-                    .join(name)
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect::<Vec<_>>();
-        let project_roots = ["skills", "prompts", "themes", "extensions"]
-            .iter()
-            .map(|name| {
-                Path::new(&self.cwd)
-                    .join(CONFIG_DIR_NAME)
-                    .join(name)
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect::<Vec<_>>();
-
-        for root in &agent_roots {
-            if is_under_path(&normalized_path, root) {
-                return SourceInfo {
-                    path: file_path.to_string(),
-                    source: "local".to_string(),
-                    scope: SourceScope::User,
-                    origin: SourceOrigin::TopLevel,
-                    base_dir: Some(root.clone()),
-                };
-            }
-        }
-
-        for root in &project_roots {
-            if is_under_path(&normalized_path, root) {
-                return SourceInfo {
-                    path: file_path.to_string(),
-                    source: "local".to_string(),
-                    scope: SourceScope::Project,
-                    origin: SourceOrigin::TopLevel,
-                    base_dir: Some(root.clone()),
-                };
-            }
-        }
-
-        let is_directory = std::fs::metadata(&normalized_path).is_ok_and(|stats| stats.is_dir());
-        SourceInfo {
-            path: file_path.to_string(),
-            source: "local".to_string(),
-            scope: SourceScope::Temporary,
-            origin: SourceOrigin::TopLevel,
-            base_dir: Some(if is_directory {
-                normalized_path
-            } else {
-                dirname_posix_loader(&normalized_path)
-            }),
-        }
+        get_default_source_info_for(&self.cwd, &self.agent_dir, file_path)
     }
 
     /// Merge path lists, deduplicating by canonical path while keeping
     /// first position, upstream's `mergePaths`.
     fn merge_paths(&self, primary: &[String], additional: &[String]) -> Vec<String> {
-        let mut merged: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        for p in primary.iter().chain(additional.iter()) {
-            let resolved = self.resolve_resource_path(p);
-            let canonical_path = canonicalize_path(&resolved);
-            if seen.contains(&canonical_path) {
-                continue;
-            }
-            seen.insert(canonical_path);
-            merged.push(resolved);
-        }
-
-        merged
+        merge_paths_for(&self.cwd, primary, additional)
     }
 
     /// The resource path resolver, upstream's `resolveResourcePath`:
     /// cwd-based with whitespace trimmed.
     fn resolve_resource_path(&self, p: &str) -> String {
-        resolve_path_with(
-            p,
-            &self.cwd,
-            &PathInputOptions {
-                trim: true,
-                ..PathInputOptions::default()
-            },
-        )
-        .unwrap_or_else(|_| p.to_string())
-    }
-
-    /// Load theme files and directories, upstream's `loadThemes`.
-    ///
-    /// Upstream's `includeDefaults` arm — a caller-controlled default-dir
-    /// scan — has no caller at the pin (the loader always passes false),
-    /// so the port drops the parameter with the dead branch.
-    #[expect(
-        clippy::case_sensitive_file_extension_comparisons,
-        reason = "upstream's json ends-with probe is case-sensitive; the 1:1 shape keeps it"
-    )]
-    fn load_themes(&self, paths: &[String]) -> LoadedThemesResult {
-        let mut themes: Vec<ThemeHandle> = Vec::new();
-        let mut diagnostics: Vec<ResourceDiagnostic> = Vec::new();
-
-        for p in paths {
-            let resolved = self.resolve_resource_path(p);
-            if !Path::new(&resolved).exists() {
-                diagnostics.push(ResourceDiagnostic {
-                    kind: ResourceDiagnosticKind::Warning,
-                    message: "theme path does not exist".to_string(),
-                    path: Some(resolved.clone()),
-                    collision: None,
-                });
-                continue;
-            }
-
-            let Ok(stats) = std::fs::metadata(&resolved) else {
-                diagnostics.push(ResourceDiagnostic {
-                    kind: ResourceDiagnosticKind::Warning,
-                    message: "failed to read theme path".to_string(),
-                    path: Some(resolved.clone()),
-                    collision: None,
-                });
-                continue;
-            };
-            if stats.is_dir() {
-                self.load_themes_from_dir(&resolved, &mut themes, &mut diagnostics);
-            } else if stats.is_file() && resolved.ends_with(".json") {
-                self.load_theme_from_file(&resolved, &mut themes, &mut diagnostics);
-            } else {
-                diagnostics.push(ResourceDiagnostic {
-                    kind: ResourceDiagnosticKind::Warning,
-                    message: "theme path is not a json file".to_string(),
-                    path: Some(resolved.clone()),
-                    collision: None,
-                });
-            }
-        }
-
-        LoadedThemesResult {
-            themes,
-            diagnostics,
-        }
-    }
-
-    /// Load a theme directory's `.json` children, upstream's
-    /// `loadThemesFromDir`; symlinked children stat through.
-    #[expect(
-        clippy::case_sensitive_file_extension_comparisons,
-        reason = "upstream's json ends-with probe is case-sensitive; the 1:1 shape keeps it"
-    )]
-    fn load_themes_from_dir(
-        &self,
-        dir: &str,
-        themes: &mut Vec<ThemeHandle>,
-        diagnostics: &mut Vec<ResourceDiagnostic>,
-    ) {
-        if !Path::new(dir).exists() {
-            return;
-        }
-
-        let Ok(read) = std::fs::read_dir(dir) else {
-            diagnostics.push(ResourceDiagnostic {
-                kind: ResourceDiagnosticKind::Warning,
-                message: "failed to read theme directory".to_string(),
-                path: Some(dir.to_string()),
-                collision: None,
-            });
-            return;
-        };
-
-        for entry in read.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let mut is_file = file_type.is_file();
-            if file_type.is_symlink() {
-                let full_path = entry.path();
-                match std::fs::metadata(&full_path) {
-                    Ok(stats) => is_file = stats.is_file(),
-                    Err(_) => continue,
-                }
-            }
-            if !is_file || !name.ends_with(".json") {
-                continue;
-            }
-            let file_path = entry.path().to_string_lossy().into_owned();
-            self.load_theme_from_file(&file_path, themes, diagnostics);
-        }
-    }
-
-    /// Load one theme file through the seam, upstream's
-    /// `loadThemeFromFile`: a failure becomes a warning diagnostic and the
-    /// theme loads as nothing.
-    fn load_theme_from_file(
-        &self,
-        file_path: &str,
-        themes: &mut Vec<ThemeHandle>,
-        diagnostics: &mut Vec<ResourceDiagnostic>,
-    ) {
-        match (self.theme_load_fn)(file_path) {
-            Ok(name) => themes.push(ThemeHandle {
-                name,
-                source_path: Some(file_path.to_string()),
-                source_info: None,
-            }),
-            Err(message) => diagnostics.push(ResourceDiagnostic {
-                kind: ResourceDiagnosticKind::Warning,
-                message,
-                path: Some(file_path.to_string()),
-                collision: None,
-            }),
-        }
+        resolve_resource_path_for(&self.cwd, p)
     }
 
     /// Discover the system prompt file, upstream's
@@ -2045,6 +2089,182 @@ impl<S: SettingsStorage> std::fmt::Debug for DefaultResourceLoader<S> {
             .field("system_prompt_set", &self.system_prompt.is_some())
             .finish_non_exhaustive()
     }
+}
+
+fn normalize_extension_paths(cwd: &str, entries: &[PathWithMetadata]) -> Vec<PathWithMetadata> {
+    entries
+        .iter()
+        .map(|entry| {
+            let metadata = PathMetadata {
+                base_dir: entry
+                    .metadata
+                    .base_dir
+                    .as_ref()
+                    .map(|base_dir| resolve_resource_path_for(cwd, base_dir)),
+                ..entry.metadata.clone()
+            };
+            PathWithMetadata {
+                path: resolve_resource_path_for(cwd, &entry.path),
+                metadata,
+            }
+        })
+        .collect()
+}
+
+fn find_source_info_for(
+    cwd: &str,
+    agent_dir: &str,
+    resource_path: &str,
+    extra_source_infos: Option<&HashMap<String, SourceInfo>>,
+    metadata_by_path: Option<&HashMap<String, PathMetadata>>,
+) -> Option<SourceInfo> {
+    if resource_path.is_empty() {
+        return None;
+    }
+
+    if resource_path.starts_with('<') {
+        return Some(get_default_source_info_for(cwd, agent_dir, resource_path));
+    }
+
+    let normalized_resource_path = resolve_default(resource_path);
+    if let Some(extra_source_infos) = extra_source_infos {
+        for (source_path, source_info) in extra_source_infos {
+            let normalized_source_path = resolve_default(source_path);
+            if normalized_resource_path == normalized_source_path
+                || normalized_resource_path.starts_with(&format!("{normalized_source_path}/"))
+            {
+                return Some(SourceInfo {
+                    path: resource_path.to_string(),
+                    ..source_info.clone()
+                });
+            }
+        }
+    }
+
+    if let Some(metadata_by_path) = metadata_by_path {
+        if let Some(exact) = metadata_by_path
+            .get(&normalized_resource_path)
+            .or_else(|| metadata_by_path.get(resource_path))
+        {
+            return Some(create_source_info(resource_path, exact));
+        }
+
+        for (source_path, metadata) in metadata_by_path {
+            let normalized_source_path = resolve_default(source_path);
+            if normalized_resource_path == normalized_source_path
+                || normalized_resource_path.starts_with(&format!("{normalized_source_path}/"))
+            {
+                return Some(create_source_info(resource_path, metadata));
+            }
+        }
+    }
+
+    None
+}
+
+fn get_default_source_info_for(cwd: &str, agent_dir: &str, file_path: &str) -> SourceInfo {
+    if file_path.starts_with('<') && file_path.ends_with('>') {
+        let inner = &file_path[1..file_path.len().saturating_sub(1)];
+        let source = inner.split(':').next().unwrap_or_default();
+        return SourceInfo {
+            path: file_path.to_string(),
+            source: if source.is_empty() {
+                "temporary".to_string()
+            } else {
+                source.to_string()
+            },
+            scope: SourceScope::Temporary,
+            origin: SourceOrigin::TopLevel,
+            base_dir: None,
+        };
+    }
+
+    let normalized_path = resolve_default(file_path);
+    let agent_roots = ["skills", "prompts", "themes", "extensions"]
+        .iter()
+        .map(|name| {
+            Path::new(agent_dir)
+                .join(name)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    let project_roots = ["skills", "prompts", "themes", "extensions"]
+        .iter()
+        .map(|name| {
+            Path::new(cwd)
+                .join(CONFIG_DIR_NAME)
+                .join(name)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+
+    for root in &agent_roots {
+        if is_under_path(&normalized_path, root) {
+            return SourceInfo {
+                path: file_path.to_string(),
+                source: "local".to_string(),
+                scope: SourceScope::User,
+                origin: SourceOrigin::TopLevel,
+                base_dir: Some(root.clone()),
+            };
+        }
+    }
+
+    for root in &project_roots {
+        if is_under_path(&normalized_path, root) {
+            return SourceInfo {
+                path: file_path.to_string(),
+                source: "local".to_string(),
+                scope: SourceScope::Project,
+                origin: SourceOrigin::TopLevel,
+                base_dir: Some(root.clone()),
+            };
+        }
+    }
+
+    let is_directory = std::fs::metadata(&normalized_path).is_ok_and(|stats| stats.is_dir());
+    SourceInfo {
+        path: file_path.to_string(),
+        source: "local".to_string(),
+        scope: SourceScope::Temporary,
+        origin: SourceOrigin::TopLevel,
+        base_dir: Some(if is_directory {
+            normalized_path
+        } else {
+            dirname_posix_loader(&normalized_path)
+        }),
+    }
+}
+
+fn merge_paths_for(cwd: &str, primary: &[String], additional: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for p in primary.iter().chain(additional.iter()) {
+        let resolved = resolve_resource_path_for(cwd, p);
+        let canonical_path = canonicalize_path(&resolved);
+        if seen.contains(&canonical_path) {
+            continue;
+        }
+        seen.insert(canonical_path);
+        merged.push(resolved);
+    }
+
+    merged
+}
+
+fn resolve_resource_path_for(cwd: &str, p: &str) -> String {
+    resolve_path_with(
+        p,
+        cwd,
+        &PathInputOptions {
+            trim: true,
+            ..PathInputOptions::default()
+        },
+    )
+    .unwrap_or_else(|_| p.to_string())
 }
 
 /// The default extension loader: the out-of-process spawner and its cache

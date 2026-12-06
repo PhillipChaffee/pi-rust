@@ -4,7 +4,6 @@ use pi_ai::types::ImageContent;
 
 use super::helpers::user_message;
 use super::lock;
-use super::types::AgentSessionEvent;
 use crate::extensions::reasons::StreamingBehavior;
 use crate::settings_manager::SettingsStorage;
 
@@ -49,7 +48,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         if text.starts_with('/') {
             self.throw_if_extension_command(&text)?;
         }
-        let Some((text, images)) = self
+        let input = self
             .run_input_handlers(
                 text,
                 images,
@@ -60,18 +59,25 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     None
                 },
             )
-            .await
-        else {
+            .await;
+        let operation = if behavior == StreamingBehavior::Steer {
+            "queue_steer"
+        } else {
+            "queue_follow_up"
+        };
+        self.manager_read(|_| ())
+            .map_err(|error| self.manager_error(operation, error))?;
+        let Some((text, images)) = input else {
             return Ok(());
         };
         let text = self.expand_skill_command(&text);
         let text = crate::prompt_templates::expand_prompt_template(&text, &self.prompt_templates());
         if behavior == StreamingBehavior::Steer {
             self.queue_steer(text, images)
-                .map_err(|error| self.manager_error("queue_steer", error))?;
+                .map_err(|error| self.manager_error(operation, error))?;
         } else {
             self.queue_follow_up(text, images)
-                .map_err(|error| self.manager_error("queue_follow_up", error))?;
+                .map_err(|error| self.manager_error(operation, error))?;
         }
         Ok(())
     }
@@ -92,10 +98,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         images: Option<Vec<ImageContent>>,
     ) -> Result<(), crate::session_manager::ManagerAccessError> {
         self.manager_update(|_| lock(&self.follow_up_messages).push(text.clone()))?;
-        self.emit(AgentSessionEvent::QueueUpdate {
-            steering: lock(&self.steering_messages).clone(),
-            follow_up: lock(&self.follow_up_messages).clone(),
-        });
+        self.emit_queue_update();
         self.manager_update(|_| self.agent.follow_up(user_message(text, images)))
     }
 

@@ -80,8 +80,8 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             extensions_result.runtime,
         );
         runner.bind_core(self.extension_actions(), Some(self.provider_actions()));
-        let command_actions = lock(&self.extension_command_context_factory)
-            .as_ref()
+        let command_factory = lock(&self.extension_command_context_factory).clone();
+        let command_actions = command_factory
             .map(|factory| factory(runner.assert_active_fn()))
             .or_else(|| lock(&self.extension_command_context_actions).clone());
         runner.bind_command_context(command_actions);
@@ -99,8 +99,11 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 stack: None,
             });
         }
-        let host_context = runner.context();
-        self.with_loader(|loader| loader.set_extension_bindings(host_context, error_listener));
+        if let Some(loader) = self.with_loader(
+            crate::resource_loader::DefaultResourceLoader::default_native_extension_loader,
+        ) {
+            loader.bind(runner.context(), error_listener);
+        }
         let runner = Arc::new(runner);
         *lock(&self.extension_runner) = Arc::clone(&runner);
         if let Some(slot) = &self.extension_runner_ref {
@@ -114,15 +117,16 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     /// Store and apply new extension bindings.
     ///
     /// # Errors
-    /// Slice errors would surface here; the current bindings never fail.
+    /// Returns a manager availability error if native setup owns or interrupted
+    /// the session manager before or during binding, `session_start`, or
+    /// extension resource discovery.
     pub async fn bind_extensions(
         &self,
         bindings: super::types::ExtensionBindings,
     ) -> Result<(), String> {
-        let manager_snapshot = self.manager_read(Clone::clone).map_err(|error| {
-            self.report_manager_access_failure("bind_extensions", error);
-            error.to_string()
-        })?;
+        let manager_snapshot = self
+            .manager_read(Clone::clone)
+            .map_err(|error| self.manager_error("bind_extensions", error))?;
         if let Some(mode) = bindings.mode {
             *lock(&self.extension_mode) = mode;
         }
@@ -146,6 +150,8 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         }
         let active = self.active_tool_names();
         self.build_runtime(Some(active), true, manager_snapshot);
+        self.manager_read(|_| ())
+            .map_err(|error| self.manager_error("bind_extensions", error))?;
         let runner = self.extension_runner();
         runner
             .emit_routed(
@@ -156,41 +162,58 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 bindings.lifecycle_route,
             )
             .await;
+        self.manager_read(|_| ())
+            .map_err(|error| self.manager_error("bind_extensions", error))?;
         let reason = if self.session_start_event.reason == SessionStartReason::Reload {
             SessionStartReason::Reload
         } else {
             SessionStartReason::Startup
         };
-        self.extend_resources_from_extensions(reason).await;
+        self.extend_resources_from_extensions(reason)
+            .await
+            .map_err(|error| self.manager_error("bind_extensions", error))?;
         Ok(())
     }
 
-    pub(crate) async fn extend_resources_from_extensions(&self, reason: SessionStartReason) {
+    pub(crate) async fn extend_resources_from_extensions(
+        &self,
+        reason: SessionStartReason,
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
         let runner = self.extension_runner();
         if !runner.has_handlers("resources_discover") {
-            return;
+            return self.manager_read(|_| ());
         }
         let paths = runner
             .emit_resources_discover(self.cwd.clone(), reason)
             .await;
+        self.manager_read(|_| ())?;
         if paths.skill_paths.is_empty()
             && paths.prompt_paths.is_empty()
             && paths.theme_paths.is_empty()
         {
-            return;
+            return Ok(());
         }
         let extension_paths = crate::resource_loader::ResourceExtensionPaths {
             skill_paths: resource_paths(&paths.skill_paths),
             prompt_paths: resource_paths(&paths.prompt_paths),
             theme_paths: resource_paths(&paths.theme_paths),
         };
-        if let Some(loader) = lock(&self.resource_loader).as_mut() {
-            loader.extend_resources(&extension_paths);
-        }
-        let active = self.active_tool_names();
-        let prompt = self.rebuild_system_prompt(&active);
-        (*lock(&self.base_system_prompt)).clone_from(&prompt);
-        self.agent.set_system_prompt(prompt);
+        let staged = lock(&self.resource_loader)
+            .as_ref()
+            .map(|loader| loader.stage_extend_resources(&extension_paths));
+        let prepared = staged.map(crate::resource_loader::StagedResourceExtension::resolve);
+        self.manager_update(|_| {
+            if let Some(prepared) = prepared {
+                let mut guard = lock(&self.resource_loader);
+                if let Some(loader) = guard.as_mut() {
+                    loader.apply_extended_resources(prepared);
+                }
+            }
+            let active = self.active_tool_names();
+            let prompt = self.rebuild_system_prompt(&active);
+            (*lock(&self.base_system_prompt)).clone_from(&prompt);
+            self.agent.set_system_prompt(prompt);
+        })
     }
 
     pub(crate) fn run_signal(&self) -> Option<pi_agent_core::harness::context::AbortSignal> {

@@ -33,7 +33,11 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         reason = "listeners clone the event; the owned shape mirrors upstream's emit"
     )]
     pub(crate) fn emit(&self, event: AgentSessionEvent) {
-        for (_, listener) in lock(&self.event_listeners).iter() {
+        let listeners: Vec<AgentSessionEventListener> = lock(&self.event_listeners)
+            .iter()
+            .map(|(_, listener)| Arc::clone(listener))
+            .collect();
+        for listener in listeners {
             listener(event.clone());
         }
     }
@@ -57,9 +61,11 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     }
 
     pub(crate) fn emit_queue_update(&self) {
+        let steering = self.steering_messages();
+        let follow_up = self.follow_up_messages();
         self.emit(AgentSessionEvent::QueueUpdate {
-            steering: lock(&self.steering_messages).clone(),
-            follow_up: lock(&self.follow_up_messages).clone(),
+            steering,
+            follow_up,
         });
     }
 

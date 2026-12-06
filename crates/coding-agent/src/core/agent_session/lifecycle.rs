@@ -17,10 +17,6 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     /// # Panics
     /// When the resource loader is absent, which only a concurrent reload
     /// can cause.
-    #[expect(
-        clippy::expect_used,
-        reason = "the loader is present outside the reload window; a concurrent reload is a caller bug"
-    )]
     pub async fn reload(
         &self,
         before_session_start: Option<&(dyn Fn() + Send + Sync)>,
@@ -42,13 +38,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             self.sync_queue_modes_from_settings();
         })?;
         pi_ai::compat::reset_api_providers();
-        *lock(&self.resource_loader) = Some({
-            let mut loader = lock(&self.resource_loader)
-                .take()
-                .expect("the resource loader is present before reload");
-            loader.reload(None).await;
-            loader
-        });
+        self.reload_resource_loader().await;
         let snapshot = self.manager_read(Clone::clone)?;
         self.build_runtime(Some(self.active_tool_names()), true, snapshot);
         let runner = self.extension_runner();
@@ -63,16 +53,34 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             if let Some(hook) = before_session_start {
                 hook();
             }
+            self.manager_read(|_| ())?;
             runner
                 .emit(ExtensionEvent::SessionStart {
                     reason: SessionStartReason::Reload,
                     previous_session_file: None,
                 })
                 .await;
+            self.manager_read(|_| ())?;
             self.extend_resources_from_extensions(SessionStartReason::Reload)
-                .await;
+                .await?;
+        } else {
+            self.manager_read(|_| ())?;
         }
         Ok(())
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the loader is present outside the reload window; a concurrent reload is a caller bug"
+    )]
+    async fn reload_resource_loader(&self) {
+        *lock(&self.resource_loader) = Some({
+            let mut loader = lock(&self.resource_loader)
+                .take()
+                .expect("the resource loader is present before reload");
+            loader.reload(None).await;
+            loader
+        });
     }
 
     /// The command context plus awaited session send methods, upstream's

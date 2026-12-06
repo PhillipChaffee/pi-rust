@@ -41,6 +41,9 @@ mod thinking;
 mod tree;
 mod types;
 
+#[cfg(test)]
+mod tests;
+
 pub use types::{
     AgentSessionConfig, AgentSessionEvent, AgentSessionEventListener, BashExecutionOptions,
     CycleDirection, ExtensionBindings, ModelCycleResult, ModelMutationOptions, NavigateTreeOptions,
