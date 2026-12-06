@@ -1011,22 +1011,11 @@ impl FacetKernel {
     ///
     /// # Errors
     /// [`ChordError`] when a facet ID is empty or the IDs are not unique
-    /// within the generation.
-    pub fn new(options: FacetKernelOptions) -> Result<Self, ChordError> {
-        let mut ids = std::collections::HashSet::new();
-        for facet in &options.facets {
-            if facet.id.is_empty() {
-                return Err(ChordError::Message(
-                    "Facet ID must not be empty".to_string(),
-                ));
-            }
-            if !ids.insert(facet.id.clone()) {
-                return Err(ChordError::Message(
-                    "Facet IDs must be unique within a generation".to_string(),
-                ));
-            }
-        }
-        Ok(Self {
+    /// within the generation; submitted checked plans are disposed before rejection,
+    /// and cleanup failures aggregate into the report.
+    pub async fn new(options: FacetKernelOptions) -> Result<Self, ChordError> {
+        let validation = Self::check_initial_ids(&options.facets);
+        let kernel = Self {
             core: Rc::new(KernelCore {
                 initial_facets: RefCell::new(options.facets),
                 service_sources: options.service_sources,
@@ -1040,7 +1029,32 @@ impl FacetKernel {
                 local_keyed_services: RefCell::new(None),
                 phase: Cell::new(GenerationPhase::Setup),
             }),
-        })
+        };
+        if let Err(error) = validation {
+            let facets = std::mem::take(&mut *kernel.core.initial_facets.borrow_mut());
+            return kernel
+                .reject_submission(facets, error, false)
+                .await
+                .map(|()| kernel);
+        }
+        Ok(kernel)
+    }
+
+    fn check_initial_ids(facets: &[FacetDef]) -> Result<(), ChordError> {
+        let mut ids = std::collections::HashSet::new();
+        for facet in facets {
+            if facet.id.is_empty() {
+                return Err(ChordError::Message(
+                    "Facet ID must not be empty".to_string(),
+                ));
+            }
+            if !ids.insert(facet.id.clone()) {
+                return Err(ChordError::Message(
+                    "Facet IDs must be unique within a generation".to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn create_runtime(_core: &Rc<KernelCore>, facet_id: &str) -> Rc<RuntimeRecord> {
@@ -1117,6 +1131,12 @@ impl FacetKernel {
     /// [`ChordError`] when any activation stage fails; cleanup failures
     /// aggregate into the report.
     pub async fn activate(&self) -> Result<(), ChordError> {
+        if self.core.phase.get() != GenerationPhase::Setup {
+            return Err(ChordError::Message(format!(
+                "Facet host cannot activate while {}",
+                phase_str(self.core.phase.get())
+            )));
+        }
         match self.activate_inner().await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -1268,13 +1288,17 @@ impl FacetKernel {
     /// failures aggregate into the report.
     pub async fn reload(&self, facets: Vec<FacetDef>) -> Result<(), ChordError> {
         if self.core.phase.get() != GenerationPhase::Active {
-            return Err(ChordError::Message(format!(
+            let error = ChordError::Message(format!(
                 "Facet host cannot reload while {}",
                 phase_str(self.core.phase.get())
-            )));
+            ));
+            return self.reject_submission(facets, error, false).await;
         }
-        self.check_reload_requirements(&facets)?;
+        let validation = self.check_reload_requirements(&facets);
         self.core.phase.set(GenerationPhase::Reloading);
+        if let Err(error) = validation {
+            return self.reject_submission(facets, error, true).await;
+        }
 
         let staged = match self.stage_generation(facets) {
             Ok(staged) => staged,
@@ -1347,6 +1371,30 @@ impl FacetKernel {
         }
         let errors = self.terminate(&[]).await;
         collect_errors(errors, "Failed to dispose facet generation").map_or(Ok(()), Err)
+    }
+
+    async fn reject_submission(
+        &self,
+        facets: Vec<FacetDef>,
+        error: ChordError,
+        owns_reload: bool,
+    ) -> Result<(), ChordError> {
+        let mut records = Vec::new();
+        let error = Self::abandon_facets(&self.core, facets.into_iter(), &mut records, error);
+        if owns_reload {
+            return self
+                .dispose_failed_stage(error, records, "Facet reload preflight and cleanup failed")
+                .await;
+        }
+        records.reverse();
+        let cleanup_errors = dispose_records(&records).await;
+        if cleanup_errors.is_empty() {
+            return Err(error);
+        }
+        Err(ChordError::Aggregate(
+            std::iter::once(error).chain(cleanup_errors).collect(),
+            "Facet submission and cleanup failed".into(),
+        ))
     }
 
     /// Disposes a failed reload stage in reverse order and folds the cleanup

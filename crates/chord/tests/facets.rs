@@ -2762,6 +2762,7 @@ fn facet_hosts_gate_phase_and_release_external_sources() {
             service_sources: Vec::new(),
             on_error: pi_chord::handle::no_error_reporter(),
         })
+        .await
         .unwrap_or_else(|e| panic!("kernel: {e}"));
         assert!(format!("{kernel:?}").contains("FacetKernel"));
         let error = kernel

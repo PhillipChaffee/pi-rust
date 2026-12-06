@@ -271,6 +271,11 @@ async fn fallible_setup_cleans_partial_records_and_checked_generations_are_claim
             .is_err()
     );
     assert!(
+        create_facet_host(options(vec![facet.clone(), facet.clone()]))
+            .await
+            .is_err()
+    );
+    assert!(
         create_facet_host(options(vec![failing_setup(), facet]))
             .await
             .is_err()
@@ -391,6 +396,266 @@ fn pending_cleanup_plan(
             })),
         ],
     )
+}
+
+fn untouched_setup(called: Rc<Cell<bool>>) -> FacetDef {
+    FacetDef {
+        id: "untouched".into(),
+        setup: pi_chord::types::FacetSetup::new(move |_| {
+            called.set(true);
+            Ok(())
+        }),
+    }
+}
+
+#[tokio::test]
+async fn initial_identity_rejection_disposes_all_submitted_checked_plans() {
+    for empty_id in [false, true] {
+        for cleanup_fails in [false, true] {
+            let trace = Rc::new(RefCell::new(Vec::new()));
+            let mut facets = Vec::new();
+            let mut inputs = Vec::new();
+            for _ in 0..2 {
+                let owner = scope();
+                let input = owner
+                    .incoming_state(initial(8, "pending"), no_error_reporter())
+                    .expect("base");
+                facets.push(pending_cleanup_plan(
+                    owner,
+                    input.source(),
+                    trace.clone(),
+                    cleanup_fails,
+                ));
+                inputs.push(input);
+            }
+            if empty_id {
+                facets[0].id.clear();
+            }
+            let claimed = facets.clone();
+            let called = Rc::new(Cell::new(false));
+            facets.insert(0, untouched_setup(called.clone()));
+            let error = create_facet_host(options(facets))
+                .await
+                .expect_err("invalid initial identities");
+            assert!(format!("{error:?}").contains(if empty_id {
+                "Facet ID must not be empty"
+            } else {
+                "Facet IDs must be unique"
+            }));
+            assert_eq!(
+                format!("{error:?}").contains("pending cleanup refused"),
+                cleanup_fails
+            );
+            assert_eq!(
+                format!("{error:?}").contains("pending deactivation refused"),
+                cleanup_fails
+            );
+            assert!(!called.get());
+            assert_eq!(
+                &*trace.borrow(),
+                &["deactivate", "owned", "deactivate", "owned"]
+            );
+            for input in inputs {
+                assert!(
+                    input
+                        .accept(
+                            &StatePublication {
+                                sequence: 9,
+                                ops: vec![]
+                            },
+                            &background_context(),
+                        )
+                        .is_err()
+                );
+            }
+            assert!(create_facet_host(options(claimed)).await.is_err());
+            assert_eq!(trace.borrow().len(), 4);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reload_preflight_rejection_cleans_plans_and_respects_host_ownership() {
+    for rejection in ["unknown", "duplicate", "empty", "disposed", "setup"] {
+        for cleanup_fails in [false, true] {
+            let live_scope = scope();
+            let live_input = live_scope
+                .incoming_state(initial(1, "live"), no_error_reporter())
+                .expect("live base");
+            let live = planned(
+                "pending",
+                live_scope,
+                vec![Declaration::State {
+                    slot: StateSlot(0),
+                    state: live_input.source(),
+                }],
+            );
+            let kernel = pi_chord::facets::host::FacetKernel::new(options(vec![live.clone()]))
+                .await
+                .expect("kernel");
+            if rejection != "setup" {
+                kernel.activate().await.expect("activation");
+            }
+            if rejection == "disposed" {
+                kernel.dispose().await.expect("disposal");
+            }
+            let trace = Rc::new(RefCell::new(Vec::new()));
+            let owner = scope();
+            let input = owner
+                .incoming_state(initial(8, "pending"), no_error_reporter())
+                .expect("candidate base");
+            let mut candidate =
+                pending_cleanup_plan(owner, input.source(), trace.clone(), cleanup_fails);
+            if rejection == "unknown" {
+                candidate.id = "unknown".into();
+            } else if rejection == "empty" {
+                candidate.id.clear();
+            }
+            let called = Rc::new(Cell::new(false));
+            let mut facets = vec![candidate.clone(), untouched_setup(called.clone())];
+            if rejection == "duplicate" {
+                let owner = scope();
+                let second = owner
+                    .incoming_state(initial(8, "second"), no_error_reporter())
+                    .expect("second base");
+                facets.push(pending_cleanup_plan(
+                    owner,
+                    second.source(),
+                    trace.clone(),
+                    cleanup_fails,
+                ));
+            }
+            // A claimed clone belongs to the live record, not this rejected submission.
+            if rejection != "setup" {
+                facets.push(live.clone());
+            }
+            let error = kernel
+                .reload(facets)
+                .await
+                .expect_err("preflight rejection");
+            assert!(format!("{error:?}").contains(match rejection {
+                "unknown" => "Facet unknown is not active",
+                "duplicate" => "Reloaded facet IDs must be unique",
+                "empty" => "Facet ID must not be empty",
+                "disposed" => "cannot reload while dead",
+                _ => "cannot reload while setup",
+            }));
+            assert_eq!(
+                format!("{error:?}").contains("pending cleanup refused"),
+                cleanup_fails
+            );
+            assert_eq!(
+                format!("{error:?}").contains("pending deactivation refused"),
+                cleanup_fails
+            );
+            assert!(!called.get());
+            let expected = if rejection == "duplicate" { 4 } else { 2 };
+            assert_eq!(trace.borrow().len(), expected);
+            assert!(!trace.borrow().contains(&"activated"));
+            assert!(
+                input
+                    .accept(
+                        &StatePublication {
+                            sequence: 9,
+                            ops: vec![]
+                        },
+                        &background_context(),
+                    )
+                    .is_err()
+            );
+            assert!(kernel.reload(vec![candidate]).await.is_err());
+            assert_eq!(trace.borrow().len(), expected);
+            if rejection == "setup" {
+                kernel
+                    .activate()
+                    .await
+                    .expect("setup rejection preserves pending startup");
+            }
+            let retired = rejection == "disposed" || (cleanup_fails && rejection != "setup");
+            assert_eq!(
+                live_input
+                    .accept(
+                        &StatePublication {
+                            sequence: 2,
+                            ops: vec![]
+                        },
+                        &background_context(),
+                    )
+                    .is_err(),
+                retired
+            );
+            if rejection == "disposed" {
+                assert!(
+                    kernel.activate().await.is_err(),
+                    "cannot resurrect dead kernel"
+                );
+            }
+            kernel.dispose().await.expect("dispose or already aborted");
+        }
+    }
+}
+
+#[tokio::test]
+async fn reentrant_preflight_cleanup_cannot_abort_or_release_another_reload() {
+    let host = create_facet_host(options(vec![planned("live", scope(), vec![])]))
+        .await
+        .expect("host");
+    let release = Rc::new(tokio::sync::Notify::new());
+    let waiting = planned(
+        "unknown",
+        scope(),
+        vec![Declaration::Deactivate(Box::new({
+            let release = release.clone();
+            move || {
+                let release = release.clone();
+                boxed(async move {
+                    release.notified().await;
+                    Ok(())
+                })
+            }
+        }))],
+    );
+    let operation = boxed({
+        let host = host.clone();
+        async move { host.reload(vec![waiting]).await }
+    });
+    let pending = pi_chord::future::drive_once(operation)
+        .expect_err("preflight awaits asynchronous disposal");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let owner = scope();
+    let input = owner
+        .incoming_state(initial(8, "reentrant"), no_error_reporter())
+        .expect("base");
+    let rejected = pending_cleanup_plan(owner, input.source(), trace.clone(), true);
+    let error = host
+        .reload(vec![rejected])
+        .await
+        .expect_err("already reloading");
+    assert!(format!("{error:?}").contains("cannot reload while reloading"));
+    assert!(format!("{error:?}").contains("pending cleanup refused"));
+    assert!(format!("{error:?}").contains("pending deactivation refused"));
+    assert_eq!(&*trace.borrow(), &["deactivate", "owned"]);
+    assert!(
+        input
+            .accept(
+                &StatePublication {
+                    sequence: 9,
+                    ops: vec![]
+                },
+                &background_context(),
+            )
+            .is_err()
+    );
+    assert!(
+        host.dispose().await.is_err(),
+        "first operation still owns phase"
+    );
+    release.notify_one();
+    assert!(pending.await.is_err());
+    host.reload(vec![planned("live", scope(), vec![])])
+        .await
+        .expect("isolated rejection did not abort host");
+    host.dispose().await.expect("dispose");
 }
 
 #[tokio::test]

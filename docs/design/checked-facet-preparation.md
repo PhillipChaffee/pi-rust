@@ -51,6 +51,17 @@ the same awaited reverse-order failure disposal as attempted records, including
 scope retirement, cleanup-error aggregation, and reload's cleanup-failure abort
 rule. A consumed plan cannot replay or clean up twice, even through a clone.
 
+Submission transfers cleanup responsibility at every host API boundary, including
+identity and lifecycle preflight rejection. Kernel construction is asynchronous:
+invalid initial IDs transfer checked plans to cleanup-only records before returning
+an error. Reload does the same for every rejected submitted vector. An active host
+reserves its reload phase before awaiting preflight cleanup and retains the existing
+cleanup-failure abort policy. Rejection while another operation owns the lifecycle
+disposes only the submitted records: it neither changes that phase nor aborts the
+host. Already-claimed clones transfer nothing and cannot retire their live owner.
+Ordinary callbacks never run to discover cleanup. Callers await these operations;
+there is no asynchronous drop or implicit runtime.
+
 The plan covers singleton and keyed provisions, requirements, observations,
 incoming and local setup state, owned resources, activation, and teardown.
 `FacetRuntime` exposes only declared service/state slots and active resource

@@ -35,8 +35,9 @@ impl std::fmt::Debug for FacetHost {
 /// # Errors
 /// [`ChordError`] when the kernel rejects the facet graph or any stage of
 /// activation fails; cleanup failures aggregate into the report.
+/// Submitted checked plans transfer cleanup ownership even on preflight rejection.
 pub async fn create_facet_host(options: FacetKernelOptions) -> Result<FacetHost, ChordError> {
-    let kernel = FacetKernel::new(options)?;
+    let kernel = FacetKernel::new(options).await?;
     kernel.activate().await?;
     Ok(FacetHost {
         kernel: Rc::new(kernel),
@@ -57,7 +58,8 @@ impl FacetHost {
     ///
     /// # Errors
     /// [`ChordError`] when the host is not active, a facet is unknown, or
-    /// any reload stage fails.
+    /// any reload stage fails. Rejected checked plans are disposed before return;
+    /// cleanup failures aggregate into the report.
     pub async fn reload(&self, facets: Vec<FacetDef>) -> Result<(), ChordError> {
         self.kernel.reload(facets).await
     }
