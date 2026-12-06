@@ -1,6 +1,6 @@
 //! Pure, connection-owned validation. Rejection never partially accepts work.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::WireError;
 use super::{
@@ -97,8 +97,8 @@ struct Request {
 
 /// Transport-independent authority, callback ownership, and terminal validator.
 ///
-/// Validate both directions on the same connection. It retains identity
-/// tombstones; the later transport actor owns quotas and chain compaction.
+/// Validate both directions on the same connection. The transport owner may
+/// compact retired root chains; connection-wide counters prevent identity reuse.
 /// No process, session, callback closure, or manager is retained here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Validator {
@@ -110,6 +110,14 @@ pub struct Validator {
     invocations: u64,
     scopes: BTreeMap<ScopeId, Scope>,
     requests: BTreeMap<RequestKey, Request>,
+}
+
+/// Retained records, including terminal records awaiting root compaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RetainedMetadata {
+    pub(super) scopes: usize,
+    pub(super) requests: usize,
+    pub(super) callbacks: usize,
 }
 
 fn violation(message: &str) -> WireError {
@@ -151,6 +159,71 @@ impl Validator {
         let acceptance = candidate.transition(direction, frame)?;
         *self = candidate;
         Ok(acceptance)
+    }
+
+    pub(super) fn retained_metadata(&self) -> RetainedMetadata {
+        RetainedMetadata {
+            scopes: self.scopes.len(),
+            requests: self.requests.len(),
+            callbacks: self
+                .requests
+                .values()
+                .map(|request| {
+                    usize::from(request.setup.is_some())
+                        + usize::from(request.continuation.is_some())
+                })
+                .sum(),
+        }
+    }
+
+    /// Preserves issued-ID high-water marks after removing a retired chain.
+    ///
+    /// # Errors
+    /// Rejects unknown roots, non-retired scopes, or references across roots.
+    /// Rejection leaves every retained record and counter unchanged.
+    pub(super) fn compact_closed_root(&mut self, call: CallId) -> Result<(), WireError> {
+        let root = ScopeId::Dispatch(call);
+        if !self.scopes.contains_key(&root) {
+            return Err(violation("unknown dispatch root"));
+        }
+        let chain: BTreeSet<_> = self
+            .scopes
+            .iter()
+            .filter_map(|(id, scope)| (scope.call == call).then_some(*id))
+            .collect();
+        if !chain.contains(&root)
+            || self.scopes.iter().any(|(id, scope)| {
+                let inside = chain.contains(id);
+                (inside && scope.status != Status::Retired)
+                    || scope.parent.map_or_else(
+                        || inside && *id != root,
+                        |parent| inside != chain.contains(&parent),
+                    )
+            })
+        {
+            return Err(violation("root chain is live or crosses dispatch roots"));
+        }
+        for (key, request) in &self.requests {
+            let inside = chain.contains(&key.scope);
+            if inside && !request.done {
+                return Err(violation("root chain retains pending work"));
+            }
+            for slot in [&request.setup, &request.continuation]
+                .into_iter()
+                .flatten()
+            {
+                if let SlotState::Running(address) = slot.state
+                    && (inside
+                        || address.owner != *key
+                        || chain.contains(&ScopeId::Continuation(address.invocation)))
+                {
+                    return Err(violation("callback reference crosses dispatch roots"));
+                }
+            }
+        }
+        self.requests.retain(|key, _| !chain.contains(&key.scope));
+        self.scopes.retain(|id, _| !chain.contains(id));
+        Ok(())
     }
 
     fn scope(&self, id: ScopeId) -> Result<&Scope, WireError> {
@@ -699,4 +772,9 @@ const fn frame_direction(frame: &Frame) -> Direction {
         | Frame::Signal { .. }
         | Frame::Shutdown => Direction::HostToChild,
     }
+}
+
+#[cfg(test)]
+mod compaction {
+    mod tests;
 }
