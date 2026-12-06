@@ -12,6 +12,8 @@ use std::sync::{
 use super::{RuntimeLifecycle, RuntimeNoticeState, RuntimeStopReason};
 use crate::session_manager::ManagerAccessError;
 
+mod controller;
+
 #[test]
 fn cleanup_rejects_failed_or_incomplete_child_waits() {
     let failed = super::CleanupReport {

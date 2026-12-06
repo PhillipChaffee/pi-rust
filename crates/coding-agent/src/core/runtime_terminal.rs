@@ -6,6 +6,20 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+type ControllerSession =
+    super::agent_session::AgentSession<crate::settings_manager::InMemorySettingsStorage>;
+
+#[cfg(test)]
+pub(crate) struct ControllerFixture {
+    _root: tempfile::TempDir,
+    lifecycle: RuntimeLifecycle,
+    fail_factory: Arc<std::sync::atomic::AtomicBool>,
+    installed: Arc<Mutex<Option<Arc<ControllerSession>>>>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 type Cleanup = Arc<dyn Fn() -> pi_ai::types::BoxedFuture<'static, ()> + Send + Sync>;
 
 pub(crate) struct DialogRegistration {

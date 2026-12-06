@@ -11,6 +11,8 @@ use super::support::*;
 use super::*;
 use crate::session_manager::SessionManager;
 
+mod controller;
+
 #[test]
 fn scoped_handles_do_not_inherit_the_local_applications_send_constraint() {
     fn assert_send_sync<T: Send + Sync>() {}
