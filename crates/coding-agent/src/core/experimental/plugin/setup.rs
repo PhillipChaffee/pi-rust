@@ -228,21 +228,27 @@ impl Recorded {
     ) -> Result<Vec<wire::Binding>> {
         implementation.validate()?;
         let mut bindings = Vec::new();
+        let mut objects = BTreeMap::new();
         for (member, installed) in implementation.members {
             bindings.push(match installed {
-                Installed::Method { body, args, result } => wire::Binding::Method {
-                    member,
-                    object: self.object(Object::Method {
-                        owner,
-                        body,
-                        args,
-                        result,
-                    })?,
-                },
-                Installed::Local(value) => wire::Binding::Local {
-                    member,
-                    object: self.object(Object::Local { owner, value })?,
-                },
+                Installed::Method { body, args, result } => {
+                    let object = ObjectId(self.fresh()?);
+                    objects.insert(
+                        object,
+                        Object::Method {
+                            owner,
+                            body,
+                            args,
+                            result,
+                        },
+                    );
+                    wire::Binding::Method { member, object }
+                }
+                Installed::Local(value) => {
+                    let object = ObjectId(self.fresh()?);
+                    objects.insert(object, Object::Local { owner, value });
+                    wire::Binding::Local { member, object }
+                }
                 Installed::State(source) => {
                     let (source_owner, source) = source.bound()?;
                     if source_owner != owner {
@@ -252,6 +258,7 @@ impl Recorded {
                 }
             });
         }
+        self.objects.extend(objects);
         Ok(bindings)
     }
 
@@ -371,6 +378,9 @@ impl Setup<'_> {
                 if contract.name == service.contract.name)
         }) {
             return Err(invalid("duplicate provision"));
+        }
+        if self.declarations.len() >= wire::LIMIT {
+            return Err(PluginError::Limit);
         }
         let members = self.recorded.implementation(self.owner, implementation)?;
         self.append(Declaration::Provide {
