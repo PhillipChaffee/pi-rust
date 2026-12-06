@@ -1110,11 +1110,12 @@ impl Conversation {
                 let cleanup = cleanup.shared();
                 let detached = cleanup.clone();
                 self.running.push(Box::pin(async move {
+                    // The request and owner cleanup join the stored result; cancellation must
+                    // not stop polling the cleanup or turn its error into a connection failure.
+                    let _ = detached.await;
                     Completion {
                         request: None,
-                        result: detached
-                            .await
-                            .map(|()| CompletionValue::Outcome(Outcome::ResourceDisposed)),
+                        result: Ok(CompletionValue::Outcome(Outcome::ResourceDisposed)),
                     }
                 }));
                 Box::pin(async move {

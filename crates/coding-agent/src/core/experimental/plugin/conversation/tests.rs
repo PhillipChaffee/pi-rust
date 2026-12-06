@@ -9,6 +9,7 @@ use crate::experimental::plugin::{
     Presence, Producer, Service, ServiceBuilder, Setup, Singleton,
 };
 
+mod cleanup;
 mod failure;
 mod lifecycle;
 mod regressions;
