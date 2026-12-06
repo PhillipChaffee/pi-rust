@@ -8,7 +8,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use pi_ai::types::{
 };
 use pi_ai::utils::event_stream::{AssistantMessageEventStream, assistant_message_event_stream};
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use super::{
     AgentSession, AgentSessionConfig, AgentSessionEvent, CycleDirection, ExtensionBindings,
@@ -49,6 +49,16 @@ use crate::settings_manager::{
 type Session = AgentSession<InMemorySettingsStorage>;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+// `ModelRuntimeCore::run_availability_refresh` checks each provider's auth twice per
+// background refresh: once in `models.check_auth` and once in `models.available`.
+const BACKGROUND_REFRESH_AUTH_CHECKS: usize = 2;
+
+static NEXT_PROVIDER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+    static FOREGROUND_MODEL_AUTH: u64;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unavailability {
@@ -134,20 +144,31 @@ impl Barrier {
     }
 }
 
-async fn run_at_barrier<F: Future>(
+async fn run_at_barrier_with<F: Future>(
     barrier: &Barrier,
     session: &Session,
     mode: Unavailability,
     future: F,
+    before_transfer: impl FnOnce(),
 ) -> (F::Output, Option<(SessionManagerLease, SessionManager)>) {
     tokio::pin!(future);
     barrier.wait_entered(&mut future).await;
+    before_transfer();
     let held = mode.apply(session);
     barrier.release();
     let output = tokio::time::timeout(TIMEOUT, future)
         .await
         .expect("operation settled after barrier release");
     (output, held)
+}
+
+async fn run_at_barrier<F: Future>(
+    barrier: &Barrier,
+    session: &Session,
+    mode: Unavailability,
+    future: F,
+) -> (F::Output, Option<(SessionManagerLease, SessionManager)>) {
+    run_at_barrier_with(barrier, session, mode, future, || {}).await
 }
 
 type BarrierSlot = Arc<Mutex<Option<Barrier>>>;
@@ -321,6 +342,162 @@ fn anthropic_reasoning_model() -> Model {
         .expect("pinned builtin model")
 }
 
+struct BarrierAuthState {
+    token: u64,
+    authorized: AtomicBool,
+    gate: Mutex<Option<Barrier>>,
+    background_checks_tx: watch::Sender<usize>,
+    foreground_gated_entered: AtomicUsize,
+    foreground_gated_completed: AtomicUsize,
+    foreground_ungated: AtomicUsize,
+}
+
+impl BarrierAuthState {
+    async fn check_auth(&self) -> Result<Option<AuthCheck>, pi_ai::auth::types::AuthError> {
+        let is_foreground = FOREGROUND_MODEL_AUTH
+            .try_with(|active| *active == self.token)
+            .unwrap_or(false);
+        let barrier = if is_foreground {
+            lock(&self.gate).take()
+        } else {
+            None
+        };
+        let gated = barrier.is_some();
+        if let Some(barrier) = barrier {
+            self.foreground_gated_entered.fetch_add(1, Ordering::SeqCst);
+            barrier.enter_and_wait().await;
+            self.foreground_gated_completed
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        let result = if self.authorized.load(Ordering::SeqCst) {
+            Ok(Some(AuthCheck {
+                source: Some("barrier-test".to_owned()),
+                auth_type: AuthType::ApiKey,
+            }))
+        } else {
+            Ok(None)
+        };
+        if is_foreground {
+            if !gated {
+                self.foreground_ungated.fetch_add(1, Ordering::SeqCst);
+            }
+        } else {
+            self.background_checks_tx.send_modify(|count| *count += 1);
+        }
+        result
+    }
+}
+
+struct BarrierAuthHandle {
+    state: Arc<BarrierAuthState>,
+    background_checks: watch::Receiver<usize>,
+}
+
+impl BarrierAuthHandle {
+    async fn register(session: &Session, id: &str, models: Vec<Model>, authorized: bool) -> Self {
+        let (background_checks_tx, mut background_checks) = watch::channel(0_usize);
+        let state = Arc::new(BarrierAuthState {
+            token: NEXT_PROVIDER_TOKEN.fetch_add(1, Ordering::Relaxed),
+            authorized: AtomicBool::new(authorized),
+            gate: Mutex::new(None),
+            background_checks_tx,
+            foreground_gated_entered: AtomicUsize::new(0),
+            foreground_gated_completed: AtomicUsize::new(0),
+            foreground_ungated: AtomicUsize::new(0),
+        });
+        let provider = BarrierProvider::new(id, models, Arc::clone(&state));
+        session.model_runtime().register_native_provider(provider);
+        let count = *tokio::time::timeout(
+            TIMEOUT,
+            background_checks.wait_for(|count| *count >= BACKGROUND_REFRESH_AUTH_CHECKS),
+        )
+        .await
+        .expect("background refresh completed both auth passes")
+        .expect("background refresh watch stayed open");
+        assert_eq!(
+            count, BACKGROUND_REFRESH_AUTH_CHECKS,
+            "background refresh must complete both auth passes before foreground use"
+        );
+        assert_eq!(state.foreground_gated_entered.load(Ordering::SeqCst), 0);
+        assert_eq!(state.foreground_gated_completed.load(Ordering::SeqCst), 0);
+        assert_eq!(state.foreground_ungated.load(Ordering::SeqCst), 0);
+        Self {
+            state,
+            background_checks,
+        }
+    }
+
+    fn set_authorized(&self, authorized: bool) {
+        self.state.authorized.store(authorized, Ordering::SeqCst);
+    }
+
+    async fn run_foreground<F: Future>(&self, future: F) -> F::Output {
+        FOREGROUND_MODEL_AUTH.scope(self.state.token, future).await
+    }
+
+    async fn run_at_auth_barrier<F: Future>(
+        &self,
+        session: &Session,
+        mode: Unavailability,
+        future: F,
+    ) -> (F::Output, Option<(SessionManagerLease, SessionManager)>) {
+        let entered_before = self.state.foreground_gated_entered.load(Ordering::SeqCst);
+        let completed_before = self.state.foreground_gated_completed.load(Ordering::SeqCst);
+        let barrier = Barrier::new();
+        assert!(
+            lock(&self.state.gate).replace(barrier.clone()).is_none(),
+            "foreground auth barrier must not already be armed"
+        );
+
+        let (output, held) = self
+            .run_foreground(run_at_barrier_with(&barrier, session, mode, future, || {
+                assert!(
+                    lock(&self.state.gate).is_none(),
+                    "foreground auth check must consume the armed barrier"
+                );
+                assert_eq!(
+                    self.state.foreground_gated_entered.load(Ordering::SeqCst),
+                    entered_before + 1,
+                    "foreground setter must enter auth before ownership transfer"
+                );
+                assert_eq!(
+                    self.state.foreground_gated_completed.load(Ordering::SeqCst),
+                    completed_before,
+                    "foreground setter must remain suspended in auth during transfer"
+                );
+            }))
+            .await;
+
+        assert_eq!(
+            self.state.foreground_gated_completed.load(Ordering::SeqCst),
+            completed_before + 1,
+            "foreground auth check must resume and finish after barrier release"
+        );
+        assert_eq!(self.state.foreground_ungated.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *self.background_checks.borrow(),
+            BACKGROUND_REFRESH_AUTH_CHECKS,
+            "no extra background refresh auth pass may compete after drain"
+        );
+        (output, held)
+    }
+
+    fn assert_foreground_ungated_checks(&self, expected: usize) {
+        assert_eq!(
+            self.state.foreground_ungated.load(Ordering::SeqCst),
+            expected
+        );
+        assert_eq!(
+            self.state.foreground_gated_entered.load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            *self.background_checks.borrow(),
+            BACKGROUND_REFRESH_AUTH_CHECKS
+        );
+    }
+}
+
 struct BarrierProvider {
     id: String,
     models: Vec<Model>,
@@ -328,56 +505,24 @@ struct BarrierProvider {
 }
 
 impl BarrierProvider {
-    fn new(
-        id: &str,
-        models: Vec<Model>,
-        authorized: &Arc<AtomicBool>,
-        gate: &BarrierSlot,
-    ) -> (Arc<Self>, Arc<Notify>) {
-        let auth_flag = Arc::clone(authorized);
-        let auth_gate = Arc::clone(gate);
-        let refresh_done = Arc::new(Notify::new());
-        let done = Arc::clone(&refresh_done);
+    fn new(id: &str, models: Vec<Model>, state: Arc<BarrierAuthState>) -> Arc<Self> {
         let auth = ProviderAuth {
             api_key: Some(ApiKeyAuth {
                 name: "Barrier test key".to_owned(),
                 login: None,
                 check: Some(Arc::new(move |_input| {
-                    let authorized = Arc::clone(&auth_flag);
-                    let gate = Arc::clone(&auth_gate);
-                    let done = Arc::clone(&done);
-                    Box::pin(async move {
-                        let barrier = lock(&gate).take();
-                        let gated = barrier.is_some();
-                        if let Some(barrier) = barrier {
-                            barrier.enter_and_wait().await;
-                        }
-                        let result = if authorized.load(Ordering::SeqCst) {
-                            Ok(Some(AuthCheck {
-                                source: Some("barrier-test".to_owned()),
-                                auth_type: AuthType::ApiKey,
-                            }))
-                        } else {
-                            Ok(None)
-                        };
-                        if !gated {
-                            done.notify_one();
-                        }
-                        result
-                    })
+                    let state = Arc::clone(&state);
+                    Box::pin(async move { state.check_auth().await })
                 })),
                 resolve: Arc::new(|_input| Box::pin(async { Ok(None) })),
             }),
             oauth: None,
         };
-        (
-            Arc::new(Self {
-                id: id.to_owned(),
-                models,
-                auth,
-            }),
-            refresh_done,
-        )
+        Arc::new(Self {
+            id: id.to_owned(),
+            models,
+            auth,
+        })
     }
 }
 
@@ -699,16 +844,13 @@ async fn assert_model_auth_transfer(
     }
     env.bind().await;
 
-    let authorized = Arc::new(AtomicBool::new(authorized_result));
-    let gate: BarrierSlot = Arc::new(Mutex::new(None));
-    let (provider, refresh_done) =
-        BarrierProvider::new("barrier-provider", vec![target.clone()], &authorized, &gate);
-    env.session
-        .model_runtime()
-        .register_native_provider(provider);
-    tokio::time::timeout(TIMEOUT, refresh_done.notified())
-        .await
-        .expect("background refresh completed");
+    let provider = BarrierAuthHandle::register(
+        &env.session,
+        "barrier-provider",
+        vec![target.clone()],
+        authorized_result,
+    )
+    .await;
 
     let entry_count_before = env
         .session
@@ -722,26 +864,24 @@ async fn assert_model_auth_transfer(
         }
     }));
 
-    let barrier = Barrier::new();
-    *lock(&gate) = Some(barrier.clone());
-
     let (error, held) = if via_action {
         let actions = env.session.extension_actions();
-        let (outcome, held) =
-            run_at_barrier(&barrier, &env.session, mode, (actions.set_model)(target)).await;
+        let (outcome, held) = provider
+            .run_at_auth_barrier(&env.session, mode, (actions.set_model)(target))
+            .await;
         (
             outcome.expect_err("availability failure must not collapse into Ok(false)"),
             held,
         )
     } else {
-        let (outcome, held) = run_at_barrier(
-            &barrier,
-            &env.session,
-            mode,
-            env.session
-                .set_model(target, ModelMutationOptions { persist: true }),
-        )
-        .await;
+        let (outcome, held) = provider
+            .run_at_auth_barrier(
+                &env.session,
+                mode,
+                env.session
+                    .set_model(target, ModelMutationOptions { persist: true }),
+            )
+            .await;
         (outcome.expect_err("availability failure"), held)
     };
     assert_eq!(error, mode.expected().to_string());
@@ -792,24 +932,19 @@ async fn unavailable_model_and_thinking_mutations_have_no_side_effects() {
     )
     .await;
     env.bind().await;
-    let authorized = Arc::new(AtomicBool::new(false));
-    let gate: BarrierSlot = Arc::new(Mutex::new(None));
-    let (provider, refresh_done) = BarrierProvider::new(
+    let provider = BarrierAuthHandle::register(
+        &env.session,
         "barrier-provider",
         vec![plain.clone(), reasoning.clone()],
-        &authorized,
-        &gate,
-    );
-    env.session
-        .model_runtime()
-        .register_native_provider(provider);
-    tokio::time::timeout(TIMEOUT, refresh_done.notified())
-        .await
-        .expect("background refresh completed");
+        false,
+    )
+    .await;
 
-    let refusal = env
-        .session
-        .set_model(plain.clone(), ModelMutationOptions { persist: true })
+    let refusal = provider
+        .run_foreground(
+            env.session
+                .set_model(plain.clone(), ModelMutationOptions { persist: true }),
+        )
         .await
         .expect_err("ordinary missing auth");
     assert!(
@@ -823,16 +958,21 @@ async fn unavailable_model_and_thinking_mutations_have_no_side_effects() {
 
     let actions = env.session.extension_actions();
     assert_eq!(
-        (actions.set_model)(plain.clone()).await,
+        provider
+            .run_foreground((actions.set_model)(plain.clone()))
+            .await,
         Ok(false),
         "ordinary auth refusal returns Ok(false)"
     );
     assert!(env.lifecycle.last_manager_access_failure().is_none());
     assert!(env.take_errors().is_empty());
 
-    authorized.store(true, Ordering::SeqCst);
-    env.session
-        .set_model(plain.clone(), ModelMutationOptions { persist: true })
+    provider.set_authorized(true);
+    provider
+        .run_foreground(
+            env.session
+                .set_model(plain.clone(), ModelMutationOptions { persist: true }),
+        )
         .await
         .expect("ordinary auth success");
     assert_eq!(env.session.model(), Some(plain));
@@ -843,15 +983,28 @@ async fn unavailable_model_and_thinking_mutations_have_no_side_effects() {
             .as_deref(),
         Some("barrier-provider")
     );
-    assert_eq!((actions.set_model)(reasoning.clone()).await, Ok(true));
+    assert_eq!(
+        provider
+            .run_foreground((actions.set_model)(reasoning.clone()))
+            .await,
+        Ok(true)
+    );
     assert_eq!(env.session.model(), Some(reasoning));
     assert!(env.lifecycle.last_manager_access_failure().is_none());
+    provider.assert_foreground_ungated_checks(4);
     drop(env);
 
     for mode in Unavailability::ALL {
-        assert_model_auth_transfer(mode, true, false).await;
-        assert_model_auth_transfer(mode, true, true).await;
-        assert_model_auth_transfer(mode, false, true).await;
+        for authorized_result in [true, false] {
+            for via_action in [false, true] {
+                Box::pin(assert_model_auth_transfer(
+                    mode,
+                    authorized_result,
+                    via_action,
+                ))
+                .await;
+            }
+        }
     }
 }
 
@@ -872,7 +1025,7 @@ async fn assert_queue_listener_transfer(mode: Unavailability, steering: bool) {
     let session = Arc::clone(&env.session);
     let slot = Arc::clone(&held_slot);
     let log = Arc::clone(&observed);
-    let _unsubscribescribe = env.session.subscribe(Arc::new(move |event| {
+    let _unsubscribe = env.session.subscribe(Arc::new(move |event| {
         if let AgentSessionEvent::QueueUpdate {
             steering: event_steering,
             follow_up: event_follow_up,
@@ -1016,7 +1169,7 @@ async fn event_persistence_unavailability_reports_runtime_error() {
         let forwarded = Arc::clone(&forwarded_end);
         let retry_end = Arc::clone(&retry_end_emitted);
         let slot = Arc::clone(&held_slot);
-        let _unsubscribescribe = env.session.subscribe(Arc::new(move |event| match event {
+        let _unsubscribe = env.session.subscribe(Arc::new(move |event| match event {
             AgentSessionEvent::MessageEnd { .. } => {
                 forwarded.fetch_add(1, Ordering::SeqCst);
                 *lock(&slot) = mode.apply(&session);
