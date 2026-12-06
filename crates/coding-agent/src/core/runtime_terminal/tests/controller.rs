@@ -1116,3 +1116,280 @@ async fn resource_loader_resolves_staged_theme_symlinks_and_source_info_edges() 
             .any(|s| s.name == "anon" && s.source_info.source == "temporary")
     );
 }
+
+struct NullTerminal;
+
+impl pi_tui::terminal::Terminal for NullTerminal {
+    fn start(&mut self, _: pi_tui::terminal::InputHandler, _: pi_tui::terminal::ResizeHandler) {}
+    fn stop(&mut self) {}
+    fn drain_input(&mut self, _: u64, _: u64) {}
+    fn write(&mut self, _: &str) {}
+    fn columns(&self) -> u16 {
+        80
+    }
+    fn rows(&self) -> u16 {
+        24
+    }
+    fn is_kitty_protocol_active(&self) -> bool {
+        false
+    }
+    fn move_by(&mut self, _: i32) {}
+    fn hide_cursor(&mut self) {}
+    fn show_cursor(&mut self) {}
+    fn clear_line(&mut self) {}
+    fn clear_from_cursor(&mut self) {}
+    fn clear_screen(&mut self) {}
+    fn set_title(&mut self, _: &str) {}
+    fn set_progress(&mut self, _: bool) {}
+    fn poll(&mut self, _: Duration) {}
+}
+
+struct StubFooterData;
+
+impl crate::modes::interactive::components::footer::FooterData for StubFooterData {
+    fn get_git_branch(&self) -> Option<String> {
+        None
+    }
+    fn get_extension_statuses(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    fn get_available_provider_count(&self) -> usize {
+        1
+    }
+}
+
+struct FailingFooterSession {
+    fail_stage: u8,
+    reported: std::cell::RefCell<Vec<(&'static str, ManagerAccessError)>>,
+}
+
+impl crate::modes::interactive::components::footer::FooterSession for FailingFooterSession {
+    fn model(&self) -> Option<crate::modes::interactive::components::footer::FooterModel> {
+        None
+    }
+    fn thinking_level(&self) -> pi_agent_core::types::ThinkingLevel {
+        pi_agent_core::types::ThinkingLevel::Off
+    }
+    fn context_usage(
+        &self,
+    ) -> Result<Option<crate::extensions::runtime::ContextUsage>, ManagerAccessError> {
+        if self.fail_stage == 1 {
+            Err(ManagerAccessError::CheckedOut)
+        } else {
+            Ok(None)
+        }
+    }
+    fn cwd(&self) -> String {
+        "/cwd".into()
+    }
+    fn session_name(&self) -> Result<Option<String>, ManagerAccessError> {
+        Err(ManagerAccessError::CheckedOut)
+    }
+    fn is_using_subscription(&self, _: &str) -> bool {
+        false
+    }
+    fn for_each_entry(
+        &self,
+        _: &mut dyn FnMut(&crate::session_manager::FileEntry),
+    ) -> Result<(), ManagerAccessError> {
+        if self.fail_stage == 0 {
+            Err(ManagerAccessError::CheckedOut)
+        } else {
+            Ok(())
+        }
+    }
+    fn report_manager_access_failure(&self, op: &'static str, error: ManagerAccessError) {
+        self.reported.borrow_mut().push((op, error));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn footer_component_degrades_across_all_three_manager_access_failure_seams() {
+    use crate::modes::interactive::components::footer::{FooterComponent, FooterSession};
+    use pi_tui::tui::Component;
+    use std::rc::Rc;
+
+    crate::modes::interactive::theme::theme::init_theme(Some("dark"), false);
+
+    // 1. AgentSession::FooterSession reports manager access failure to lifecycle.
+    let (_r, lc, rt) = runtime_with_extensions(Vec::new(), false).await;
+    let session = rt.session().clone();
+    FooterSession::report_manager_access_failure(
+        session.as_ref(),
+        "footer",
+        ManagerAccessError::CheckedOut,
+    );
+    assert_eq!(
+        lc.last_manager_access_failure(),
+        Some(("footer", ManagerAccessError::CheckedOut))
+    );
+    drop(session);
+
+    // 2. FooterComponent degrades across entries, context_usage, and session_name failure seams.
+    for fail_stage in [0u8, 1, 2] {
+        let src = Rc::new(FailingFooterSession {
+            fail_stage,
+            reported: std::cell::RefCell::new(Vec::new()),
+        });
+        let cloned = Rc::clone(&src);
+        let dyn_src: Rc<dyn FooterSession> = cloned;
+        let comp = FooterComponent::new(dyn_src, Rc::new(StubFooterData));
+        let rendered = comp.render(80);
+        assert!(rendered.iter().any(|l| l.contains("Session unavailable")));
+        assert_eq!(
+            *src.reported.borrow(),
+            vec![("footer", ManagerAccessError::CheckedOut)]
+        );
+    }
+}
+
+async fn exercise_checked_out_interactive_commands(
+    mode: &crate::modes::interactive::interactive_mode::InteractiveMode<InMemorySettingsStorage>,
+    lc: &RuntimeLifecycle,
+) {
+    use crate::core::agent_session::CycleDirection;
+    use pi_agent_core::types::ThinkingLevel;
+
+    let assert_op = |op: &'static str| {
+        assert_eq!(
+            lc.last_manager_access_failure(),
+            Some((op, ManagerAccessError::CheckedOut)),
+            "expected {op}"
+        );
+    };
+    mode.setup_autocomplete_provider();
+    assert_op("autocomplete");
+    mode.cycle_thinking_level();
+    assert_op("cycle_thinking_level");
+    mode.cycle_model(CycleDirection::Forward).await;
+    assert_op("cycle_model");
+    mode.select_thinking_level(ThinkingLevel::Medium, false);
+    assert_op("set_thinking_level");
+    mode.show_tree_selector(None).await;
+    assert_op("tree_selector");
+    mode.show_user_message_selector();
+    assert_op("fork_selector");
+    mode.show_session_selector().await;
+    assert_op("session_selector");
+    mode.show_trust_selector();
+    assert_op("trust_selector");
+    mode.navigate_tree("e1").await;
+    assert_op("navigate_tree");
+    mode.handle_clone_command().await;
+    assert_op("clone");
+    mode.handle_name_command("/name");
+    assert_op("session_name");
+    mode.handle_name_command("/name demo");
+    assert_op("set_session_name");
+    mode.handle_session_command();
+    assert_op("session_info");
+    mode.handle_reload_command().await;
+    assert_op("reload");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interactive_mode_degrades_gracefully_across_checked_out_manager_consumers() {
+    use crate::compaction::CompactionResult;
+    use crate::core::agent_session::AgentSessionEvent;
+    use crate::extensions::reasons::CompactionReason;
+    use crate::modes::interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
+    use pi_ai::types::{Api, AssistantMessage, ProviderId, StopReason, Usage};
+    use pi_tui::tui::Component;
+
+    crate::modes::interactive::theme::theme::init_theme(Some("dark"), false);
+
+    // InteractiveMode::new fails closed before touching TTY when initial manager is checked out.
+    let (_r0, _lc0, rt0) = runtime_with_extensions(Vec::new(), false).await;
+    let (lease0, mgr0) = rt0.session().session_manager.checkout().expect("checkout0");
+    assert_eq!(
+        InteractiveMode::new(rt0, InteractiveModeOptions::default()).expect_err("checked out init"),
+        ManagerAccessError::CheckedOut
+    );
+    lease0.adopt(mgr0).expect("adopt0");
+
+    let (_r, lc, rt) = runtime_with_extensions(Vec::new(), false).await;
+    let session = rt.session().clone();
+    session
+        .model_runtime()
+        .set_runtime_api_key("anthropic", "test-key".to_owned(), None)
+        .await
+        .expect("api key");
+    session
+        .settings_manager()
+        .lock()
+        .expect("settings")
+        .set_show_cache_miss_notices(true);
+    let mode = InteractiveMode::new_with_terminal(
+        rt,
+        InteractiveModeOptions::default(),
+        Some(Box::new(NullTerminal)),
+    )
+    .expect("headless interactive mode");
+
+    let (lease, mgr) = session.session_manager.checkout().expect("checkout");
+    exercise_checked_out_interactive_commands(&mode, &lc).await;
+    let assert_op = |op: &'static str| {
+        assert_eq!(
+            lc.last_manager_access_failure(),
+            Some((op, ManagerAccessError::CheckedOut)),
+            "expected {op}"
+        );
+    };
+    mode.render_initial_messages();
+    assert_op("render_initial_messages");
+    mode.show_loaded_resources(true);
+    assert_op("loaded_resources");
+    mode.maybe_show_cache_miss_notice(&AssistantMessage {
+        content: Vec::new(),
+        api: Api::from("openai-completions"),
+        provider: ProviderId("anthropic".into()),
+        model: "claude-sonnet-4-5".into(),
+        response_model: None,
+        response_id: None,
+        provider_thinking_level: None,
+        diagnostics: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        deferred: None,
+        error_message: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp: 1,
+    });
+    assert_op("cache_miss_notice");
+    mode.update_terminal_title();
+    assert_op("terminal_title");
+    mode.apply_runtime_settings();
+    assert_op("runtime_settings");
+    mode.handle_event(AgentSessionEvent::CompactionEnd {
+        reason: CompactionReason::Manual,
+        result: Some(CompactionResult {
+            summary: "sum".into(),
+            first_kept_entry_id: "e1".into(),
+            tokens_before: 100,
+            estimated_tokens_after: Some(20),
+            usage: Usage::default(),
+            details: None,
+        }),
+        aborted: false,
+        will_retry: false,
+        error_message: None,
+    });
+    assert_op("compaction_render");
+    let footer_lines = mode.footer_component().render(80);
+    assert!(
+        footer_lines
+            .iter()
+            .any(|l| l.contains("Session unavailable"))
+    );
+    assert_op("footer");
+
+    lease.adopt(mgr).expect("adopt");
+    mode.handle_name_command("/name recovered");
+    drop(mode);
+    assert_eq!(
+        session.session_name().expect("name").as_deref(),
+        Some("recovered")
+    );
+    drop(session);
+}

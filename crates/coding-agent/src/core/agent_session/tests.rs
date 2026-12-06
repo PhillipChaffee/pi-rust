@@ -1521,3 +1521,696 @@ async fn build_runtime_factory_runs_unlocked_and_gates_session_start() {
     adopt_if_held(lock(&held_slot).take());
     drop(env);
 }
+
+fn custom_payload(text: &str) -> crate::extensions::reasons::CustomMessagePayload {
+    crate::extensions::reasons::CustomMessagePayload {
+        custom_type: "note".to_owned(),
+        content: vec![pi_ai::types::UserBlock::Text(TextContent {
+            text: text.to_owned(),
+            text_signature: None,
+        })],
+        display: true,
+        details: Some(serde_json::json!({"k": "v"})),
+    }
+}
+
+#[tokio::test]
+async fn custom_and_user_message_delivery_honors_checked_out_manager() {
+    use crate::extensions::runner::{DeliverAs, SendMessageOptions, SendUserMessageOptions};
+
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
+    env.bind().await;
+    let send_opts = |deliver_as, trigger_turn| {
+        Some(SendMessageOptions {
+            trigger_turn,
+            deliver_as,
+        })
+    };
+
+    env.session
+        .send_custom_message(
+            custom_payload("next"),
+            send_opts(Some(DeliverAs::NextTurn), None),
+        )
+        .await
+        .expect("next turn");
+    assert_eq!(lock(&env.session.pending_next_turn_messages).len(), 1);
+
+    env.session
+        .is_agent_run_active
+        .store(true, Ordering::Relaxed);
+    for (text, opts) in [
+        ("fu", send_opts(Some(DeliverAs::FollowUp), None)),
+        ("st", send_opts(Some(DeliverAs::Steer), None)),
+        ("d1", send_opts(None, Some(false))),
+        ("d2", send_opts(None, Some(false))),
+    ] {
+        env.session
+            .send_custom_message(custom_payload(text), opts)
+            .await
+            .expect("streaming custom message");
+    }
+    assert_eq!(lock(&env.session.pending_custom_messages).len(), 2);
+
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    assert!(
+        env.session
+            .send_custom_message(
+                custom_payload("blocked"),
+                send_opts(Some(DeliverAs::NextTurn), None),
+            )
+            .await
+            .expect_err("checked out custom")
+            .contains("checked out")
+    );
+    assert!(
+        env.session
+            .send_user_message(
+                UserContent::Text("blocked".into()),
+                Some(SendUserMessageOptions {
+                    deliver_as: Some(DeliverAs::Steer),
+                    expand_prompt_templates: None,
+                }),
+            )
+            .await
+            .expect_err("checked out user")
+            .contains("checked out")
+    );
+    lease.adopt(mgr).expect("adopt");
+    env.session
+        .is_agent_run_active
+        .store(false, Ordering::Relaxed);
+
+    assert!(
+        env.session
+            .send_custom_message(custom_payload("trigger"), send_opts(None, Some(true)))
+            .await
+            .is_err()
+    );
+    assert!(
+        env.session
+            .send_user_message(UserContent::Text("trigger".into()), None)
+            .await
+            .is_err()
+    );
+    drop(env);
+}
+
+#[tokio::test]
+async fn flush_pending_custom_messages_preserves_order_on_mid_flush_checkout() {
+    use crate::extensions::runner::SendMessageOptions;
+
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
+    env.session
+        .is_agent_run_active
+        .store(true, Ordering::Relaxed);
+    for text in ["deferred-1", "deferred-2"] {
+        env.session
+            .send_custom_message(
+                custom_payload(text),
+                Some(SendMessageOptions {
+                    deliver_as: None,
+                    trigger_turn: Some(false),
+                }),
+            )
+            .await
+            .expect("queue deferred");
+    }
+    env.session
+        .is_agent_run_active
+        .store(false, Ordering::Relaxed);
+
+    let held: Arc<Mutex<Option<(SessionManagerLease, SessionManager)>>> = Arc::default();
+    let held_sub = Arc::clone(&held);
+    let sess_sub = Arc::clone(&env.session);
+    let unsub = env.session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::MessageEnd { .. }) && lock(&held_sub).is_none() {
+            *lock(&held_sub) = Some(sess_sub.session_manager.checkout().expect("checkout"));
+        }
+    }));
+    assert_eq!(
+        env.session
+            .flush_pending_custom_messages()
+            .expect_err("second message must see checkout"),
+        ManagerAccessError::CheckedOut
+    );
+    unsub();
+    assert_eq!(lock(&env.session.pending_custom_messages).len(), 1);
+    adopt_if_held(lock(&held).take());
+    env.session
+        .flush_pending_custom_messages()
+        .expect("remaining message flushes after adopt");
+    assert!(lock(&env.session.pending_custom_messages).is_empty());
+    drop(env);
+}
+
+#[tokio::test]
+async fn scoped_model_cycling_persists_and_rejects_checked_out_manager() {
+    use crate::model_resolver::ScopedModel;
+
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
+    // With 0 available models (no credentials), cycle_model returns Ok(None).
+    assert_eq!(
+        env.session
+            .cycle_model(CycleDirection::Forward, ModelMutationOptions::default())
+            .expect("empty cycle"),
+        None
+    );
+
+    env.session
+        .model_runtime()
+        .set_runtime_api_key("anthropic", "test-key".to_owned(), None)
+        .await
+        .expect("api key");
+    let available = env.session.model_runtime().get_available_snapshot();
+    assert!(available.len() >= 2, "need at least 2 builtin models");
+
+    // Available cycling with persist: true updates default model and emits event when thinking changes.
+    let cycled = env
+        .session
+        .cycle_model(
+            CycleDirection::Forward,
+            ModelMutationOptions { persist: true },
+        )
+        .expect("available cycle")
+        .expect("cycled model");
+    assert!(!cycled.is_scoped);
+
+    // Scoped cycling across 2 available models with persist: true and checked-out negative control.
+    env.session.set_scoped_models(vec![
+        ScopedModel {
+            model: available[0].clone(),
+            thinking_level: Some(ThinkingLevel::Low),
+        },
+        ScopedModel {
+            model: available[1].clone(),
+            thinking_level: Some(ThinkingLevel::High),
+        },
+    ]);
+    let scoped = env
+        .session
+        .cycle_model(
+            CycleDirection::Forward,
+            ModelMutationOptions { persist: true },
+        )
+        .expect("scoped cycle")
+        .expect("scoped result");
+    assert!(scoped.is_scoped);
+
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    assert_eq!(
+        env.session
+            .cycle_model(CycleDirection::Forward, ModelMutationOptions::default())
+            .expect_err("checked out scoped cycle"),
+        ManagerAccessError::CheckedOut
+    );
+    lease.adopt(mgr).expect("adopt");
+    drop(env);
+}
+
+fn tree_hook_extension(
+    checkout_flag: Arc<AtomicBool>,
+    session_slot: Arc<Mutex<Option<Arc<Session>>>>,
+    held_slot: Arc<Mutex<Option<(SessionManagerLease, SessionManager)>>>,
+) -> InlineExtension {
+    use crate::extensions::results::{ExtensionBranchSummary, SessionBeforeResult};
+
+    InlineExtension {
+        name: Some("tree-hook".into()),
+        hidden: false,
+        factory: Arc::new(move |api: Arc<ExtensionApi>| {
+            let checkout_flag = Arc::clone(&checkout_flag);
+            let session_slot = Arc::clone(&session_slot);
+            let held_slot = Arc::clone(&held_slot);
+            Box::pin(async move {
+                api.on(
+                    "session_before_tree",
+                    Arc::new(move |_event, _ctx| {
+                        let checkout_flag = Arc::clone(&checkout_flag);
+                        let session_slot = Arc::clone(&session_slot);
+                        let held_slot = Arc::clone(&held_slot);
+                        Box::pin(async move {
+                            if checkout_flag.load(Ordering::SeqCst) {
+                                let lease = {
+                                    let current = lock(&session_slot).clone();
+                                    current.map(|s| s.session_manager.checkout().expect("checkout"))
+                                };
+                                if let Some(lease) = lease {
+                                    *lock(&held_slot) = Some(lease);
+                                }
+                                return HandlerResult::None;
+                            }
+                            HandlerResult::SessionBefore(SessionBeforeResult::Tree {
+                                cancel: false,
+                                summary: Some(ExtensionBranchSummary {
+                                    summary: "ext summary".into(),
+                                    details: Some(serde_json::json!({"source": "ext"})),
+                                    usage: None,
+                                }),
+                                custom_instructions: None,
+                                replace_instructions: None,
+                                label: None,
+                            })
+                        })
+                    }),
+                )
+                .expect("register session_before_tree");
+                Ok(())
+            })
+        }),
+    }
+}
+
+#[tokio::test]
+async fn tree_navigation_honors_checked_out_manager_and_extension_summary() {
+    use crate::core::agent_session::NavigateTreeOptions;
+
+    let checkout_in_tree = Arc::new(AtomicBool::new(false));
+    let session_slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::default();
+    let held_slot: Arc<Mutex<Option<(SessionManagerLease, SessionManager)>>> = Arc::default();
+    let tree_ext = tree_hook_extension(
+        Arc::clone(&checkout_in_tree),
+        Arc::clone(&session_slot),
+        Arc::clone(&held_slot),
+    );
+    let env = TestEnv::with_extensions(vec![tree_ext], None).await;
+    *lock(&session_slot) = Some(Arc::clone(&env.session));
+    env.bind().await;
+    let (_id1, id2, _id3) = env
+        .session
+        .manager_update(|manager| {
+            let mut add = |text: &str, ts: i64| {
+                manager
+                    .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                        content: UserContent::Text(text.into()),
+                        timestamp: ts,
+                    })))
+                    .expect("append user")
+            };
+            (add("one", 1), add("two", 2), add("three", 3))
+        })
+        .expect("seed tree");
+
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    assert!(
+        env.session
+            .navigate_tree(&id2, NavigateTreeOptions::default())
+            .await
+            .expect_err("checked out tree")
+            .contains("checked out")
+    );
+    lease.adopt(mgr).expect("adopt");
+
+    assert!(
+        env.session
+            .navigate_tree("nonexistent-id", NavigateTreeOptions::default())
+            .await
+            .expect_err("missing target")
+            .contains("not found")
+    );
+
+    checkout_in_tree.store(true, Ordering::SeqCst);
+    assert!(
+        env.session
+            .navigate_tree(&id2, NavigateTreeOptions::default())
+            .await
+            .expect_err("mid-tree checkout")
+            .contains("checked out")
+    );
+    assert!(lock(&env.session.branch_summary_abort).is_none());
+    adopt_if_held(lock(&held_slot).take());
+    checkout_in_tree.store(false, Ordering::SeqCst);
+
+    let plain = env
+        .session
+        .navigate_tree(
+            &id2,
+            NavigateTreeOptions {
+                summarize: false,
+                label: Some("lbl-plain".into()),
+                ..NavigateTreeOptions::default()
+            },
+        )
+        .await
+        .expect("plain branch");
+    assert!(!plain.cancelled);
+    let summarized = env
+        .session
+        .navigate_tree(
+            &id2,
+            NavigateTreeOptions {
+                summarize: true,
+                label: Some("lbl-sum".into()),
+                ..NavigateTreeOptions::default()
+            },
+        )
+        .await
+        .expect("summarized branch");
+    assert_eq!(
+        summarized
+            .summary_entry
+            .as_ref()
+            .map(|s| s.summary.as_str()),
+        Some("ext summary")
+    );
+    drop(env);
+}
+
+#[tokio::test]
+async fn compaction_rejects_checked_out_manager_at_entry_mid_auth_and_without_model() {
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    assert!(
+        env.session
+            .compact(None)
+            .await
+            .expect_err("checked out compact")
+            .contains("checked out")
+    );
+    lease.adopt(mgr).expect("adopt");
+
+    let auth_model = test_model("compact-auth", "compact-m", true);
+    let auth_handle =
+        BarrierAuthHandle::register(&env.session, "compact-auth", vec![auth_model.clone()], true)
+            .await;
+    env.session.agent.set_model(auth_model);
+    let (compact_res, compact_held) = Box::pin(auth_handle.run_at_auth_barrier(
+        &env.session,
+        Unavailability::CheckedOut,
+        env.session.compact(None),
+    ))
+    .await;
+    assert!(
+        compact_res
+            .expect_err("mid-auth compact checkout")
+            .contains("checked out")
+    );
+    adopt_if_held(compact_held);
+
+    env.session.agent.state().model = Model {
+        id: "unknown".into(),
+        provider: ProviderId("unknown".into()),
+        ..anthropic_reasoning_model()
+    };
+    assert!(env.session.compact(None).await.is_err());
+    drop(env);
+}
+
+#[tokio::test]
+async fn bash_exports_tools_and_share_reject_checked_out_manager() {
+    use crate::core::agent_session::BashExecutionOptions;
+    use crate::extensions::types::ToolDefinition;
+    use crate::modes::interactive::session_share::ShareSessionSource;
+    use crate::tools::bash::{BashExecOutcome, BashOperations};
+
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
+    let dummy_tool = env.session.definition_to_agent_tool(&ToolDefinition {
+        name: "probe".into(),
+        label: "probe".into(),
+        description: "probe".into(),
+        prompt_snippet: None,
+        prompt_guidelines: None,
+        parameters: serde_json::json!({"type": "object"}),
+        constrained_sampling: None,
+        render_shell: None,
+        prepare_arguments: None,
+        execution_mode: None,
+        render_call: None,
+        render_result: None,
+        execute: Arc::new(|_, _, _, _, _| {
+            Box::pin(async {
+                Ok(pi_agent_core::types::AgentToolResult {
+                    content: Vec::new(),
+                    details: serde_json::Value::Null,
+                    usage: None,
+                    added_tool_names: None,
+                    terminate: None,
+                })
+            })
+        }),
+    });
+
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    assert!(
+        env.session
+            .execute_bash("echo hi", None, None)
+            .await
+            .expect_err("bash checked out")
+            .contains("checked out")
+    );
+    let html_err =
+        AgentSession::export_to_html(&env.session, None, None, &crate::export_html::NoThemeSource)
+            .expect_err("html checked out");
+    assert!(html_err.to_string().contains("checked out"));
+    let jsonl_err = env
+        .session
+        .export_to_jsonl(None)
+        .expect_err("jsonl checked out");
+    assert!(jsonl_err.to_string().contains("checked out"));
+    assert_eq!(
+        env.session
+            .session_manager()
+            .expect_err("share checked out"),
+        ManagerAccessError::CheckedOut
+    );
+    assert!(
+        (dummy_tool.execute)("call-1", &serde_json::json!({}), None, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        env.session
+            .bind_extensions(env.bindings())
+            .await
+            .expect_err("bind checked out")
+            .contains("checked out")
+    );
+    lease.adopt(mgr).expect("adopt");
+
+    let bash_held: Arc<Mutex<Option<(SessionManagerLease, SessionManager)>>> = Arc::default();
+    let bash_held_op = Arc::clone(&bash_held);
+    let bash_session = Arc::clone(&env.session);
+    let ops = BashOperations {
+        exec: Arc::new(move |_cmd, _cwd, _opts| {
+            let held = Arc::clone(&bash_held_op);
+            let s = Arc::clone(&bash_session);
+            Box::pin(async move {
+                *lock(&held) = Some(s.session_manager.checkout().expect("mid-bash checkout"));
+                Ok(BashExecOutcome { exit_code: Some(0) })
+            })
+        }),
+    };
+    let mid_bash_err = env
+        .session
+        .execute_bash(
+            "echo ok",
+            None,
+            Some(BashExecutionOptions {
+                exclude_from_context: false,
+                id: None,
+                operations: Some(ops),
+            }),
+        )
+        .await
+        .expect_err("record_bash_result must fail after checkout");
+    assert!(mid_bash_err.contains("checked out"), "{mid_bash_err}");
+    adopt_if_held(lock(&bash_held).take());
+    drop(env);
+}
+
+#[tokio::test]
+async fn extension_and_context_actions_cover_checked_out_operation_errors_and_drop() {
+    use crate::extensions::runner::{SendMessageOptions, SendUserMessageOptions};
+
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
+    let runner_errs: Arc<Mutex<Vec<String>>> = Arc::default();
+    let err_notify = Arc::new(Notify::new());
+    let sink = Arc::clone(&runner_errs);
+    let wake = Arc::clone(&err_notify);
+    env.session
+        .bind_extensions(ExtensionBindings {
+            on_error: Some(Arc::new(move |err| {
+                lock(&sink).push(err.event.clone());
+                wake.notify_waiters();
+            })),
+            ..ExtensionBindings::default()
+        })
+        .await
+        .expect("bind");
+    let entry_id = env
+        .session
+        .manager_update(|m| {
+            m.append_message(AgentMessage::Standard(Message::User(UserMessage {
+                content: UserContent::Text("seed".into()),
+                timestamp: 1,
+            })))
+            .expect("seed")
+        })
+        .expect("seed");
+    let ext_actions = env.session.extension_actions();
+    let ctx_actions = env.session.context_actions();
+
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    assert!(
+        (ext_actions.set_label)(entry_id.clone(), Some("lbl".into()))
+            .expect_err("set_label checked out")
+            .contains("checked out")
+    );
+    let mut notices = env.lifecycle.terminal().subscribe();
+    (ext_actions.send_message)(custom_payload("a"), None);
+    tokio::time::timeout(TIMEOUT, notices.changed())
+        .await
+        .expect("send_message notice")
+        .expect("watch live");
+    (ext_actions.send_user_message)(UserContent::Text("u".into()), None);
+    tokio::time::timeout(TIMEOUT, notices.changed())
+        .await
+        .expect("send_user_message notice")
+        .expect("watch live");
+    lease.adopt(mgr).expect("adopt");
+
+    (ext_actions.set_label)(entry_id, Some("ok-label".into())).expect("set_label ok");
+    (ext_actions.send_message)(
+        custom_payload("fail-turn"),
+        Some(SendMessageOptions {
+            deliver_as: None,
+            trigger_turn: Some(true),
+        }),
+    );
+    (ext_actions.send_user_message)(
+        UserContent::Text("fail-user".into()),
+        Some(SendUserMessageOptions::default()),
+    );
+    tokio::time::timeout(TIMEOUT, async {
+        while lock(&runner_errs).len() < 2 {
+            err_notify.notified().await;
+        }
+    })
+    .await
+    .expect("both extension action operation errors reported");
+
+    let compact_done = Arc::new(Notify::new());
+    let compact_wake = Arc::clone(&compact_done);
+    let unsub = env.session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::CompactionEnd { .. }) {
+            compact_wake.notify_one();
+        }
+    }));
+    let compact_action = ctx_actions.compact.expect("compact action");
+    compact_action(None).expect("compact spawned");
+    tokio::time::timeout(TIMEOUT, compact_done.notified())
+        .await
+        .expect("spawned compact finished");
+    unsub();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    drop(env);
+    assert_eq!(
+        compact_action(None).expect_err("dropped session"),
+        "the session is gone"
+    );
+}
+
+#[tokio::test]
+async fn retry_cancellation_and_state_events_cover_checked_out_and_custom_persistence() {
+    let env = TestEnv::minimal(anthropic_reasoning_model()).await;
+    env.bind().await;
+
+    // prepare_retry cancelled via abort_retry exercises retry cancellation and fallback "Unknown error".
+    let err_assistant = AssistantMessage {
+        content: Vec::new(),
+        api: Api::from("openai-completions"),
+        provider: ProviderId("anthropic".into()),
+        model: "claude-sonnet-4-5".into(),
+        response_model: None,
+        response_id: None,
+        provider_thinking_level: None,
+        diagnostics: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::Error,
+        deferred: None,
+        error_message: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp: 1,
+    };
+    {
+        let retry_fut = env.session.prepare_retry(&err_assistant);
+        tokio::pin!(retry_fut);
+        assert!(futures_util::poll!(&mut retry_fut).is_pending());
+        env.session.abort_retry();
+        assert!(!retry_fut.await.expect("cancelled retry returns Ok(false)"));
+    }
+
+    // MessageEnd with AgentMessage::Custom (role == "custom") persists custom entry.
+    let custom_msg = super::helpers::custom_message(
+        "custom-kind".into(),
+        UserContent::Text("hello custom".into()),
+        true,
+        Some(serde_json::json!({"ok": 1})),
+    );
+    env.session
+        .handle_agent_event(AgentEvent::MessageEnd {
+            message: custom_msg.clone(),
+        })
+        .await;
+    assert_eq!(env.session.branch_entries().expect("entries").len(), 1);
+
+    // MessageStart queue dequeue and TurnEnd flush report CheckedOut without panicking.
+    lock(&env.session.steering_messages).push("steer-1".into());
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    env.session
+        .handle_agent_event(AgentEvent::MessageStart {
+            message: AgentMessage::Standard(Message::User(UserMessage {
+                content: UserContent::Text("steer-1".into()),
+                timestamp: 2,
+            })),
+        })
+        .await;
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some(("message_start_queue", ManagerAccessError::CheckedOut))
+    );
+    env.session
+        .handle_agent_event(AgentEvent::TurnEnd {
+            message: custom_msg,
+            tool_results: Vec::new(),
+        })
+        .await;
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some((
+            "flush_pending_custom_messages",
+            ManagerAccessError::CheckedOut
+        ))
+    );
+    lease.adopt(mgr).expect("adopt");
+
+    // AutoRetryEnd subscriber checking out manager exercises message_end_retry error reporting.
+    let held: Arc<Mutex<Option<(SessionManagerLease, SessionManager)>>> = Arc::default();
+    let held_sub = Arc::clone(&held);
+    let sess_sub = Arc::clone(&env.session);
+    let unsub = env.session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AutoRetryEnd { success: true, .. }) {
+            *lock(&held_sub) = Some(sess_sub.session_manager.checkout().expect("checkout"));
+        }
+    }));
+    env.session.retry_attempt.store(1, Ordering::Relaxed);
+    let ok_assistant = AssistantMessage {
+        stop_reason: StopReason::Stop,
+        ..err_assistant
+    };
+    env.session
+        .handle_agent_event(AgentEvent::MessageEnd {
+            message: AgentMessage::Standard(Message::Assistant(ok_assistant)),
+        })
+        .await;
+    unsub();
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some(("message_end_retry", ManagerAccessError::CheckedOut))
+    );
+    adopt_if_held(lock(&held).take());
+    drop(env);
+}
