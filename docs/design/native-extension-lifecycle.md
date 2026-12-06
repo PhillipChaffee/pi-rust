@@ -119,13 +119,11 @@ It need not yet use the full SDK.
 This is inactive runtime binding, not production activation or parent parity proof.
 Do not add meaningless traffic or broad dead-code suppressions to hide an incomplete unit.
 
-The [first-unit plan](../superpowers/plans/2026-12-06-native-extension-lifecycle.md) is **blocked design investigation**, not implementation-ready.
-Resolve these missing contracts and obtain human review before source changes:
+The initial ownership-only draft failed source review and was replaced with a coupled inactive setup slice.
+The [first-unit plan](../superpowers/plans/2026-12-06-native-extension-lifecycle.md) now links the proposed interfaces and waits for human review before source changes.
 
-- Complete the caller inventory and typed native setup path.
-- Specify atomic context admission, application publication, and event routing.
-- Define the inactive loader and its lifetime owner.
-- Name manager-independent terminal notification and reaping interfaces.
+The [access inventory](native-lifecycle-access-contracts.md) specifies consumer returns and listener ordering.
+The [setup contract](native-lifecycle-setup-contracts.md) specifies typed setup, actor admission, routing, loading, and manager-independent cleanup.
 
 ## Design comparison
 
@@ -156,7 +154,7 @@ Each unit keeps production v1 until the final activation.
 
 | Unit | Deliverable and completion evidence |
 | --- | --- |
-| First-slice design investigation | Resolve the blocked contracts in the linked plan and obtain human review; no code or test proof claimed. |
+| First-slice design review | Review the linked source-grounded contracts before code; no compile or runtime proof is claimed. |
 | Coupled native setup slice | Checked ownership and all consumers, typed terminal cleanup, real inactive application and actual-command scripted-child seam. Include the scope/admission, publication/event routing, and lifetime ownership needed by this slice; prove inline preservation, returned partial state, and interruption cleanup in CI. |
 | Complete application boundary | Extend actual-context binding and exact install/invalidation publication to the remaining actions and ordinary mappings; no duplicate lifecycle implementation. |
 | Complete native host owner | Extend the first slice's local lifetime owner through all loading, rebind, retirement, and bounded shutdown paths. Prove proxy futures remain `Send` with a non-`Send` application. |
@@ -173,3 +171,5 @@ They are not silently delegated as unspecified implementation details.
 - Take a Step Back changed the task from a command-proxy patch to a staged lifecycle integration after grounding exposed missing host contracts.
 - Model the Domain requires explicit manager ownership states instead of flags or fabricated manager values.
 - Separate Before Serializing Shared State keeps one authoritative manager owner and separate sketch outputs, rather than shared writers.
+- Laziness Protocol keeps the existing metadata-only validator rather than adding a public generic runtime-object validator.
+- Type System Discipline keeps the public routing capability opaque and its construction crate-private.
