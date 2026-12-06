@@ -153,22 +153,24 @@ async fn encoded_caught_partial_provide_never_grants_undeclared_method() -> Resu
             assert!(plan.declarations.is_empty());
             let owner = peer.activate(plan).await?;
             // Fresh recording allocates facet 1, then the alphabetically first method 2.
-            let leaked = call(&mut peer, owner, ObjectId(2)).await?;
-            let Message::Reply {
-                request,
-                outcome: Outcome::Error { .. },
-                ..
-            } = peer.read().await?
-            else {
-                return Err(protocol("undeclared partial implementation was callable"));
-            };
-            assert_eq!(request, leaked);
-            assert_eq!(executions.get(), 0);
-            peer.dispose(owner).await
+            call(&mut peer, owner, ObjectId(2)).await?;
+            // Undeclared objects terminate the connection without a method reply.
+            let mut byte = [0];
+            assert_eq!(
+                peer.io
+                    .read(&mut byte)
+                    .await
+                    .map_err(crate::experimental::plugin::codec)?,
+                0,
+                "undeclared partial implementation emitted a reply"
+            );
+            Ok::<_, PluginError>(())
         };
         let (child, peer) = tokio::join!(serve_over(definition(facet)?, input, output), peer);
         peer?;
-        child
+        assert_eq!(executions.get(), 0);
+        assert_eq!(child, Err(protocol("undeclared method object")));
+        Ok(())
     })
     .await
 }
