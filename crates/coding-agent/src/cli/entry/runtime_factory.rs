@@ -84,6 +84,7 @@ pub(super) fn build_runtime_factory(
         let config = Arc::clone(&config);
         Box::pin(async move {
             let CreateAgentSessionRuntimeOptions {
+                lifecycle,
                 cwd,
                 agent_dir,
                 session_manager,
@@ -196,6 +197,7 @@ pub(super) fn build_runtime_factory(
             });
 
             let services = create_agent_session_services(CreateAgentSessionServicesOptions {
+                lifecycle,
                 cwd: cwd.clone(),
                 agent_dir: Some(agent_dir),
                 settings_manager: Some(runtime_settings_manager),
@@ -282,6 +284,7 @@ pub(super) fn build_runtime_factory(
                     has_existing_session,
                     &services.model_runtime,
                     &settings,
+                    services.lifecycle.clone(),
                 )
             };
             diagnostics.extend(session_option_diagnostics);
@@ -327,7 +330,15 @@ pub(super) fn build_runtime_factory(
                 let level: ThinkingLevel = created.session.thinking_level();
                 created
                     .session
-                    .set_thinking_level(level, ModelMutationOptions::default());
+                    .set_thinking_level(level, ModelMutationOptions::default())
+                    .map_err(|error| {
+                        created
+                            .session
+                            .report_manager_access_failure("startup_thinking", error);
+                        CreateAgentSessionError::SessionManager(
+                            crate::session_manager::SessionManagerError::ManagerAccess(error),
+                        )
+                    })?;
             }
 
             Ok(CreateAgentSessionRuntimeResult {

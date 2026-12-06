@@ -105,6 +105,10 @@ where
             return Err(self.dead_failure());
         }
         let mut link = self.link.lock().await;
+        if self.is_dead() {
+            return Err(self.dead_failure());
+        }
+        let mut transaction = self.transaction();
         link.write_frame(&frame)
             .await
             .map_err(|error| self.fail(event, Self::write_failure(&error)))?;
@@ -186,12 +190,15 @@ where
                             if sink.stream.is_none() {
                                 return Err(self.protocol_failure(event, "a stream end"));
                             }
+                            transaction.complete();
                             return Ok(CallOutcome::StreamEnd);
                         }
                         Frame::CallResult { call: owner, result } if owner == call => {
+                            transaction.complete();
                             return Ok(CallOutcome::Result(result));
                         }
                         Frame::CallError { call: owner, code, message, stack } if owner == call => {
+                            transaction.complete();
                             return Err(HostCallError::new(code, message).with_stack(stack));
                         }
                         other => {

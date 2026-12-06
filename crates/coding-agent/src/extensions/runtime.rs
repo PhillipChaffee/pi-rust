@@ -354,6 +354,13 @@ pub struct ContextUsage {
 /// was invalidated by session replacement or reload.
 pub type AssertActiveFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// Read provider-reported usage or return a manager availability failure.
+pub type GetContextUsageAction =
+    Arc<dyn Fn() -> Result<Option<ContextUsage>, String> + Send + Sync>;
+
+/// Admit compaction or return a manager availability failure.
+pub type CompactAction = Arc<dyn Fn(Option<String>) -> Result<(), String> + Send + Sync>;
+
 /// The context action closures, upstream's `HandlerContextActions`.
 #[derive(Clone, Default)]
 pub struct ContextActions {
@@ -378,9 +385,9 @@ pub struct ContextActions {
     /// Shut the app down.
     pub shutdown: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The context usage.
-    pub get_context_usage: Option<Arc<dyn Fn() -> Option<ContextUsage> + Send + Sync>>,
+    pub get_context_usage: Option<GetContextUsageAction>,
     /// Compact the session, upstream's `ctx.compact(options?)`.
-    pub compact: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
+    pub compact: Option<CompactAction>,
     /// The effective system prompt.
     pub get_system_prompt: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     /// The options the system prompt was built with.
@@ -394,6 +401,7 @@ pub struct ContextActions {
 #[derive(Clone)]
 pub struct HandlerContext {
     inner: Arc<ContextInner>,
+    pub(crate) lifecycle_route: Option<super::lifecycle::NativeLifecycleRoute>,
 }
 
 /// The shared context state.
@@ -424,6 +432,7 @@ impl HandlerContext {
         actions: Arc<ContextActions>,
     ) -> Self {
         Self {
+            lifecycle_route: None,
             inner: Arc::new(ContextInner {
                 cwd,
                 mode,
@@ -590,7 +599,7 @@ impl HandlerContext {
     /// # Errors
     /// When the runtime is stale.
     pub fn get_context_usage(&self) -> Result<Option<ContextUsage>, String> {
-        self.act(self.inner.actions.get_context_usage.as_ref(), || None)
+        self.act(self.inner.actions.get_context_usage.as_ref(), || Ok(None))?
     }
 
     /// Compact the session, upstream's `ctx.compact(options?)`.
@@ -600,7 +609,7 @@ impl HandlerContext {
     pub fn compact(&self, custom_instructions: Option<String>) -> Result<(), String> {
         self.assert_active()?;
         if let Some(action) = self.inner.actions.compact.as_ref() {
-            action(custom_instructions);
+            action(custom_instructions)?;
         }
         Ok(())
     }

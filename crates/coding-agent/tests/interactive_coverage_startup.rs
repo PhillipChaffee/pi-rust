@@ -290,6 +290,7 @@ async fn share_wiring_reports_the_gist_url_and_every_failure() {
         .share_current_session_with(&mut empty, &mut http)
         .await;
     assert!(harness.chat_text().contains("Failed to parse gist ID"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -336,6 +337,7 @@ async fn radius_share_urls_and_failures_short_circuit_the_gist() {
         .share_current_session_with(&mut process, &mut http)
         .await;
     assert!(harness.chat_text().contains("upload rejected"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -354,7 +356,7 @@ async fn the_agent_session_is_a_share_source() {
     let mut source: Arc<
         pi_coding_agent::core::agent_session::AgentSession<InMemorySettingsStorage>,
     > = harness.frame.session();
-    let manager = source.session_manager();
+    let manager = source.session_manager().expect("manager");
     assert!(!manager.entries().is_empty());
     assert!(source.system_prompt().is_some());
     let _ = source.tools();
@@ -369,4 +371,5 @@ async fn the_agent_session_is_a_share_source() {
     );
     assert!(exported.is_ok(), "{exported:?}");
     let _ = source.export_to_html(&jsonl.display().to_string()).await;
+    drop(source);
 }

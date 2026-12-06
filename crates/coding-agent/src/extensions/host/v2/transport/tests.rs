@@ -11,6 +11,8 @@ use super::support::*;
 use super::*;
 use crate::session_manager::SessionManager;
 
+mod controller;
+
 #[test]
 fn scoped_handles_do_not_inherit_the_local_applications_send_constraint() {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -265,6 +267,155 @@ async fn denied_ordinary_lifecycle_request_is_exactly_correlated_and_not_dispatc
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn denied_message_does_not_query_or_construct_application_handler() {
+    struct ObservedMessages(Cell<usize>);
+    impl LocalApplication for ObservedMessages {
+        fn begin(&self, _: ApplicationRequest) -> LocalFuture<'_, ApplicationCompletion> {
+            panic!("denied request must not start");
+        }
+
+        fn messages(&self) -> Option<&dyn LocalMessageApplication> {
+            self.0.set(self.0.get() + 1);
+            Some(self)
+        }
+    }
+    impl LocalMessageApplication for ObservedMessages {
+        fn begin_message(
+            &self,
+            _: RequestContext,
+            _: AwaitedMessage,
+        ) -> LocalFuture<'_, CallbackOutcome> {
+            panic!("denied message must not construct handler");
+        }
+    }
+    let application = ObservedMessages(Cell::new(0));
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    driver
+        .drive_until(async {
+            tokio::join!(
+                async {
+                    started_call(&mut peer).await;
+                    send(
+                        &mut peer,
+                        Frame::MessageCall {
+                            access: access(1, 1),
+                            request: request(1),
+                            message: AwaitedMessage::User {
+                                content: pi_ai::types::UserContent::Text("denied".into()),
+                                options: None,
+                            },
+                        },
+                    )
+                    .await;
+                    assert!(matches!(read(&mut peer).await,
+                Frame::MessageComplete { owner: key, outcome: CallbackOutcome::Error(error) }
+                if key == owner(1, 1) && error.code == "continuation_required"));
+                    finish_call(&mut peer, 1, Value::Null).await;
+                },
+                async {
+                    command_result(&endpoint, "message").await;
+                }
+            );
+        })
+        .await
+        .expect("drive");
+    assert_eq!(application.0.get(), 0);
+}
+
+#[test]
+fn capacity_rejection_does_not_start_message_application() {
+    let application = quiet();
+    let policy = TransportPolicy {
+        jobs: 0,
+        ..TransportPolicy::default()
+    };
+    let (Connection { mut driver, .. }, _peer) = connect(&application, policy);
+    let started = Cell::new(false);
+    let charge = driver.state.budget.reserve(1024).expect("charge");
+    let result = driver.begin(
+        owner(1, 1),
+        access(1, 1),
+        state::RequestKind::Message,
+        None,
+        None,
+        || {
+            started.set(true);
+            panic!("capacity rejection must precede application start");
+        },
+        charge,
+    );
+    assert_eq!(result, Err(TransportError::Capacity));
+    assert!(!started.get());
+    assert!(driver.state.requests.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn absent_message_capability_returns_correlated_unsupported_outcome() {
+    assert!(
+        application::NativeApplication {
+            connection: Arc::new(())
+        }
+        .messages()
+        .is_none()
+    );
+    let application = Application {
+        begin: Box::new(|request| {
+            Box::pin(async move {
+                let ApplicationRequest::Lifecycle { context, .. } = request else {
+                    panic!("unexpected service");
+                };
+                let applied = context.applied().await.expect("applied");
+                assert_eq!(
+                    applied
+                        .with_session(snapshot("/cwd"))
+                        .await
+                        .expect("continuation"),
+                    CallbackOutcome::Ok
+                );
+                ApplicationCompletion::Lifecycle(Err(failure()))
+            })
+        }),
+    };
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    driver.drive_until(async {
+        tokio::join!(async {
+            started_call(&mut peer).await;
+            send(&mut peer, Frame::LifecycleCall {
+                access: access(1, 1), request: request(1),
+                action: LifecycleAction::SwitchSession {
+                    session_path: "/next".into(),
+                    with_session: Some(RegistrationId::new(1).expect("slot")),
+                },
+            }).await;
+            assert!(matches!(read(&mut peer).await, Frame::GenerationAdvanced { .. }));
+            let Frame::WithSessionInvoke { address, .. } = read(&mut peer).await else {
+                panic!("continuation");
+            };
+            let access = Access {
+                call: call(1), scope: ScopeId::Continuation(address.invocation), generation: generation(2),
+            };
+            send(&mut peer, Frame::MessageCall {
+                access, request: request(2),
+                message: AwaitedMessage::User {
+                    content: pi_ai::types::UserContent::Text("unsupported".into()), options: None,
+                },
+            }).await;
+            assert!(matches!(read(&mut peer).await,
+                Frame::MessageComplete { owner: key, outcome: CallbackOutcome::Error(error) }
+                if key.scope == access.scope && key.request == request(2) && error.code == "unsupported_inactive_slice"));
+            send(&mut peer, Frame::WithSessionComplete { address, outcome: CallbackOutcome::Ok }).await;
+            assert!(matches!(read(&mut peer).await, Frame::ScopeRetired { scope, .. } if scope == access.scope));
+            assert!(matches!(read(&mut peer).await, Frame::LifecycleError { owner: key, .. } if key == owner(1, 1)));
+            finish_call(&mut peer, 1, Value::Null).await;
+        }, async {
+            command_result(&endpoint, "message").await;
+        });
+    }).await.expect("drive");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn setup_error_returns_manager_before_lifecycle_error() {
     let returned = Rc::new(Cell::new(false));
     let returned_in_app = returned.clone();
@@ -310,26 +461,38 @@ async fn setup_error_returns_manager_before_lifecycle_error() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_error() {
-    let application = Application {
-        begin: Box::new(|request| {
-            Box::pin(async move {
-                match request {
-                    ApplicationRequest::Lifecycle { context, .. } => {
-                        let fresh = context.applied().await.expect("applied");
-                        let outcome = fresh
-                            .with_session(snapshot("/cwd"))
-                            .await
-                            .expect("callback returned");
-                        assert_eq!(outcome, CallbackOutcome::Error(failure()));
-                        ApplicationCompletion::Lifecycle(Err(failure()))
+    let application = MessageApplication {
+        application: Application {
+            begin: Box::new(|request| {
+                Box::pin(async move {
+                    match request {
+                        ApplicationRequest::Lifecycle { context, .. } => {
+                            let fresh = context.applied().await.expect("applied");
+                            let outcome = fresh
+                                .with_session(snapshot("/cwd"))
+                                .await
+                                .expect("callback returned");
+                            assert_eq!(outcome, CallbackOutcome::Error(failure()));
+                            ApplicationCompletion::Lifecycle(Err(failure()))
+                        }
+                        ApplicationRequest::Service { .. } => panic!("unexpected service"),
                     }
-                    ApplicationRequest::Message { context, .. } => {
-                        assert_eq!(context.access().generation, generation(2));
-                        ApplicationCompletion::Message(CallbackOutcome::Ok)
-                    }
-                    ApplicationRequest::Service { .. } => panic!("unexpected service"),
-                }
-            })
+                })
+            }),
+        },
+        message: Box::new(|context, message| {
+            assert_eq!(context.access().generation, generation(2));
+            let AwaitedMessage::User { content, options } = message else {
+                panic!("expected user message");
+            };
+            assert!(matches!(content, pi_ai::types::UserContent::Text(text) if text == "hello"));
+            let options = options.expect("message options");
+            assert_eq!(
+                options.deliver_as,
+                Some(super::super::frame::UserDelivery::FollowUp)
+            );
+            assert_eq!(options.expand_prompt_templates, Some(false));
+            Box::pin(async { CallbackOutcome::Ok })
         }),
     };
     let (Connection { endpoint, driver }, mut peer) =
@@ -344,7 +507,9 @@ async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_erro
             let Frame::WithSessionInvoke { address, .. } = read(&mut peer).await else { panic!("continuation"); };
             let continuation = Access { call: call(1), scope: ScopeId::Continuation(address.invocation), generation: generation(2) };
             send(&mut peer, Frame::MessageCall { access: continuation, request: request(2),
-                message: AwaitedMessage::User { content: pi_ai::types::UserContent::Text("hello".into()), options: None } }).await;
+                 message: AwaitedMessage::User { content: pi_ai::types::UserContent::Text("hello".into()), options: Some(super::super::frame::SendUserMessageOptions {
+                    deliver_as: Some(super::super::frame::UserDelivery::FollowUp), expand_prompt_templates: Some(false),
+                 }) } }).await;
             assert!(matches!(read(&mut peer).await, Frame::MessageComplete { owner: key, outcome: CallbackOutcome::Ok } if key.scope == continuation.scope && key.request == request(2)));
             send(&mut peer, Frame::WithSessionComplete { address, outcome: CallbackOutcome::Error(failure()) }).await;
             assert!(matches!(read(&mut peer).await, Frame::ScopeRetired { scope, reason: RetireReason::Completed } if scope == continuation.scope));
@@ -795,6 +960,7 @@ async fn retirement_rejects_queued_ordinary_work_before_wire_admission() {
                     name: "late".into(),
                     args: String::new(),
                 },
+                capability: None,
                 target: None,
                 reply,
             },
@@ -938,6 +1104,7 @@ async fn full_intent_queue_cannot_suppress_out_of_band_shutdown() {
                     name: "queued".into(),
                     args: String::new(),
                 },
+                capability: None,
                 target: None,
                 reply,
             },

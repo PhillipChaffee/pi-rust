@@ -31,6 +31,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     )]
     pub fn new(config: AgentSessionConfig<S>) -> Arc<Self> {
         let AgentSessionConfig {
+            lifecycle,
             agent,
             session_manager,
             resource_loader,
@@ -61,9 +62,14 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             ModelRegistry::new(model_runtime.clone()),
             ExtensionRuntime::new(),
         );
+        let manager_snapshot = session_manager.clone();
         let session = Arc::new(Self {
             agent,
-            session_manager: Arc::new(Mutex::new(session_manager)),
+            session_manager: Arc::new(crate::session_manager::SessionManagerCell::new(
+                session_manager,
+                lifecycle.terminal(),
+            )),
+            lifecycle,
             settings_manager,
             resource_loader,
             cwd,
@@ -118,6 +124,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             last_assistant_message: Mutex::new(None),
         });
         *lock(&session.self_ref) = Arc::downgrade(&session);
+        session.lifecycle.register_session(&session);
 
         let weak = Arc::downgrade(&session);
         let unsubscribe = session.agent.subscribe(Arc::new(
@@ -150,7 +157,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                             .collect()
                     }
                 });
-        session.build_runtime(Some(initial_active_tool_names), true);
+        session.build_runtime(Some(initial_active_tool_names), true, manager_snapshot);
         session
     }
 }

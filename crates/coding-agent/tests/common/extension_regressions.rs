@@ -330,9 +330,12 @@ pub fn command_actions(
         || -> pi_ai::types::BoxedFuture<'static, Result<(), String>> { Box::pin(async { Ok(()) }) },
     );
     let proceed = Arc::new(
-        |_options: pi_coding_agent::extensions::runner::NewSessionOptions| -> pi_ai::types::BoxedFuture<
+        |_options: pi_coding_agent::extensions::lifecycle::NewSessionInvocation| -> pi_ai::types::BoxedFuture<
             'static,
-            Result<SessionReplaceOutcome, String>,
+            Result<
+                SessionReplaceOutcome,
+                pi_coding_agent::core::agent_session_runtime::AgentSessionRuntimeError,
+            >,
         > { Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) }) },
     );
     let fork = Arc::new(
@@ -394,6 +397,7 @@ pub async fn sdk_session(
     .await;
     let settings_manager =
         SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
+    let lifecycle = pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new();
     let mut loader = DefaultResourceLoader::new(
         DefaultResourceLoaderOptions {
             cwd: root.to_owned(),
@@ -406,9 +410,11 @@ pub async fn sdk_session(
             ..DefaultResourceLoaderOptions::default()
         },
         settings_manager,
+        lifecycle.clone(),
     );
     loader.reload(None).await;
     let result = create_agent_session::<InMemorySettingsStorage>(CreateAgentSessionOptions {
+        lifecycle,
         cwd: Some(root.to_owned()),
         agent_dir: Some(agent_dir),
         model_runtime: Some(registry.runtime().clone()),

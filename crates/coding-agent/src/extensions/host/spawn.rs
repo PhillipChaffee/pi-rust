@@ -251,6 +251,13 @@ impl ExtensionProcess {
 /// no protocol version, records a different version, or its per-file sha256
 /// map no longer matches the tree.
 fn verify_install_receipt(extension_path: &Path) -> Result<(), SpawnError> {
+    verify_install_receipt_for(extension_path, EXTENSION_PROTOCOL_VERSION)
+}
+
+fn verify_install_receipt_for(
+    extension_path: &Path,
+    expected_version: u64,
+) -> Result<(), SpawnError> {
     let Some(root) = install_root(extension_path) else {
         return Ok(());
     };
@@ -280,9 +287,9 @@ fn verify_install_receipt(extension_path: &Path) -> Result<(), SpawnError> {
             receipt_path.display()
         ))
     })?;
-    if recorded != EXTENSION_PROTOCOL_VERSION {
+    if recorded != expected_version {
         return Err(SpawnError::new(format!(
-            "the install receipt records extension protocol version {recorded}, the host speaks {EXTENSION_PROTOCOL_VERSION}"
+            "the install receipt records extension protocol version {recorded}, the host speaks {expected_version}"
         )));
     }
     let actual = hash_package_files(&root);
@@ -325,6 +332,7 @@ fn install_root(extension_path: &Path) -> Option<PathBuf> {
 
 /// The loader-owned session cache, one live child per resolved path.
 pub struct ExtensionLoader {
+    backend: NativeExtensionBackend,
     context: SharedContext,
     listener: Arc<Mutex<Option<ErrorListener>>>,
     cache: Mutex<Cache>,
@@ -340,7 +348,59 @@ struct Cache {
 
 struct CachedSession {
     path: String,
-    process: ExtensionProcess,
+    process: CachedProcess,
+}
+
+/// Backend selection is explicit; the production default remains v1.
+#[derive(Clone, Debug, Default)]
+pub enum NativeExtensionBackend {
+    /// Existing production host and receipt version.
+    #[default]
+    V1,
+    /// Inactive lifecycle host, owned before initial resource loading.
+    InactiveV2(super::v2::NativeHostClient),
+}
+
+enum CachedProcess {
+    V1(Box<ExtensionProcess>),
+    V2 {
+        endpoint: super::v2::transport::Endpoint,
+        extension: Arc<Extension>,
+    },
+}
+
+struct PendingNative(Option<super::v2::transport::Endpoint>);
+
+impl Drop for PendingNative {
+    fn drop(&mut self) {
+        if let Some(endpoint) = &self.0 {
+            endpoint.shutdown();
+        }
+    }
+}
+
+impl CachedProcess {
+    fn extension(&self) -> Arc<Extension> {
+        match self {
+            Self::V1(process) => process.extension(),
+            Self::V2 { extension, .. } => extension.clone(),
+        }
+    }
+
+    fn take_providers(&mut self) -> Vec<PendingProviderRegistration> {
+        match self {
+            Self::V1(process) => process.take_providers(),
+            Self::V2 { .. } => Vec::new(),
+        }
+    }
+}
+
+impl Drop for CachedProcess {
+    fn drop(&mut self) {
+        if let Self::V2 { endpoint, .. } = self {
+            endpoint.retire();
+        }
+    }
 }
 
 impl fmt::Debug for ExtensionLoader {
@@ -360,10 +420,27 @@ impl Default for ExtensionLoader {
 }
 
 impl ExtensionLoader {
+    pub(crate) fn belongs_to(
+        &self,
+        lifecycle: &crate::core::runtime_terminal::RuntimeLifecycle,
+    ) -> bool {
+        match &self.backend {
+            NativeExtensionBackend::V1 => true,
+            NativeExtensionBackend::InactiveV2(client) => client.belongs_to(lifecycle),
+        }
+    }
+
     /// The empty cache with no bound context and no error listener.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_backend(NativeExtensionBackend::V1)
+    }
+
+    /// Installed children must carry receipts matching the selected backend's wire version.
+    #[must_use]
+    pub fn with_backend(backend: NativeExtensionBackend) -> Self {
         Self {
+            backend,
             context: SharedContext::default(),
             listener: Arc::new(Mutex::new(None)),
             cache: Mutex::new(Cache::default()),
@@ -395,7 +472,7 @@ impl ExtensionLoader {
             })
             .collect();
 
-        let retired = {
+        self.retire({
             let mut cache = lock(&self.cache);
             if cache.cwd.as_deref() == Some(resolved_cwd.as_str()) {
                 Vec::new()
@@ -403,8 +480,8 @@ impl ExtensionLoader {
                 cache.cwd = Some(resolved_cwd.clone());
                 cache.sessions.drain().map(|(_, session)| session).collect()
             }
-        };
-        self.retire(retired).await;
+        })
+        .await;
 
         let mut failures: HashMap<String, String> = HashMap::new();
         for (path, resolved) in &entries {
@@ -463,12 +540,12 @@ impl ExtensionLoader {
     /// Shut down every cached session and drop the cached cwd, the reload
     /// boundary.
     pub async fn invalidate(&self) {
-        let retired = {
+        self.retire({
             let mut cache = lock(&self.cache);
             cache.cwd = None;
-            cache.sessions.drain().map(|(_, session)| session).collect()
-        };
-        self.retire(retired).await;
+            std::mem::take(&mut cache.sessions).into_values().collect()
+        })
+        .await;
     }
 
     /// Shut down the sessions whose paths left the final set.
@@ -478,7 +555,7 @@ impl ExtensionLoader {
             .iter()
             .map(|path| resolve_extension_load_path(path, &resolved_cwd))
             .collect();
-        let retired = {
+        self.retire({
             let mut cache = lock(&self.cache);
             if cache.cwd.as_deref() == Some(resolved_cwd.as_str()) {
                 cache
@@ -489,8 +566,8 @@ impl ExtensionLoader {
             } else {
                 Vec::new()
             }
-        };
-        self.retire(retired).await;
+        })
+        .await;
     }
 
     /// Bind the running session's context and dispatch-error listener; the
@@ -517,7 +594,44 @@ impl ExtensionLoader {
         path: &str,
         resolved: &str,
         cwd: &str,
-    ) -> Result<ExtensionProcess, SpawnError> {
+    ) -> Result<CachedProcess, SpawnError> {
+        if let NativeExtensionBackend::InactiveV2(client) = &self.backend {
+            verify_install_receipt_for(Path::new(resolved), super::v2::PROTOCOL_VERSION)?;
+            let (endpoint, connection) = client
+                .attach(resolved, cwd)
+                .await
+                .map_err(SpawnError::new)?;
+            let mut guard = PendingNative(Some(endpoint.clone()));
+            let declarations = match timeout(self.handshake_timeout, endpoint.declarations()).await
+            {
+                Ok(Ok(declarations)) => declarations,
+                result => {
+                    endpoint.shutdown();
+                    return Err(SpawnError::new(format!(
+                        "native handshake failed: {result:?}"
+                    )));
+                }
+            };
+            let extension = match super::v2::transport::binding::bind(
+                path,
+                resolved,
+                &endpoint,
+                &connection,
+                declarations,
+                &self.relay(),
+            ) {
+                Ok(extension) => extension,
+                Err(error) => {
+                    endpoint.shutdown();
+                    return Err(SpawnError::new(error));
+                }
+            };
+            guard.0.take();
+            return Ok(CachedProcess::V2 {
+                endpoint,
+                extension,
+            });
+        }
         let mut options = SpawnOptions::new(
             cwd.to_string(),
             HostConnectOptions {
@@ -536,12 +650,18 @@ impl ExtensionLoader {
         );
         options.handshake_timeout = self.handshake_timeout;
         options.shutdown_grace = self.shutdown_grace;
-        ExtensionProcess::spawn(options).await
+        ExtensionProcess::spawn(options)
+            .await
+            .map(Box::new)
+            .map(CachedProcess::V1)
     }
 
     async fn retire(&self, sessions: Vec<CachedSession>) {
         futures_util::future::join_all(sessions.into_iter().map(|mut cached| async move {
-            cached.process.shutdown().await;
+            match &mut cached.process {
+                CachedProcess::V1(process) => process.shutdown().await,
+                CachedProcess::V2 { endpoint, .. } => endpoint.retire(),
+            }
         }))
         .await;
     }

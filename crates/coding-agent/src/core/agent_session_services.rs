@@ -67,6 +67,8 @@ pub enum AgentSessionRuntimeDiagnosticKind {
 /// The service-creation inputs, upstream's
 /// `CreateAgentSessionServicesOptions`.
 pub struct CreateAgentSessionServicesOptions<S: SettingsStorageKind> {
+    /// Shared ownership notification and cleanup state.
+    pub lifecycle: super::runtime_terminal::RuntimeLifecycle,
     /// The effective cwd.
     pub cwd: String,
     /// The global config directory. Default: `~/.pi/agent`.
@@ -93,6 +95,7 @@ pub struct CreateAgentSessionServicesOptions<S: SettingsStorageKind> {
 impl<S: SettingsStorageKind> Default for CreateAgentSessionServicesOptions<S> {
     fn default() -> Self {
         Self {
+            lifecycle: super::runtime_terminal::RuntimeLifecycle::new(),
             cwd: String::new(),
             agent_dir: None,
             settings_manager: None,
@@ -151,6 +154,8 @@ impl<S: SettingsStorageKind> std::fmt::Debug for CreateAgentSessionFromServicesO
 
 /// The cwd-bound runtime services, upstream's `AgentSessionServices`.
 pub struct AgentSessionServices<S: SettingsStorageKind> {
+    /// Shared by initial and replacement sessions.
+    pub lifecycle: super::runtime_terminal::RuntimeLifecycle,
     /// The effective cwd.
     pub cwd: String,
     /// The effective agent dir.
@@ -168,6 +173,7 @@ pub struct AgentSessionServices<S: SettingsStorageKind> {
 impl<S: SettingsStorageKind> Clone for AgentSessionServices<S> {
     fn clone(&self) -> Self {
         Self {
+            lifecycle: self.lifecycle.clone(),
             cwd: self.cwd.clone(),
             agent_dir: self.agent_dir.clone(),
             model_runtime: self.model_runtime.clone(),
@@ -261,6 +267,7 @@ fn apply_extension_flag_values<S: SettingsStorageKind>(
 pub async fn create_agent_session_services<S: SettingsStorageKind>(
     options: CreateAgentSessionServicesOptions<S>,
 ) -> Result<AgentSessionServices<S>, String> {
+    options.lifecycle.ensure_started()?;
     let cwd = resolve_path(&options.cwd, &process_cwd(), &home_dir());
     let agent_dir = options.agent_dir.as_ref().map_or_else(
         || get_agent_dir().display().to_string(),
@@ -291,7 +298,8 @@ pub async fn create_agent_session_services<S: SettingsStorageKind>(
             });
     loader_options.cwd.clone_from(&cwd);
     loader_options.agent_dir.clone_from(&agent_dir);
-    let mut resource_loader = DefaultResourceLoader::new(loader_options, settings_manager);
+    let mut resource_loader =
+        DefaultResourceLoader::new(loader_options, settings_manager, options.lifecycle.clone());
     resource_loader
         .reload(options.resource_loader_reload_options)
         .await;
@@ -331,6 +339,7 @@ pub async fn create_agent_session_services<S: SettingsStorageKind>(
     ));
 
     Ok(AgentSessionServices {
+        lifecycle: options.lifecycle,
         cwd,
         agent_dir,
         model_runtime,
@@ -349,6 +358,7 @@ pub async fn create_agent_session_from_services<S: SettingsStorageKind>(
     options: CreateAgentSessionFromServicesOptions<S>,
 ) -> Result<CreateAgentSessionResult<S>, CreateAgentSessionError> {
     let AgentSessionServices {
+        lifecycle,
         cwd,
         agent_dir,
         model_runtime,
@@ -356,6 +366,7 @@ pub async fn create_agent_session_from_services<S: SettingsStorageKind>(
         ..
     } = options.services;
     create_agent_session(CreateAgentSessionOptions {
+        lifecycle,
         cwd: Some(cwd),
         agent_dir: Some(agent_dir),
         model_runtime: Some(model_runtime),

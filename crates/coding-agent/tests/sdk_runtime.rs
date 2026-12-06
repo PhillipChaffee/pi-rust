@@ -226,6 +226,7 @@ async fn harness_with(build: impl FnOnce(&str) -> SessionManager) -> Harness {
     let runtime = create_agent_session_runtime(
         factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
             cwd: cwd.clone(),
             agent_dir: agent_dir.clone(),
             session_manager: build(&cwd),
@@ -274,14 +275,17 @@ fn persisted_manager(cwd: &str) -> SessionManager {
 #[tokio::test]
 async fn new_session_replaces_the_session_and_emits_events() {
     let mut harness = persisted_harness().await;
-    let original = harness.runtime.session().session_id();
+    let original = harness.runtime.session().session_id().expect("manager");
     let outcome = harness
         .runtime
         .new_session(NewSessionRequest::default())
         .await
         .expect("new session");
     assert!(!outcome.cancelled);
-    assert_ne!(original, harness.runtime.session().session_id());
+    assert_ne!(
+        original,
+        harness.runtime.session().session_id().expect("manager")
+    );
     harness
         .runtime
         .session()
@@ -297,13 +301,14 @@ async fn new_session_replaces_the_session_and_emits_events() {
         ]
     );
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
 async fn new_session_honors_before_switch_cancellation() {
     let mut harness = persisted_harness().await;
-    let original = harness.runtime.session().session_id();
-    let original_file = harness.runtime.session().session_file();
+    let original = harness.runtime.session().session_id().expect("manager");
+    let original_file = harness.runtime.session().session_file().expect("manager");
     harness.cancels.switch.store(true, Ordering::SeqCst);
     harness
         .detail
@@ -316,8 +321,14 @@ async fn new_session_honors_before_switch_cancellation() {
         .await
         .expect("new session");
     assert!(outcome.cancelled);
-    assert_eq!(original, harness.runtime.session().session_id());
-    assert_eq!(harness.runtime.session().session_file(), original_file);
+    assert_eq!(
+        original,
+        harness.runtime.session().session_id().expect("manager")
+    );
+    assert_eq!(
+        harness.runtime.session().session_file().expect("manager"),
+        original_file
+    );
     assert_eq!(entries_log(&harness.log), vec!["before_switch".to_owned()]);
     assert_eq!(
         harness
@@ -341,6 +352,7 @@ async fn new_session_runs_setup_before_loading_messages() {
             Box::pin(async move {
                 manager
                     .with_manager(|manager| manager.append_session_info("renamed"))
+                    .map_err(|error| error.to_string())?
                     .map_err(|error| error.to_string())?;
                 Ok(())
             })
@@ -356,40 +368,35 @@ async fn new_session_runs_setup_before_loading_messages() {
         .expect("new session");
     assert!(!outcome.cancelled);
     assert_eq!(
-        harness.runtime.session().session_name().as_deref(),
+        harness
+            .runtime
+            .session()
+            .session_name()
+            .expect("manager")
+            .as_deref(),
         Some("renamed")
     );
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
 async fn setup_failure_preserves_persisted_mutations_without_start_or_message_rebuild() {
     let mut harness = persisted_harness().await;
     let original = Arc::clone(harness.runtime.session());
-    let parent = original.session_file().expect("parent file");
+    let parent = original
+        .session_file()
+        .expect("manager")
+        .expect("parent file");
     let error = harness
         .runtime
         .new_session(NewSessionRequest {
             parent_session: Some(parent.clone()),
             setup: Some(Box::new(|manager| {
                 Box::pin(async move {
-                    manager.with_manager(|manager| {
-                        manager.append_session_info("partial").expect("name");
-                        manager
-                            .append_custom_entry(
-                                "partial-entry",
-                                Some(serde_json::json!({"kept": true})),
-                            )
-                            .expect("entry");
-                        manager
-                            .append_message(common::sdk_fixture::user_message("partial user"))
-                            .expect("user message");
-                        manager
-                            .append_message(common::sdk_fixture::assistant_message(
-                                "partial assistant",
-                            ))
-                            .expect("flush session");
-                    });
+                    manager
+                        .with_manager(persist_partial_setup)
+                        .map_err(|error| error.to_string())?;
                     Err("setup failed after writes".to_owned())
                 })
             })),
@@ -398,20 +405,57 @@ async fn setup_failure_preserves_persisted_mutations_without_start_or_message_re
         .await
         .expect_err("setup error");
     assert!(error.to_string().contains("setup failed after writes"));
-    let replacement = harness.runtime.session();
     assert!(original.is_disposed());
-    assert!(!replacement.is_disposed());
-    assert!(!Arc::ptr_eq(&original, replacement));
-    assert!(replacement.agent().state().messages.is_empty());
-    assert_eq!(replacement.session_name().as_deref(), Some("partial"));
-    assert_eq!(replacement.session_stats().total_messages, 2);
+    assert!(!harness.runtime.session().is_disposed());
+    assert!(!Arc::ptr_eq(&original, harness.runtime.session()));
+    assert!(
+        harness
+            .runtime
+            .session()
+            .agent()
+            .state()
+            .messages
+            .is_empty()
+    );
     assert_eq!(
-        replacement.session_header().expect("header").parent_session,
+        harness
+            .runtime
+            .session()
+            .session_name()
+            .expect("manager")
+            .as_deref(),
+        Some("partial")
+    );
+    assert_eq!(
+        harness
+            .runtime
+            .session()
+            .session_stats()
+            .expect("manager")
+            .total_messages,
+        2
+    );
+    assert_eq!(
+        harness
+            .runtime
+            .session()
+            .session_header()
+            .expect("manager")
+            .expect("header")
+            .parent_session,
         Some(parent)
     );
-    let file = replacement.session_file().expect("persisted replacement");
+    let file = harness
+        .runtime
+        .session()
+        .session_file()
+        .expect("manager")
+        .expect("persisted replacement");
     let reopened = SessionManager::open(&file, None, None).expect("reopen partial session");
-    assert_eq!(reopened.session_id(), replacement.session_id());
+    assert_eq!(
+        reopened.session_id(),
+        harness.runtime.session().session_id().expect("manager")
+    );
     assert_eq!(reopened.get_session_name().as_deref(), Some("partial"));
     assert_eq!(reopened.build_session_context().messages.len(), 2);
     assert!(
@@ -420,11 +464,27 @@ async fn setup_failure_preserves_persisted_mutations_without_start_or_message_re
             .contains("partial-entry")
     );
     assert_eq!(entries_log(&harness.log), vec!["before_switch", "shutdown"]);
-    replacement
+    harness
+        .runtime
+        .session()
         .prompt("continue".to_owned(), None)
         .await
         .expect("usable after setup failure");
     harness.runtime.dispose().await;
+    drop(original);
+}
+
+fn persist_partial_setup(manager: &mut SessionManager) {
+    manager.append_session_info("partial").expect("name");
+    manager
+        .append_custom_entry("partial-entry", Some(serde_json::json!({"kept": true})))
+        .expect("entry");
+    manager
+        .append_message(common::sdk_fixture::user_message("partial user"))
+        .expect("user message");
+    manager
+        .append_message(common::sdk_fixture::assistant_message("partial assistant"))
+        .expect("flush session");
 }
 
 #[tokio::test]
@@ -472,6 +532,7 @@ async fn fork_before_returns_the_user_text_and_at_does_not() {
         .expect("fork");
     assert_eq!(outcome.selected_text, None);
     second.runtime.dispose().await;
+    drop(second);
 }
 
 #[tokio::test]
@@ -491,6 +552,7 @@ async fn fork_rejects_an_invalid_entry_and_cancellation() {
         .expect("cancelled");
     assert!(outcome.cancelled);
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -517,7 +579,10 @@ async fn switch_session_reopens_the_target() {
         .await
         .expect("switch");
     assert!(!outcome.cancelled);
-    assert_eq!(harness.runtime.session().session_id(), target_id);
+    assert_eq!(
+        harness.runtime.session().session_id().expect("manager"),
+        target_id
+    );
     harness
         .runtime
         .session()
@@ -566,6 +631,7 @@ async fn import_copies_the_file_and_reports_missing_sources() {
         .runtime
         .session()
         .session_file()
+        .expect("manager")
         .expect("imported file");
     assert!(imported.ends_with(&format!(
         "/{}",
@@ -587,7 +653,7 @@ async fn replacement_callbacks_run_in_order() {
     let log = Arc::clone(&harness.log);
     harness
         .runtime
-        .set_rebind_session(Some(Arc::new(move |_session| {
+        .set_rebind_session(Some(Arc::new(move |_session, _route| {
             let log = Arc::clone(&log);
             Box::pin(async move {
                 log.lock()
@@ -653,7 +719,7 @@ async fn persisted_fork_at_an_entry_creates_a_branched_session() {
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
         .expect("entry id");
-    let original_file = harness.runtime.session().session_file();
+    let original_file = harness.runtime.session().session_file().expect("manager");
     let outcome = harness
         .runtime
         .fork(
@@ -666,10 +732,11 @@ async fn persisted_fork_at_an_entry_creates_a_branched_session() {
         .await
         .expect("fork");
     assert!(!outcome.cancelled);
-    let forked_file = harness.runtime.session().session_file();
+    let forked_file = harness.runtime.session().session_file().expect("manager");
     assert!(forked_file.is_some());
     assert_ne!(forked_file, original_file);
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -708,6 +775,7 @@ async fn persisted_fork_reports_an_unflushed_session() {
         "{error}"
     );
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -743,9 +811,11 @@ async fn import_renames_a_colliding_destination() {
         .runtime
         .session()
         .session_file()
+        .expect("manager")
         .expect("imported file");
     assert!(imported.ends_with("dup-1.jsonl"), "{imported}");
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -808,7 +878,7 @@ async fn persisted_fork_before_a_root_message_starts_a_new_session() {
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
         .expect("entry id");
-    let original_file = harness.runtime.session().session_file();
+    let original_file = harness.runtime.session().session_file().expect("manager");
     let outcome = harness
         .runtime
         .fork(
@@ -822,9 +892,20 @@ async fn persisted_fork_before_a_root_message_starts_a_new_session() {
         .expect("fork");
     assert!(!outcome.cancelled);
     assert_eq!(outcome.selected_text.as_deref(), Some("hello"));
-    assert!(harness.runtime.session().session_file().is_some());
-    assert_ne!(harness.runtime.session().session_file(), original_file);
+    assert!(
+        harness
+            .runtime
+            .session()
+            .session_file()
+            .expect("manager")
+            .is_some()
+    );
+    assert_ne!(
+        harness.runtime.session().session_file().expect("manager"),
+        original_file
+    );
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -853,6 +934,7 @@ async fn switch_reports_a_missing_stored_cwd() {
     ));
     assert!(error.to_string().contains("does not exist"));
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -862,6 +944,7 @@ async fn new_session_carries_the_parent_session() {
         .runtime
         .session()
         .session_file()
+        .expect("manager")
         .expect("parent file");
     let outcome = harness
         .runtime
@@ -874,6 +957,7 @@ async fn new_session_carries_the_parent_session() {
         .expect("new session");
     assert!(!outcome.cancelled);
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -896,6 +980,7 @@ async fn fork_rejects_a_non_user_entry_before_position() {
         .expect_err("assistant entry");
     assert!(error.to_string().contains("Invalid entry ID for forking"));
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 fn detail_log(harness: &Harness) -> Vec<Recorded> {
@@ -936,6 +1021,7 @@ async fn emits_the_runtime_lifecycle_events_for_new_and_resume() {
         .runtime
         .session()
         .session_file()
+        .expect("manager")
         .expect("session file");
 
     let outcome = harness
@@ -954,6 +1040,7 @@ async fn emits_the_runtime_lifecycle_events_for_new_and_resume() {
         .runtime
         .session()
         .session_file()
+        .expect("manager")
         .expect("second session file");
     assert_eq!(
         detail_log(&harness),
@@ -1010,6 +1097,7 @@ async fn emits_the_runtime_lifecycle_events_for_new_and_resume() {
         ]
     );
     harness.runtime.dispose().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1041,7 +1129,8 @@ async fn runs_before_session_invalidate_after_shutdown_and_before_rebind() {
     harness.runtime.set_rebind_session(Some(Arc::new(
         move |_session: &Arc<
             pi_coding_agent::core::agent_session::AgentSession<InMemorySettingsStorage>,
-        >| {
+        >,
+              _route| {
             let rebind_phases = Arc::clone(&rebind_phases);
             Box::pin(async move {
                 rebind_phases
@@ -1080,6 +1169,8 @@ async fn runs_before_session_invalidate_after_shutdown_and_before_rebind() {
     harness.runtime.set_before_session_invalidate(None);
     harness.runtime.set_rebind_session(None);
     harness.runtime.dispose().await;
+    drop(old_session);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1095,10 +1186,11 @@ async fn emits_session_before_fork_and_honors_cancellation() {
         .runtime
         .session()
         .user_messages_for_forking()
+        .expect("manager")
         .first()
         .map(|(id, _)| id.clone())
         .expect("user message");
-    let previous_file = harness.runtime.session().session_file();
+    let previous_file = harness.runtime.session().session_file().expect("manager");
     clear_detail(&harness);
 
     let outcome = harness
@@ -1129,7 +1221,7 @@ async fn emits_session_before_fork_and_honors_cancellation() {
             },
             Recorded::Shutdown {
                 reason: SessionShutdownReason::Fork,
-                target: harness.runtime.session().session_file(),
+                target: harness.runtime.session().session_file().expect("manager"),
             },
             Recorded::Start {
                 reason: SessionStartReason::Fork,
@@ -1181,4 +1273,5 @@ async fn emits_session_before_fork_and_honors_cancellation() {
         }]
     );
     harness.runtime.dispose().await;
+    drop(harness);
 }

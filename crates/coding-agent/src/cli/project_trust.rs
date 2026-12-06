@@ -369,21 +369,20 @@ impl ExtensionTrustGate for LoadedExtensionTrustGate {
             let Ok(session_manager) = SessionManager::in_memory(Some(&self.cwd), None, None) else {
                 return (None, Vec::new());
             };
-            let context = HandlerContext::new(
-                self.cwd.clone(),
-                self.mode,
-                self.ui.clone(),
-                session_manager,
-                ModelRegistry::new(model_runtime),
-                Arc::new(|| Ok(())),
-                Arc::new(ContextActions::default()),
-            );
             let outcome = emit_project_trust_event(
                 &self.extensions,
                 ExtensionEvent::ProjectTrust {
                     cwd: event.cwd.clone(),
                 },
-                context,
+                HandlerContext::new(
+                    self.cwd.clone(),
+                    self.mode,
+                    self.ui.clone(),
+                    session_manager,
+                    ModelRegistry::new(model_runtime),
+                    Arc::new(|| Ok(())),
+                    Arc::new(ContextActions::default()),
+                ),
             )
             .await;
             let mapped_result = outcome.result.and_then(|result| match result.trusted {

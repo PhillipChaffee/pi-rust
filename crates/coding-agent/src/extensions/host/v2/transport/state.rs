@@ -6,6 +6,7 @@ use super::{
 };
 
 pub(super) struct PendingCall {
+    pub(super) capability: Option<super::ScopeCapability>,
     pub(super) chain: CallId,
     pub(super) terminal: Reply<(Value, CallbackOutcome)>,
     pub(super) updates: mpsc::Sender<Charged<Value>>,
@@ -23,6 +24,7 @@ pub(super) struct PendingRequest {
     pub(super) access: Access,
     pub(super) kind: RequestKind,
     pub(super) setup: Option<RegistrationId>,
+    #[cfg(test)]
     pub(super) continuation: Option<RegistrationId>,
     pub(super) generation: Option<Generation>,
     pub(super) abort: AbortHandle,
@@ -30,6 +32,7 @@ pub(super) struct PendingRequest {
 
 pub(super) enum CallbackReply {
     Setup(Reply<(ManagerTransfer, CallbackOutcome)>),
+    #[cfg(test)]
     Continuation(Reply<CallbackOutcome>),
 }
 
@@ -115,6 +118,7 @@ impl State {
                 CallbackReply::Setup(reply) => {
                     let _ = reply.send(Err(TransportError::OwnershipInterrupted));
                 }
+                #[cfg(test)]
                 CallbackReply::Continuation(reply) => {
                     let _ = reply.send(Err(TransportError::OwnershipInterrupted));
                 }
@@ -165,6 +169,7 @@ impl Driver<'_> {
             Intent::Dispatch {
                 operation,
                 target,
+                capability,
                 reply,
             } => {
                 let mode = self.control.admission.load(Ordering::SeqCst);
@@ -208,21 +213,28 @@ impl Driver<'_> {
                 let (terminal, terminal_rx) = oneshot::channel();
                 let (updates, updates_rx) = mpsc::channel(self.state.policy.updates);
                 let cancelled = Arc::new(AtomicBool::new(false));
-                self.send(Frame::Dispatch {
+                let frame = Frame::Dispatch {
                     call,
                     generation: self.state.generation,
                     operation,
-                })?;
+                };
+                let bytes = self.writer.prepare(&frame, self.state.policy.frame_bytes)?;
+                self.state
+                    .validator
+                    .accept(Direction::HostToChild, &frame)?;
+                self.state.quota()?;
                 self.state.calls_issued = call.get();
                 self.state.calls.insert(
                     call,
                     PendingCall {
+                        capability,
                         chain,
                         terminal,
                         updates,
                         cancelled: cancelled.clone(),
                     },
                 );
+                self.writer.enqueue(bytes);
                 let ticket = DispatchTicket {
                     terminal: terminal_rx,
                     updates: updates_rx,
@@ -295,6 +307,7 @@ impl Driver<'_> {
                     },
                 );
             }
+            #[cfg(test)]
             Intent::Continuation {
                 owner,
                 generation,

@@ -205,6 +205,7 @@ async fn replaces_the_renderer_and_restores_the_previous_screen_for_resume_hint_
 
     assert_eq!(harness.frame.tui().mode(), TuiMode::Fullscreen);
     assert_eq!((terminal.start_count(), terminal.stop_count()), (2, 2));
+    drop(harness);
 }
 
 /// A focusable component that records the input it receives.
@@ -300,6 +301,7 @@ async fn copies_an_active_fullscreen_selection_when_copy_on_select_is_disabled()
     assert_eq!(clipboard.copied(), vec!["alpha\nbeta".to_owned()]);
     assert!(harness.terminal.writes().contains("Copied!"));
     assert!(!harness.chat_text().contains("Copied last agent message"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -331,6 +333,7 @@ async fn copies_the_last_assistant_message_with_an_active_fullscreen_selection_w
     assert_eq!(copied, vec!["assistant response".to_owned()]);
     assert!(harness.terminal.writes().contains("Copied!"));
     assert!(!harness.chat_text().contains("Copied last agent message"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -349,6 +352,7 @@ async fn flashes_copied_for_the_copy_shortcut_in_fullscreen_mode() {
     assert_eq!(clipboard.copied(), vec!["assistant response".to_owned()]);
     assert!(harness.terminal.writes().contains("Copied!"));
     assert!(!harness.chat_text().contains("Copied last agent message"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -368,6 +372,7 @@ async fn keeps_the_status_line_confirmation_for_the_copy_shortcut_in_regular_mod
             .chat_text()
             .contains("Copied last agent message to clipboard")
     );
+    drop(harness);
 }
 
 fn indicator(

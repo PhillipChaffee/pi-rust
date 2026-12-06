@@ -110,6 +110,7 @@ async fn triggers_manual_compaction_via_compact() {
         message_roles(&session).first().map(String::as_str),
         Some("compactionSummary")
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -150,6 +151,7 @@ async fn maintains_valid_session_state_after_compaction() {
     let roles = message_roles(&session);
     assert!(!roles.is_empty());
     assert!(roles.iter().any(|role| role == "assistant"));
+    drop(session);
 }
 
 #[tokio::test]
@@ -174,6 +176,7 @@ async fn persists_compaction_to_the_session_file() {
     session.compact(None).await.expect("compact");
 
     assert_eq!(compaction_entry_count(&session, root), 1);
+    drop(session);
 }
 
 #[tokio::test]
@@ -198,6 +201,7 @@ async fn works_with_no_session_mode() {
     let result = session.compact(None).await.expect("compact");
     assert!(!result.summary.is_empty());
     assert_eq!(compaction_entry_count(&session, root), 1);
+    drop(session);
 }
 
 #[tokio::test]
@@ -248,4 +252,6 @@ async fn emits_compaction_events_during_manual_compaction() {
     assert_eq!(compaction_events[0], "start:Manual");
     assert_eq!(compaction_events[1], "end:false:false");
     assert!(events.iter().any(|event| event == "message_end"));
+    drop(events);
+    drop(session);
 }

@@ -11,6 +11,7 @@ pub mod exec;
 pub mod experimental;
 pub mod keybindings;
 pub mod output_guard;
+pub mod runtime_terminal;
 pub mod sdk;
 pub mod slash_commands;
 pub mod timings;

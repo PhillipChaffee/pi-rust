@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pi_ai::types::UserContent;
+use pi_coding_agent::core::agent_session::AgentSession;
 use pi_coding_agent::core::agent_session_runtime::{
     AgentSessionRuntime, CreateAgentSessionRuntimeOptions, NewSessionRequest,
     create_agent_session_runtime,
@@ -24,6 +25,7 @@ use pi_coding_agent::core::agent_session_runtime::{
 use pi_coding_agent::core::output_guard::{
     RawStdoutWriter, set_raw_writer_for_test, take_over_stdout,
 };
+use pi_coding_agent::core::runtime_terminal::RuntimeLifecycle;
 use pi_coding_agent::core::sdk::CreateAgentSessionError;
 use pi_coding_agent::extensions::api::{ExtensionApi, InlineExtension};
 use pi_coding_agent::extensions::reasons::CustomMessagePayload;
@@ -110,6 +112,7 @@ async fn build_runtime(
     create_agent_session_runtime(
         factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: RuntimeLifecycle::default(),
             cwd: fixture.cwd.clone(),
             agent_dir: fixture.agent_dir.clone(),
             session_manager,
@@ -198,6 +201,7 @@ fn build_nested_new_session_options(
             Box::pin(async move {
                 manager
                     .with_manager(|manager| manager.append_session_info("setup-persisted"))
+                    .map_err(|err| err.to_string())?
                     .map_err(|err| err.to_string())?;
                 Ok(())
             })
@@ -313,21 +317,24 @@ async fn print_mode_exercises_all_six_actions_setup_persistence_nested_continuat
 
     let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let extensions = lifecycle_exercise_extension(Arc::clone(&log), other_path);
-    let runtime = build_runtime(&fixture, true, extensions).await;
-    let captured = CapturedStdout::new();
-    let code = Box::pin(run_print_mode(
-        runtime,
-        PrintModeOptions {
-            mode: PrintModeKind::Json,
-            messages: vec![
-                "/exercise".to_owned(),
-                "/replace".to_owned(),
-                "after-switch".to_owned(),
-            ],
-            ..PrintModeOptions::default()
-        },
-    ))
-    .await;
+    let captured;
+    let code = {
+        let runtime = build_runtime(&fixture, true, extensions).await;
+        captured = CapturedStdout::new();
+        Box::pin(run_print_mode(
+            runtime,
+            PrintModeOptions {
+                mode: PrintModeKind::Json,
+                messages: vec![
+                    "/exercise".to_owned(),
+                    "/replace".to_owned(),
+                    "after-switch".to_owned(),
+                ],
+                ..PrintModeOptions::default()
+            },
+        ))
+        .await
+    };
 
     assert_eq!(code, 0);
     let recorded = log.lock().unwrap().clone();
@@ -352,11 +359,13 @@ async fn print_mode_exercises_all_six_actions_setup_persistence_nested_continuat
 }
 
 #[tokio::test]
-async fn setup_failure_keeps_replacement_ready_while_factory_failure_closes_runtime() {
+async fn setup_failure_keeps_replacement_ready() {
     let fixture = Fixture::new();
 
     let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
-    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let handle =
+        SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
+            .expect("command owner");
     let err = handle
         .new_session(NewSessionOptions {
             parent_session: None,
@@ -387,7 +396,12 @@ async fn setup_failure_keeps_replacement_ready_while_factory_failure_closes_runt
         .await
         .expect("prompt after setup failure");
     handle.dispose().await;
+    drop(handle);
+}
 
+#[tokio::test]
+async fn factory_failure_closes_runtime() {
+    let fixture = Fixture::new();
     let fail_next = Arc::new(AtomicBool::new(false));
     let fail_flag = Arc::clone(&fail_next);
     let registry = registry_with_faux().await;
@@ -414,6 +428,7 @@ async fn setup_failure_keeps_replacement_ready_while_factory_failure_closes_runt
     let runtime = create_agent_session_runtime(
         flaky_factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: RuntimeLifecycle::default(),
             cwd: fixture.cwd.clone(),
             agent_dir: fixture.agent_dir.clone(),
             session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
@@ -425,7 +440,9 @@ async fn setup_failure_keeps_replacement_ready_while_factory_failure_closes_runt
     .await
     .expect("initial runtime");
     let initial_session = Arc::clone(runtime.session());
-    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let handle =
+        SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
+            .expect("command owner");
 
     let fork_err = handle
         .fork("nonexistent-entry".to_owned(), None, None)
@@ -453,6 +470,8 @@ async fn setup_failure_keeps_replacement_ready_while_factory_failure_closes_runt
 
     handle.dispose().await;
     handle.dispose().await;
+    drop(handle);
+    drop(initial_session);
 }
 
 #[tokio::test]
@@ -463,19 +482,21 @@ async fn with_session_failure_preserves_current_or_nested_replacement() {
         let original = Arc::clone(runtime.session());
         let handle = SessionCommandHandle::spawn(
             runtime,
-            Arc::new(|session, handle| {
+            Arc::new(|session, handle, route| {
+                let actions = handle.command_context_factory(session);
                 let session = Arc::clone(session);
-                let actions = handle.command_context_factory(&session);
                 Box::pin(async move {
                     session
                         .bind_extensions(pi_coding_agent::core::agent_session::ExtensionBindings {
+                            lifecycle_route: route,
                             command_context_actions_factory: Some(actions),
                             ..Default::default()
                         })
                         .await
                 })
             }),
-        );
+        )
+        .expect("command owner");
         let final_id = Arc::new(Mutex::new(None));
         let recorded_id = Arc::clone(&final_id);
         let error = handle
@@ -515,10 +536,16 @@ async fn with_session_failure_preserves_current_or_nested_replacement() {
             .current_session()
             .await
             .expect("replacement remains ready");
-        assert_eq!(Some(current.session_id()), *final_id.lock().unwrap());
+        assert_eq!(
+            Some(current.session_id().expect("manager")),
+            *final_id.lock().unwrap()
+        );
         assert!(original.is_disposed());
         assert!(!current.is_disposed());
         handle.dispose().await;
+        drop(current);
+        drop(handle);
+        drop(original);
     }
 }
 
@@ -547,6 +574,7 @@ fn setup_failure_extension(
                                                     .with_manager(|manager| {
                                                         manager.append_session_info("partial")
                                                     })
+                                                    .map_err(|error| error.to_string())?
                                                     .map_err(|error| error.to_string())?;
                                                 Err("setup error".to_owned())
                                             })
@@ -631,7 +659,9 @@ async fn queued_mutation_from_pre_reload_runner_is_rejected_as_stale_at_dequeue(
     let fixture = Fixture::new();
     let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
     let initial_session = Arc::clone(runtime.session());
-    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let handle =
+        SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
+            .expect("command owner");
     let runner_active = initial_session.extension_runner().assert_active_fn();
     let actions = handle.command_context_factory(&initial_session)(runner_active);
 
@@ -648,6 +678,7 @@ async fn queued_mutation_from_pre_reload_runner_is_rejected_as_stale_at_dequeue(
         (actions.wait_for_idle)().await.is_ok(),
         "wait_for_idle with expired weak session resolves cleanly"
     );
+    drop(handle);
 }
 
 #[tokio::test]
@@ -677,7 +708,9 @@ async fn real_cancellation_is_distinct_from_failure() {
     });
     let runtime = build_runtime(&fixture, false, extensions).await;
     let initial = Arc::clone(runtime.session());
-    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let handle =
+        SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
+            .expect("command owner");
 
     let setup_called = Arc::new(AtomicBool::new(false));
     let setup_flag = Arc::clone(&setup_called);
@@ -699,6 +732,8 @@ async fn real_cancellation_is_distinct_from_failure() {
         &initial
     ));
     handle.dispose().await;
+    drop(handle);
+    drop(initial);
 }
 
 fn rpc_confirm_before_switch_extension(
@@ -754,12 +789,18 @@ async fn rpc_input_demux_delivers_ui_response_during_replacement_while_get_state
     let prompt_calls = Arc::new(AtomicUsize::new(0));
     let extensions = rpc_confirm_before_switch_extension(Arc::clone(&prompt_calls));
 
-    let runtime = build_runtime(&fixture, false, extensions).await;
-    let initial_id = runtime.session().session_id();
-    take_over_stdout();
-    let captured = CapturedStdout::new();
-    let (tx, rx) = mpsc::unbounded_channel();
-    let mode_task = tokio::spawn(async move { run_rpc_mode(runtime, rx).await });
+    let initial_id;
+    let captured;
+    let tx;
+    let mode_task = {
+        let runtime = build_runtime(&fixture, false, extensions).await;
+        initial_id = runtime.session().session_id().expect("manager");
+        take_over_stdout();
+        captured = CapturedStdout::new();
+        let (input, rx) = mpsc::unbounded_channel();
+        tx = input;
+        tokio::spawn(run_rpc_mode(runtime, rx))
+    };
 
     tx.send(serialize_json_line(&json!({
         "id": "new-1",
@@ -920,8 +961,9 @@ async fn session_command_handle_direct_actions_debug_and_closed_after_dispose() 
     let runtime = build_runtime(&fixture, false, extensions).await;
     let handle = SessionCommandHandle::spawn(
         runtime,
-        Arc::new(|_session, _handle| Box::pin(async { Ok(()) })),
-    );
+        Arc::new(|_session, _handle, _route| Box::pin(async { Ok(()) })),
+    )
+    .expect("command owner");
 
     assert!(format!("{handle:?}").contains("SessionCommandHandle"));
     let snap = handle.state_snapshot();
@@ -933,7 +975,7 @@ async fn session_command_handle_direct_actions_debug_and_closed_after_dispose() 
         .prompt("hello".to_owned(), None)
         .await
         .expect("prompt succeeds");
-    let leaf = session.leaf_id().expect("leaf");
+    let leaf = session.leaf_id().expect("manager").expect("leaf");
 
     let nav = handle
         .navigate_tree(leaf.clone(), NavigateTreeOptions::default())
@@ -944,6 +986,7 @@ async fn session_command_handle_direct_actions_debug_and_closed_after_dispose() 
 
     let user_entry_id = session
         .user_messages_for_forking()
+        .expect("manager")
         .into_iter()
         .next()
         .map(|(entry_id, _)| entry_id)
@@ -987,6 +1030,9 @@ async fn session_command_handle_direct_actions_debug_and_closed_after_dispose() 
             .is_err()
     );
     assert!(handle.reload().await.is_err());
+    drop(session);
+    drop(snap);
+    drop(handle);
 }
 
 #[tokio::test]
@@ -1009,39 +1055,45 @@ async fn print_mode_text_output_and_rpc_commands_and_parse_error_paths() {
         }]
     });
 
-    let runtime = build_runtime(&fixture, false, Arc::clone(&extensions)).await;
-    let captured = CapturedStdout::new();
-    let code = Box::pin(run_print_mode(
-        runtime,
-        PrintModeOptions {
-            mode: PrintModeKind::Text,
-            initial_message: Some("first".to_owned()),
-            initial_images: Vec::new(),
-            messages: vec!["second".to_owned()],
-        },
-    ))
-    .await;
+    let captured;
+    let code = {
+        let runtime = build_runtime(&fixture, false, Arc::clone(&extensions)).await;
+        captured = CapturedStdout::new();
+        Box::pin(run_print_mode(
+            runtime,
+            PrintModeOptions {
+                mode: PrintModeKind::Text,
+                initial_message: Some("first".to_owned()),
+                initial_images: Vec::new(),
+                messages: vec!["second".to_owned()],
+            },
+        ))
+        .await
+    };
     assert_eq!(code, 0);
     assert!(captured.text().contains("ok"));
 
-    let rpc_runtime = build_runtime(&fixture, false, extensions).await;
-    take_over_stdout();
-    let rpc_captured = CapturedStdout::new();
-    let (tx, rx) = mpsc::unbounded_channel();
-    tx.send("{not-valid-json".to_owned()).unwrap();
-    tx.send(serialize_json_line(&json!({
-        "id": "cmds-1",
-        "type": "get_commands"
-    })))
-    .unwrap();
-    tx.send(serialize_json_line(&json!({
-        "id": "fork-bad",
-        "type": "fork",
-        "entryId": "nonexistent-entry"
-    })))
-    .unwrap();
-    drop(tx);
-    let rpc_code = run_rpc_mode(rpc_runtime, rx).await;
+    let rpc_captured;
+    let rpc_code = {
+        let rpc_runtime = build_runtime(&fixture, false, extensions).await;
+        take_over_stdout();
+        rpc_captured = CapturedStdout::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send("{not-valid-json".to_owned()).unwrap();
+        tx.send(serialize_json_line(&json!({
+            "id": "cmds-1",
+            "type": "get_commands"
+        })))
+        .unwrap();
+        tx.send(serialize_json_line(&json!({
+            "id": "fork-bad",
+            "type": "fork",
+            "entryId": "nonexistent-entry"
+        })))
+        .unwrap();
+        drop(tx);
+        run_rpc_mode(rpc_runtime, rx).await
+    };
     assert_eq!(rpc_code, 0);
     let lines = rpc_captured.parsed();
     assert!(
@@ -1082,53 +1134,60 @@ async fn print_mode_reports_prompt_errors_and_exits_nonzero() {
         no_extensions: true,
         tools: None,
     });
-    let runtime_init = create_agent_session_runtime(
-        no_model_factory.clone(),
-        CreateAgentSessionRuntimeOptions {
-            cwd: fixture.cwd.clone(),
-            agent_dir: fixture.agent_dir.clone(),
-            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None).unwrap(),
-            session_start_event: None,
-            project_trust_context: None,
-        },
-    )
-    .await
-    .expect("runtime");
-    let _captured = CapturedStdout::new();
-    let code_init = Box::pin(run_print_mode(
-        runtime_init,
-        PrintModeOptions {
-            mode: PrintModeKind::Text,
-            initial_message: Some("fail-initial".to_owned()),
-            initial_images: Vec::new(),
-            messages: Vec::new(),
-        },
-    ))
-    .await;
+    let _captured;
+    let code_init = {
+        let runtime_init = create_agent_session_runtime(
+            no_model_factory.clone(),
+            CreateAgentSessionRuntimeOptions {
+                lifecycle: RuntimeLifecycle::default(),
+                cwd: fixture.cwd.clone(),
+                agent_dir: fixture.agent_dir.clone(),
+                session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None).unwrap(),
+                session_start_event: None,
+                project_trust_context: None,
+            },
+        )
+        .await
+        .expect("runtime");
+        _captured = CapturedStdout::new();
+        Box::pin(run_print_mode(
+            runtime_init,
+            PrintModeOptions {
+                mode: PrintModeKind::Text,
+                initial_message: Some("fail-initial".to_owned()),
+                initial_images: Vec::new(),
+                messages: Vec::new(),
+            },
+        ))
+        .await
+    };
     assert_eq!(code_init, 1);
 
-    let runtime_msg = create_agent_session_runtime(
-        no_model_factory,
-        CreateAgentSessionRuntimeOptions {
-            cwd: fixture.cwd.clone(),
-            agent_dir: fixture.agent_dir.clone(),
-            session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None).unwrap(),
-            session_start_event: None,
-            project_trust_context: None,
-        },
-    )
-    .await
-    .expect("runtime");
-    let code_msg = Box::pin(run_print_mode(
-        runtime_msg,
-        PrintModeOptions {
-            mode: PrintModeKind::Text,
-            initial_message: None,
-            initial_images: Vec::new(),
-            messages: vec!["fail-message".to_owned()],
-        },
-    ))
-    .await;
+    let code_msg = {
+        let runtime_msg = create_agent_session_runtime(
+            no_model_factory,
+            CreateAgentSessionRuntimeOptions {
+                lifecycle: RuntimeLifecycle::default(),
+                cwd: fixture.cwd.clone(),
+                agent_dir: fixture.agent_dir.clone(),
+                session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None).unwrap(),
+                session_start_event: None,
+                project_trust_context: None,
+            },
+        )
+        .await
+        .expect("runtime");
+        Box::pin(run_print_mode(
+            runtime_msg,
+            PrintModeOptions {
+                mode: PrintModeKind::Text,
+                initial_message: None,
+                initial_images: Vec::new(),
+                messages: vec!["fail-message".to_owned()],
+            },
+        ))
+        .await
+    };
     assert_eq!(code_msg, 1);
 }
 
@@ -1143,6 +1202,7 @@ async fn session_config_and_services_debug_and_default_shapes() {
     assert!(format!("{prompt_opts:?}").contains("PromptOptions"));
     let bindings = ExtensionBindings::default();
     assert!(format!("{bindings:?}").contains("ExtensionBindings"));
+    drop(bindings);
     let bash_opts = BashExecutionOptions::default();
     assert!(format!("{bash_opts:?}").contains("BashExecutionOptions"));
     let svc_opts = CreateAgentSessionServicesOptions::<InMemorySettingsStorage>::default();
@@ -1165,11 +1225,8 @@ async fn new_session_setup_failure_keeps_installed_replacement_and_skips_success
         no_extensions: true,
         tools: None,
     });
-    let created_sessions: Arc<
-        Mutex<
-            Vec<Arc<pi_coding_agent::core::agent_session::AgentSession<InMemorySettingsStorage>>>,
-        >,
-    > = Arc::new(Mutex::new(Vec::new()));
+    let created_sessions: Arc<Mutex<Vec<Arc<AgentSession<InMemorySettingsStorage>>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let recorded_sessions = Arc::clone(&created_sessions);
     let observing_factory: pi_coding_agent::core::agent_session_runtime::CreateAgentSessionRuntimeFactory<
         InMemorySettingsStorage,
@@ -1188,6 +1245,7 @@ async fn new_session_setup_failure_keeps_installed_replacement_and_skips_success
     let mut runtime = create_agent_session_runtime(
         observing_factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: RuntimeLifecycle::default(),
             cwd: fixture.cwd.clone(),
             agent_dir: fixture.agent_dir.clone(),
             session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
@@ -1200,7 +1258,7 @@ async fn new_session_setup_failure_keeps_installed_replacement_and_skips_success
     .expect("initial runtime");
     let rebind_called = Arc::new(AtomicBool::new(false));
     let rebind_flag = Arc::clone(&rebind_called);
-    runtime.set_rebind_session(Some(Arc::new(move |_| {
+    runtime.set_rebind_session(Some(Arc::new(move |_, _route| {
         rebind_flag.store(true, Ordering::SeqCst);
         Box::pin(async {})
     })));
@@ -1214,22 +1272,17 @@ async fn new_session_setup_failure_keeps_installed_replacement_and_skips_success
     let observer = async move {
         mutated_rx.await.expect("setup suspended");
         let replacement = Arc::clone(&observed_sessions.lock().unwrap()[1]);
-        assert_eq!(replacement.session_name().as_deref(), Some("partial"));
-        assert_eq!(replacement.session_stats().user_messages, 1);
-        assert!(replacement.agent().state().messages.is_empty());
-        assert!(!replacement.is_disposed());
+        assert_pending_partial_setup(&replacement);
+        drop(replacement);
         resume_tx.send(()).expect("resume setup");
     };
     let replacement = runtime.new_session(NewSessionRequest {
         parent_session: None,
         setup: Some(Box::new(move |manager| {
             Box::pin(async move {
-                manager.with_manager(|manager| {
-                    manager.append_session_info("partial").expect("name");
-                    manager
-                        .append_message(user_message("partial message"))
-                        .expect("message");
-                });
+                manager
+                    .with_manager(seed_partial_setup)
+                    .map_err(|error| error.to_string())?;
                 mutated_tx.send(()).expect("publish mutations");
                 resume_rx.await.expect("observer");
                 Err("setup failed".to_owned())
@@ -1249,15 +1302,33 @@ async fn new_session_setup_failure_keeps_installed_replacement_and_skips_success
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     assert_eq!(sessions.len(), 2);
-    let replacement = &sessions[1];
     assert!(!Arc::ptr_eq(runtime.session(), &initial_session));
-    assert!(Arc::ptr_eq(runtime.session(), replacement));
+    assert!(Arc::ptr_eq(runtime.session(), &sessions[1]));
     assert!(initial_session.is_disposed());
-    assert!(!replacement.is_disposed());
-    assert!(replacement.agent().state().messages.is_empty());
+    assert!(!sessions[1].is_disposed());
+    assert!(sessions[1].agent().state().messages.is_empty());
     assert!(!rebind_called.load(Ordering::SeqCst));
     assert!(!with_session_called.load(Ordering::SeqCst));
     runtime.dispose().await;
+    drop(initial_session);
+    drop(runtime);
+}
+
+fn seed_partial_setup(manager: &mut SessionManager) {
+    manager.append_session_info("partial").expect("name");
+    manager
+        .append_message(user_message("partial message"))
+        .expect("message");
+}
+
+fn assert_pending_partial_setup(session: &AgentSession<InMemorySettingsStorage>) {
+    assert_eq!(
+        session.session_name().expect("manager").as_deref(),
+        Some("partial")
+    );
+    assert_eq!(session.session_stats().expect("manager").user_messages, 1);
+    assert!(session.agent().state().messages.is_empty());
+    assert!(!session.is_disposed());
 }
 
 #[tokio::test]
@@ -1267,8 +1338,9 @@ async fn new_session_setup_restores_messages_on_replacement_before_rebind() {
     let initial_session = Arc::clone(runtime.session());
     let rebind_saw_seeded_state = Arc::new(AtomicBool::new(false));
     let rebind_flag = Arc::clone(&rebind_saw_seeded_state);
-    runtime.set_rebind_session(Some(Arc::new(move |session| {
-        let seeded = session.session_name().as_deref() == Some("seeded-before-apply")
+    runtime.set_rebind_session(Some(Arc::new(move |session, _route| {
+        let seeded = session.session_name().expect("manager").as_deref()
+            == Some("seeded-before-apply")
             && session.agent().state().messages.len() == 1;
         rebind_flag.store(seeded, Ordering::SeqCst);
         Box::pin(async {})
@@ -1279,15 +1351,17 @@ async fn new_session_setup_restores_messages_on_replacement_before_rebind() {
             parent_session: None,
             setup: Some(Box::new(|manager| {
                 Box::pin(async move {
-                    manager.with_manager(|manager| {
-                        manager
-                            .append_session_info("seeded-before-apply")
-                            .map_err(|error| error.to_string())?;
-                        manager
-                            .append_message(user_message("seeded message"))
-                            .map_err(|error| error.to_string())?;
-                        Ok(())
-                    })
+                    manager
+                        .with_manager(|manager| {
+                            manager
+                                .append_session_info("seeded-before-apply")
+                                .map_err(|error| error.to_string())?;
+                            manager
+                                .append_message(user_message("seeded message"))
+                                .map_err(|error| error.to_string())?;
+                            Ok(())
+                        })
+                        .map_err(|error| error.to_string())?
                 })
             })),
             with_session: None,
@@ -1300,11 +1374,17 @@ async fn new_session_setup_restores_messages_on_replacement_before_rebind() {
     assert!(!runtime.session().is_disposed());
     assert!(rebind_saw_seeded_state.load(Ordering::SeqCst));
     assert_eq!(
-        runtime.session().session_name().as_deref(),
+        runtime
+            .session()
+            .session_name()
+            .expect("manager")
+            .as_deref(),
         Some("seeded-before-apply")
     );
     assert_eq!(runtime.session().agent().state().messages.len(), 1);
     runtime.dispose().await;
+    drop(initial_session);
+    drop(runtime);
 }
 
 fn rpc_shutdown_dialog_extension(
@@ -1540,11 +1620,8 @@ async fn rpc_session_replacement_releases_previous_session_while_runtime_is_live
         no_extensions: true,
         tools: None,
     });
-    let created_weaks: Arc<
-        Mutex<
-            Vec<Weak<pi_coding_agent::core::agent_session::AgentSession<InMemorySettingsStorage>>>,
-        >,
-    > = Arc::new(Mutex::new(Vec::new()));
+    let created_weaks: Arc<Mutex<Vec<Weak<AgentSession<InMemorySettingsStorage>>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&created_weaks);
     let observing_factory: pi_coding_agent::core::agent_session_runtime::CreateAgentSessionRuntimeFactory<
         InMemorySettingsStorage,
@@ -1563,6 +1640,7 @@ async fn rpc_session_replacement_releases_previous_session_while_runtime_is_live
     let runtime = create_agent_session_runtime(
         observing_factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: RuntimeLifecycle::default(),
             cwd: fixture.cwd.clone(),
             agent_dir: fixture.agent_dir.clone(),
             session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
@@ -1719,6 +1797,7 @@ fn native_extension_runtime_factory(
         Box::pin(async move {
             let services = create_agent_session_services::<InMemorySettingsStorage>(
                 CreateAgentSessionServicesOptions {
+                    lifecycle: options.lifecycle.clone(),
                     cwd: options.cwd.clone(),
                     agent_dir: Some(options.agent_dir.clone()),
                     settings_manager: None,
@@ -1811,6 +1890,7 @@ async fn rpc_session_replacement_retires_native_extension_children_while_live() 
     let runtime = create_agent_session_runtime(
         factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: RuntimeLifecycle::default(),
             cwd: fixture.cwd.clone(),
             agent_dir: fixture.agent_dir.clone(),
             session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)

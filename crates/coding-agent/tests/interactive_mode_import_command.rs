@@ -111,6 +111,7 @@ async fn passes_unquoted_path_to_the_runtime_import() {
     );
     assert!(!harness.chat_text().contains("Failed to import session"));
     assert_eq!(harness.frame.session().agent().state().messages.len(), 2);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -138,6 +139,7 @@ async fn passes_unquoted_apostrophe_path_to_the_runtime_import_unchanged() {
             .contains(&format!("Session imported from: {}", apostrophe.display()))
     );
     assert!(!harness.chat_text().contains("Failed to import session"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -155,4 +157,5 @@ async fn shows_a_non_fatal_error_when_the_import_path_does_not_exist() {
         missing.display()
     )));
     assert!(!harness.chat_text().contains("Session imported from"));
+    drop(harness);
 }

@@ -103,6 +103,7 @@ async fn build_session(
     });
     let settings_manager =
         SettingsManager::in_memory(&settings, SettingsManagerCreateOptions::default());
+    let lifecycle = pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new();
     let loader = DefaultResourceLoader::new(
         DefaultResourceLoaderOptions {
             cwd: root.to_owned(),
@@ -110,8 +111,10 @@ async fn build_session(
             ..DefaultResourceLoaderOptions::default()
         },
         settings_manager,
+        lifecycle.clone(),
     );
     AgentSession::new(AgentSessionConfig {
+        lifecycle,
         agent,
         session_manager: manager,
         resource_loader: pi_coding_agent::resource_loader::shared_resource_loader(loader),
@@ -149,11 +152,15 @@ async fn model_and_thinking_mutations_apply() {
         )
         .await
         .expect("set model");
-    session.cycle_thinking_level(ModelMutationOptions::default());
-    session.set_thinking_level(
-        pi_agent_core::types::ThinkingLevel::Low,
-        ModelMutationOptions { persist: true },
-    );
+    session
+        .cycle_thinking_level(ModelMutationOptions::default())
+        .expect("manager");
+    session
+        .set_thinking_level(
+            pi_agent_core::types::ThinkingLevel::Low,
+            ModelMutationOptions { persist: true },
+        )
+        .expect("manager");
     session.set_steering_mode(pi_agent_core::types::QueueMode::All);
     session.set_follow_up_mode(pi_agent_core::types::QueueMode::All);
     assert_eq!(
@@ -161,8 +168,11 @@ async fn model_and_thinking_mutations_apply() {
         pi_agent_core::types::QueueMode::All
     );
     session.set_scoped_models(session.scoped_models());
-    session.set_session_name("named");
-    assert_eq!(session.session_name().as_deref(), Some("named"));
+    session.set_session_name("named").expect("manager");
+    assert_eq!(
+        session.session_name().expect("manager").as_deref(),
+        Some("named")
+    );
 }
 
 #[tokio::test]
@@ -193,6 +203,7 @@ async fn retry_continues_after_a_retryable_error() {
     let labels = events.lock().expect("lock").clone();
     assert!(labels.contains(&"start"));
     assert!(labels.contains(&"end"));
+    drop(session);
 }
 
 #[tokio::test]
@@ -212,11 +223,12 @@ async fn stats_context_and_last_text_read_the_transcript() {
         .await
         .expect("prompt");
     assert_eq!(session.last_assistant_text().as_deref(), Some("answer"));
-    let stats = session.session_stats();
+    let stats = session.session_stats().expect("manager");
     assert!(stats.total_messages >= 2);
     assert!(stats.user_messages >= 1);
     assert!(stats.assistant_messages >= 1);
-    assert!(session.context_usage().is_some());
+    assert!(session.context_usage().expect("manager").is_some());
+    drop(session);
 }
 
 #[tokio::test]
@@ -261,4 +273,5 @@ async fn tree_navigation_summarizes_the_abandoned_branch() {
         .expect("navigate");
     assert!(outcome.summary_entry.is_some());
     assert_eq!(outcome.editor_text.as_deref(), Some("first"));
+    drop(session);
 }

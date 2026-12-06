@@ -151,6 +151,7 @@ async fn compaction_events_report_manual_reason() {
         recorded.lock().expect("lock").clone(),
         expected(CompactionReason::Manual, false)
     );
+    drop(session);
 }
 
 /// #5217: automatic compaction reports the threshold reason.
@@ -162,12 +163,14 @@ async fn compaction_events_report_threshold_reason() {
 
     session
         .run_auto_compaction(CompactionReason::Threshold, false)
-        .await;
+        .await
+        .expect("manager");
 
     assert_eq!(
         recorded.lock().expect("lock").clone(),
         expected(CompactionReason::Threshold, false)
     );
+    drop(session);
 }
 
 /// #5217: overflow recovery reports its reason and retry flag.
@@ -179,10 +182,12 @@ async fn compaction_events_report_overflow_reason() {
 
     session
         .run_auto_compaction(CompactionReason::Overflow, true)
-        .await;
+        .await
+        .expect("manager");
 
     assert_eq!(
         recorded.lock().expect("lock").clone(),
         expected(CompactionReason::Overflow, true)
     );
+    drop(session);
 }

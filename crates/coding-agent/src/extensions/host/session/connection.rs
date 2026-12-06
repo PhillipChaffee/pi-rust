@@ -35,6 +35,26 @@ pub(super) struct SessionCore<T> {
     pub(super) abort_rx: Mutex<mpsc::UnboundedReceiver<SignalAbort>>,
 }
 
+/// An unfinished single-flight transaction cannot safely admit another call.
+pub(super) struct CallTransaction<'a> {
+    dead: &'a AtomicBool,
+    aligned: bool,
+}
+
+impl CallTransaction<'_> {
+    pub(super) const fn complete(&mut self) {
+        self.aligned = true;
+    }
+}
+
+impl Drop for CallTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.aligned {
+            self.dead.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 impl<T> SessionCore<T>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -81,6 +101,13 @@ where
 
     pub(super) fn next_call(&self) -> u64 {
         self.next_call.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(super) const fn transaction(&self) -> CallTransaction<'_> {
+        CallTransaction {
+            dead: &self.dead,
+            aligned: false,
+        }
     }
 
     /// Mark the session dead once; the caller reports the failure, so a

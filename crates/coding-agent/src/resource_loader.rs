@@ -292,6 +292,8 @@ pub struct DefaultResourceLoaderOptions {
     pub theme_load_fn: Option<ThemeLoadFn>,
     /// The extension-load seam; defaults to an empty result (#128).
     pub load_extensions_fn: Option<LoadExtensionsFn>,
+    /// Explicit inactive native backend; production defaults to v1.
+    pub native_extension_backend: crate::extensions::host::spawn::NativeExtensionBackend,
     /// The shared extension event bus, upstream's `eventBus`; a fresh bus
     /// when absent.
     pub event_bus: Option<EventBus>,
@@ -316,6 +318,7 @@ pub struct DefaultResourceLoaderOptions {
 impl std::fmt::Debug for DefaultResourceLoaderOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DefaultResourceLoaderOptions")
+            .field("native_extension_backend", &self.native_extension_backend)
             .field("cwd", &self.cwd)
             .field("agent_dir", &self.agent_dir)
             .field(
@@ -629,6 +632,7 @@ pub fn load_project_context_files(cwd: &str, agent_dir: &str) -> Vec<ContextFile
     reason = "the fields mirror upstream's no* skip flags on the loader class"
 )]
 pub struct DefaultResourceLoader<S: SettingsStorage> {
+    lifecycle: crate::core::runtime_terminal::RuntimeLifecycle,
     cwd: String,
     agent_dir: String,
     // The manager and the loader share one settings manager, upstream's
@@ -690,6 +694,7 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
     pub fn new(
         options: DefaultResourceLoaderOptions,
         settings_manager: SettingsManager<S>,
+        lifecycle: crate::core::runtime_terminal::RuntimeLifecycle,
     ) -> Self {
         let cwd = resolve_default(&options.cwd);
         let agent_dir = resolve_default(&options.agent_dir);
@@ -704,12 +709,17 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         });
         let (load_extensions_fn, extension_loader) = options.load_extensions_fn.map_or_else(
             || {
-                let (function, loader) = default_load_extensions_fn();
+                let (function, loader) =
+                    default_load_extensions_fn(options.native_extension_backend);
                 (function, Some(loader))
             },
             |function| (function, None),
         );
+        if let Some(loader) = &extension_loader {
+            lifecycle.register_loader(loader);
+        }
         Self {
+            lifecycle,
             additional_extension_paths: options.additional_extension_paths,
             additional_skill_paths: options.additional_skill_paths,
             additional_prompt_template_paths: options.additional_prompt_template_paths,
@@ -1424,6 +1434,30 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         extension_paths: &[String],
         runtime: Option<ExtensionRuntimeHandle>,
     ) -> ExtensionLoadResult {
+        let failure = if self.lifecycle.is_stopping() {
+            Some("Session runtime is stopping")
+        } else if self
+            .extension_loader
+            .as_ref()
+            .is_some_and(|loader| !loader.belongs_to(&self.lifecycle))
+        {
+            Some("Native host and resource loader belong to different runtime lifecycles")
+        } else {
+            None
+        };
+        if let Some(failure) = failure {
+            return ExtensionLoadResult {
+                extensions: Vec::new(),
+                errors: extension_paths
+                    .iter()
+                    .map(|path| ExtensionLoadError {
+                        path: path.clone(),
+                        error: failure.to_owned(),
+                    })
+                    .collect(),
+                runtime: runtime.unwrap_or_default(),
+            };
+        }
         (self.load_extensions_fn)(extension_paths.to_vec(), self.cwd.clone(), runtime).await
     }
 
@@ -1985,6 +2019,7 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
     #[must_use]
     pub fn with_default_settings(
         options: DefaultResourceLoaderOptions,
+        lifecycle: crate::core::runtime_terminal::RuntimeLifecycle,
     ) -> DefaultResourceLoader<FileSettingsStorage> {
         let cwd = resolve_default(&options.cwd);
         let agent_dir = resolve_default(&options.agent_dir);
@@ -1993,7 +2028,7 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
             &agent_dir,
             crate::settings_manager::SettingsManagerCreateOptions::default(),
         );
-        DefaultResourceLoader::new(options, settings_manager)
+        DefaultResourceLoader::new(options, settings_manager, lifecycle)
     }
 }
 
@@ -2015,8 +2050,10 @@ impl<S: SettingsStorage> std::fmt::Debug for DefaultResourceLoader<S> {
 /// The default extension loader: the out-of-process spawner and its cache
 /// (#171), paired with the handle the loader drives its reload hooks
 /// through.
-fn default_load_extensions_fn() -> (LoadExtensionsFn, Arc<ExtensionLoader>) {
-    let loader = Arc::new(ExtensionLoader::new());
+fn default_load_extensions_fn(
+    backend: crate::extensions::host::spawn::NativeExtensionBackend,
+) -> (LoadExtensionsFn, Arc<ExtensionLoader>) {
+    let loader = Arc::new(ExtensionLoader::with_backend(backend));
     let handle = Arc::clone(&loader);
     let function: LoadExtensionsFn = Arc::new(
         move |extension_paths: Vec<String>,

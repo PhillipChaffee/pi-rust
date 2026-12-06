@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
+use pi_coding_agent::core::runtime_terminal::RuntimeLifecycle;
 use pi_coding_agent::package_manager::PathMetadata;
 use pi_coding_agent::resource_loader::PathWithMetadata;
 use pi_coding_agent::resource_loader::{
@@ -97,7 +98,11 @@ fn skill_fixture(name: &str, description: &str) -> String {
 #[tokio::test]
 async fn initializes_with_empty_results_before_reload() {
     let env = LoaderEnv::new();
-    let loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
 
     assert_eq!(loader.get_extensions().extensions.len(), 0);
     assert_eq!(loader.get_skills().skills.len(), 0);
@@ -113,11 +118,16 @@ async fn discovers_skills_from_agent_dir() {
         &skill_fixture("test-skill", "A test skill"),
     );
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     let skills = loader.get_skills();
     assert!(skills.skills.iter().any(|s| s.name == "test-skill"));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -132,7 +142,11 @@ async fn ignores_extra_markdown_files_in_auto_discovered_skill_dirs() {
         "No frontmatter here",
     );
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     let skills = loader.get_skills();
@@ -142,6 +156,7 @@ async fn ignores_extra_markdown_files_in_auto_discovered_skill_dirs() {
             .as_deref()
             .is_some_and(|p| p.ends_with("EFFICIENCY.md"))
     }));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -152,11 +167,16 @@ async fn discovers_prompts_from_agent_dir() {
         "---\ndescription: A test prompt\n---\nPrompt content.",
     );
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     let prompts = loader.get_prompts();
     assert!(prompts.prompts.iter().any(|p| p.name == "test-prompt"));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -183,7 +203,11 @@ async fn prefers_project_resources_over_user_on_name_collisions() {
         "{\"name\": \"collision-theme\"}",
     );
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     let prompt = loader
@@ -218,6 +242,7 @@ async fn prefers_project_resources_over_user_on_name_collisions() {
         PathBuf::from(theme.source_path.expect("source path")),
         Path::new(&env.cwd).join(".pi/themes/collision.json")
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -225,11 +250,16 @@ async fn discovers_agents_md_context_files() {
     let env = LoaderEnv::new();
     env.write("project/AGENTS.md", "# Project Guidelines\n\nBe helpful.");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     let agents_files = loader.get_agents_files();
     assert!(agents_files.iter().any(|f| f.path.contains("AGENTS.md")));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -245,7 +275,8 @@ async fn prefers_agents_override_md_within_each_directory_while_preserving_ances
 
     let mut options = env.options();
     options.cwd = nested_cwd.to_string_lossy().into_owned();
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     let read = |path: &str| std::fs::read_to_string(path).expect("read");
@@ -276,6 +307,7 @@ async fn prefers_agents_override_md_within_each_directory_while_preserving_ances
     );
     assert_eq!(agents_files[2].content, "service override");
     let _ = read;
+    drop(loader);
 }
 
 #[tokio::test]
@@ -285,7 +317,11 @@ async fn ignores_context_file_candidates_that_are_directories() {
     std::fs::create_dir_all(Path::new(&env.cwd).join("AGENTS.md")).expect("dir candidate");
     env.write("project/CLAUDE.md", "Fallback instructions");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     let agents_files = loader.get_agents_files();
@@ -298,6 +334,7 @@ async fn ignores_context_file_candidates_that_are_directories() {
             content: "Fallback instructions".to_string(),
         })
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -312,7 +349,8 @@ async fn skips_context_file_discovery_when_no_context_files_is_true() {
 
     let mut options = env.options();
     options.no_context_files = true;
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     assert_eq!(loader.get_agents_files(), Vec::<ContextFile>::new());
@@ -323,7 +361,11 @@ async fn discovers_system_md_from_cwd_pi() {
     let env = LoaderEnv::new();
     env.write("project/.pi/SYSTEM.md", "You are a helpful assistant.");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     assert_eq!(
@@ -353,7 +395,11 @@ async fn skips_project_resources_that_require_trust_when_project_is_not_trusted(
         "{\"name\": \"project-theme\"}",
     );
 
-    let mut loader = DefaultResourceLoader::new(env.options(), untrusted_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        untrusted_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     assert_eq!(
@@ -395,6 +441,7 @@ async fn skips_project_resources_that_require_trust_when_project_is_not_trusted(
             .iter()
             .any(|theme| theme.name.as_deref() == Some("project-theme"))
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -402,7 +449,11 @@ async fn discovers_append_system_md() {
     let env = LoaderEnv::new();
     env.write("project/.pi/APPEND_SYSTEM.md", "Additional instructions.");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     assert!(
@@ -411,6 +462,7 @@ async fn discovers_append_system_md() {
             .iter()
             .any(|prompt| prompt.contains("Additional instructions."))
     );
+    drop(loader);
 }
 
 // === system prompt sources ==================================================
@@ -421,7 +473,11 @@ async fn exposes_discovered_project_system_md_as_the_system_prompt_source() {
     let system_prompt_path = Path::new(&env.cwd).join(".pi/SYSTEM.md");
     env.write("project/.pi/SYSTEM.md", "Project system prompt.");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     assert_eq!(
@@ -442,7 +498,11 @@ async fn exposes_discovered_global_system_md_as_the_system_prompt_source() {
     let system_prompt_path = Path::new(&env.agent_dir).join("SYSTEM.md");
     env.write("agent/SYSTEM.md", "Global system prompt.");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     assert_eq!(
@@ -463,7 +523,8 @@ async fn does_not_expose_literal_system_prompt_text_as_a_source() {
     let mut options = env.options();
     options.system_prompt = Some("Literal system prompt.".to_string());
 
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     assert_eq!(
@@ -471,6 +532,7 @@ async fn does_not_expose_literal_system_prompt_text_as_a_source() {
         Some("Literal system prompt.")
     );
     assert!(loader.get_system_prompt_source().is_none());
+    drop(loader);
 }
 
 #[tokio::test]
@@ -482,7 +544,8 @@ async fn exposes_file_backed_system_prompt_options_as_a_source() {
     let mut options = env.options();
     options.system_prompt = Some(system_prompt_path.to_string_lossy().into_owned());
 
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     assert_eq!(
@@ -503,7 +566,11 @@ async fn exposes_discovered_append_system_md_as_an_append_system_prompt_source()
     let append_system_prompt_path = Path::new(&env.cwd).join(".pi/APPEND_SYSTEM.md");
     env.write("project/.pi/APPEND_SYSTEM.md", "Project append prompt.");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     assert_eq!(
@@ -524,7 +591,8 @@ async fn does_not_expose_literal_append_system_prompt_text_as_a_source() {
     let mut options = env.options();
     options.append_system_prompt = Some(vec!["Literal append prompt.".to_string()]);
 
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     assert_eq!(
@@ -549,7 +617,8 @@ async fn only_exposes_file_backed_append_system_prompt_options_as_sources() {
         "Literal append prompt.".to_string(),
     ]);
 
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     assert_eq!(
@@ -590,7 +659,11 @@ async fn loads_skills_and_prompts_with_extension_metadata() {
     )
     .expect("write");
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     loader.extend_resources(&ResourceExtensionPaths {
@@ -632,6 +705,7 @@ async fn loads_skills_and_prompts_with_extension_metadata() {
         .expect("extra prompt");
     assert_eq!(loaded_prompt.source_info.source, "extension:extra");
     assert_eq!(PathBuf::from(&loaded_prompt.source_info.path), prompt_path);
+    drop(loader);
 }
 
 #[tokio::test]
@@ -650,7 +724,11 @@ async fn loads_extension_resources_returned_as_file_urls() {
         .expect("file url")
         .to_string();
 
-    let mut loader = DefaultResourceLoader::new(env.options(), file_manager(&env));
+    let mut loader = DefaultResourceLoader::new(
+        env.options(),
+        file_manager(&env),
+        RuntimeLifecycle::default(),
+    );
     loader.reload(None).await;
 
     loader.extend_resources(&ResourceExtensionPaths {
@@ -676,6 +754,7 @@ async fn loads_extension_resources_returned_as_file_urls() {
         .expect("file-url skill");
     assert_eq!(PathBuf::from(&loaded_skill.file_path), skill_path);
     assert_eq!(loaded_skill.source_info.source, "extension:file-url");
+    drop(loader);
 }
 
 // === noSkills option ========================================================
@@ -690,7 +769,8 @@ async fn skips_skill_discovery_when_no_skills_is_true() {
 
     let mut options = env.options();
     options.no_skills = true;
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     assert_eq!(loader.get_skills().skills, Vec::<Skill>::new());
@@ -710,11 +790,13 @@ async fn still_loads_additional_skill_paths_when_no_skills_is_true() {
     let mut options = env.options();
     options.no_skills = true;
     options.additional_skill_paths = vec![custom_skill_dir.to_string_lossy().into_owned()];
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     let skills = loader.get_skills();
     assert!(skills.skills.iter().any(|s| s.name == "custom"));
+    drop(loader);
 }
 
 // === override functions =====================================================
@@ -745,12 +827,14 @@ async fn applies_skills_override() {
         }
     }));
 
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     let skills = loader.get_skills();
     assert_eq!(skills.skills.len(), 1);
     assert_eq!(skills.skills[0].name, "injected");
+    drop(loader);
 }
 
 #[tokio::test]
@@ -760,7 +844,8 @@ async fn applies_system_prompt_override() {
     options.system_prompt_override =
         Some(Box::new(|_base| Some("Custom system prompt".to_string())));
 
-    let mut loader = DefaultResourceLoader::new(options, file_manager(&env));
+    let mut loader =
+        DefaultResourceLoader::new(options, file_manager(&env), RuntimeLifecycle::default());
     loader.reload(None).await;
 
     assert_eq!(
@@ -789,7 +874,8 @@ async fn settings_override_patterns_disable_auto_discovered_resources() {
     manager.set_prompt_template_paths(&["-prompts/skip.md".to_string()]);
     manager.set_theme_paths(&["-themes/skip.json".to_string()]);
 
-    let mut loader = DefaultResourceLoader::new(env.options(), manager);
+    let mut loader =
+        DefaultResourceLoader::new(env.options(), manager, RuntimeLifecycle::default());
     loader.reload(None).await;
 
     assert!(
@@ -811,6 +897,7 @@ async fn settings_override_patterns_disable_auto_discovered_resources() {
             .as_deref()
             .is_some_and(|p| p.ends_with("skip.json"))
     }));
+    drop(loader);
 }
 
 #[tokio::test]
@@ -826,7 +913,8 @@ async fn settings_entries_load_with_user_scope_metadata() {
         SettingsManager::in_memory(&settings, SettingsManagerCreateOptions::default());
     manager.set_skill_paths(&["skills/test-skill.md".to_string()]);
 
-    let mut loader = DefaultResourceLoader::new(env.options(), manager);
+    let mut loader =
+        DefaultResourceLoader::new(env.options(), manager, RuntimeLifecycle::default());
     loader.reload(None).await;
 
     let skills = loader.get_skills();
@@ -840,6 +928,7 @@ async fn settings_entries_load_with_user_scope_metadata() {
         skills.skills[0].source_info.origin,
         SourceOrigin::TopLevel
     ));
+    drop(loader);
 }
 
 // === loadProjectContextFiles - nested worktree dedup ========================

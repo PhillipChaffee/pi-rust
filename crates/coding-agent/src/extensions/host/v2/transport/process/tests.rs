@@ -236,7 +236,6 @@ async fn real_child_continuation_keeps_fresh_authority_after_retirement() {
                             signal: None,
                         })
                     }
-                    ApplicationRequest::Message { .. } => panic!("unexpected message"),
                 }
             })
         }),

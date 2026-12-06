@@ -381,8 +381,10 @@ pub(super) fn build_session_options<S: SettingsStorage>(
     has_existing_session: bool,
     model_runtime: &ModelRuntime,
     settings_manager: &SettingsManager<S>,
+    lifecycle: crate::core::runtime_terminal::RuntimeLifecycle,
 ) -> BuiltSessionOptions {
     let mut options = CreateAgentSessionOptions::<FileSettingsStorage> {
+        lifecycle,
         cwd: None,
         agent_dir: None,
         model_runtime: None,

@@ -228,6 +228,7 @@ async fn stale_accessors_answer_stale() {
             .expect_err("the accessor is stale");
         assert_eq!(error.code(), "stale");
     }
+    drop(context);
 }
 
 #[test]
@@ -293,6 +294,7 @@ async fn rich_prompt_options_keep_upstream_shapes() {
         &mut |_signal| 1,
     )
     .expect("prompt options");
+    drop(context);
     assert_eq!(options["customPrompt"], json!("custom"));
     assert_eq!(options["selectedTools"], json!(["read"]));
     assert_eq!(options["toolSnippets"]["read"], json!("Reads"));
@@ -341,21 +343,33 @@ async fn unknown_domain_names_and_bad_params_answer_in_scope() {
         &mut |_signal| 1,
     )
     .expect_err("bad params");
+    drop(context);
     assert_eq!(error.code(), "invalid_params");
 }
 
 #[tokio::test]
 async fn debug_views_carry_the_bound_shape() {
-    let context = test_context(ContextActions::default()).await;
-    assert!(format!("{context:?}").contains("HandlerContext"));
     let options = HostConnectOptions {
         path: "/ext/demo".to_string(),
         resolved_path: "/ext/demo".to_string(),
         source_info: source_info(),
-        context: shared_context(context),
+        context: shared_context(test_context(ContextActions::default()).await),
         error_listener: None,
     };
+    assert!(
+        format!(
+            "{:?}",
+            options
+                .context
+                .lock()
+                .expect("context")
+                .as_ref()
+                .expect("bound context")
+        )
+        .contains("HandlerContext")
+    );
     let debug = format!("{options:?}");
+    drop(options);
     assert!(debug.contains("/ext/demo"));
     assert!(debug.contains("context_bound: true"));
 }
@@ -416,4 +430,5 @@ async fn context_calls_answer_unsupported_before_a_context_is_bound() {
         .expect("result");
     let result = dispatch.await.expect("join").expect("the tool succeeds");
     assert_eq!(result.details, json!({"done": true}));
+    drop(session);
 }

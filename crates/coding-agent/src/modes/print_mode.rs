@@ -97,15 +97,21 @@ where
     } = options;
     let state = Arc::new(Mutex::new(Subscriptions::default()));
     let rebind_state = Arc::clone(&state);
-    let handle = SessionCommandHandle::spawn(
+    let handle = match SessionCommandHandle::spawn(
         runtime,
-        Arc::new(move |session, handle| {
+        Arc::new(move |session, handle, route| {
             let state = Arc::clone(&rebind_state);
             let session = Arc::clone(session);
             let handle = handle.clone();
-            Box::pin(async move { rebind(&session, &handle, mode, &state).await })
+            Box::pin(async move { rebind(&session, &handle, mode, &state, route).await })
         }),
-    );
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            report_error(&error);
+            return 1;
+        }
+    };
 
     let (signal_sender, mut signal_receiver) = mpsc::unbounded_channel::<i32>();
     let signal_tasks = spawn_signal_tasks(&signal_sender);
@@ -115,14 +121,14 @@ where
 
     if mode == PrintModeKind::Json {
         match handle.current_session().await {
-            Ok(session) => {
-                if let Some(header) = session.session_header() {
-                    match serde_json::to_value(&header) {
-                        Ok(header) => write_raw_stdout(&format!("{header}\n")),
-                        Err(error) => run_error = Some(error.to_string()),
-                    }
-                }
-            }
+            Ok(session) => match session.session_header() {
+                Ok(Some(header)) => match serde_json::to_value(&header) {
+                    Ok(header) => write_raw_stdout(&format!("{header}\n")),
+                    Err(error) => run_error = Some(error.to_string()),
+                },
+                Ok(None) => {}
+                Err(error) => run_error = Some(session.manager_error("print_metadata", error)),
+            },
             Err(error) => run_error = Some(error),
         }
     }
@@ -130,7 +136,7 @@ where
     if run_error.is_none() {
         match handle.current_session().await {
             Ok(session) => {
-                if let Err(error) = rebind(&session, &handle, mode, &state).await {
+                if let Err(error) = rebind(&session, &handle, mode, &state, None).await {
                     run_error = Some(error);
                 }
             }
@@ -232,6 +238,7 @@ where
         }
     }
     handle.dispose().await;
+    drop(handle);
     flush_raw_stdout().await;
 
     if let Some(code) = signal_code {
@@ -270,6 +277,7 @@ async fn rebind<S>(
     handle: &SessionCommandHandle<S>,
     mode: PrintModeKind,
     state: &Arc<Mutex<Subscriptions>>,
+    route: Option<crate::extensions::lifecycle::NativeLifecycleRoute>,
 ) -> Result<(), String>
 where
     S: SettingsStorageKind,
@@ -281,6 +289,7 @@ where
     };
     session
         .bind_extensions(ExtensionBindings {
+            lifecycle_route: route,
             mode: Some(extension_mode),
             command_context_actions_factory: Some(handle.command_context_factory(session)),
             on_error: Some(Arc::new(|error| {

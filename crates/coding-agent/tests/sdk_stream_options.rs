@@ -141,6 +141,7 @@ async fn build_session(
 ) -> Arc<AgentSession<InMemorySettingsStorage>> {
     let settings_manager =
         SettingsManager::in_memory(settings, SettingsManagerCreateOptions::default());
+    let lifecycle = pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new();
     let mut loader = DefaultResourceLoader::new(
         DefaultResourceLoaderOptions {
             cwd: cwd.display().to_string(),
@@ -149,10 +150,12 @@ async fn build_session(
             ..DefaultResourceLoaderOptions::default()
         },
         settings_manager,
+        lifecycle.clone(),
     );
     loader.reload(None).await;
 
     let result = create_agent_session::<InMemorySettingsStorage>(CreateAgentSessionOptions {
+        lifecycle,
         cwd: Some(cwd.display().to_string()),
         agent_dir: Some(agent_dir.display().to_string()),
         model_runtime: Some(runtime),
@@ -286,18 +289,23 @@ struct Capture {
 
 #[tokio::test]
 async fn http_idle_timeout_leaves_request_deadline_unset_while_provider_retry_timeout_forwards() {
-    let idle_only = capture_stream_options(
+    let Capture {
+        session, options, ..
+    } = capture_stream_options(
         Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(1234))]),
         None,
         Vec::new(),
     )
     .await;
-    let idle_only_options = idle_only.options.expect("captured");
+    let idle_only_options = options.expect("captured");
     assert_eq!(idle_only_options.timeout_ms, None);
     assert_eq!(idle_only_options.websocket_idle_timeout_ms, Some(1234));
-    idle_only.session.dispose();
+    session.dispose();
+    drop(session);
 
-    let explicit_deadline = capture_stream_options(
+    let Capture {
+        session, options, ..
+    } = capture_stream_options(
         Settings::from_iter([
             ("httpIdleTimeoutMs".to_owned(), json!(1234)),
             ("retry".to_owned(), json!({"provider": {"timeoutMs": 5678}})),
@@ -306,15 +314,16 @@ async fn http_idle_timeout_leaves_request_deadline_unset_while_provider_retry_ti
         Vec::new(),
     )
     .await;
-    let explicit_options = explicit_deadline.options.expect("captured");
+    let explicit_options = options.expect("captured");
     assert_eq!(explicit_options.timeout_ms, Some(5678));
     assert_eq!(explicit_options.websocket_idle_timeout_ms, Some(1234));
-    explicit_deadline.session.dispose();
+    session.dispose();
+    drop(session);
 }
 
 #[tokio::test]
 async fn request_timeout_overrides_the_setting() {
-    let options = capture_stream_options(
+    let capture = capture_stream_options(
         Settings::from_iter([
             ("httpIdleTimeoutMs".to_owned(), json!(1234)),
             ("retry".to_owned(), json!({"provider": {"timeoutMs": 5678}})),
@@ -326,20 +335,19 @@ async fn request_timeout_overrides_the_setting() {
         Vec::new(),
     )
     .await;
-    let capture = options;
     assert_eq!(capture.options.expect("captured").timeout_ms, Some(0));
     capture.session.dispose();
+    drop(capture.session);
 }
 
 #[tokio::test]
 async fn forwards_the_websocket_connect_timeout() {
-    let options = capture_stream_options(
+    let capture = capture_stream_options(
         Settings::from_iter([("websocketConnectTimeoutMs".to_owned(), json!(1234))]),
         None,
         Vec::new(),
     )
     .await;
-    let capture = options;
     assert_eq!(
         capture
             .options
@@ -348,11 +356,14 @@ async fn forwards_the_websocket_connect_timeout() {
         Some(1234)
     );
     capture.session.dispose();
+    drop(capture.session);
 }
 
 #[tokio::test]
 async fn forwards_provider_retry_settings() {
-    let options = capture_stream_options(
+    let Capture {
+        session, options, ..
+    } = capture_stream_options(
         Settings::from_iter([(
             "retry".to_owned(),
             json!({"provider": {"maxRetries": 2, "maxRetryDelayMs": 3000}}),
@@ -361,16 +372,18 @@ async fn forwards_provider_retry_settings() {
         Vec::new(),
     )
     .await;
-    let capture = options;
-    let options = capture.options.expect("captured");
+    let options = options.expect("captured");
     assert_eq!(options.max_retries, Some(2));
     assert_eq!(options.max_retry_delay_ms, Some(3000));
-    capture.session.dispose();
+    session.dispose();
+    drop(session);
 }
 
 #[tokio::test]
 async fn runs_before_provider_headers_on_assembled_headers() {
-    let options = capture_stream_options(
+    let Capture {
+        session, options, ..
+    } = capture_stream_options(
         Settings::new(),
         Some(SimpleStreamOptions {
             headers: Some(std::collections::BTreeMap::from([(
@@ -382,8 +395,7 @@ async fn runs_before_provider_headers_on_assembled_headers() {
         vec![header_hook()],
     )
     .await;
-    let capture = options;
-    let headers = capture.options.expect("captured").headers.expect("headers");
+    let headers = options.expect("captured").headers.expect("headers");
     assert_eq!(
         headers.get("x-provider"),
         Some(&Some("provider".to_owned()))
@@ -397,7 +409,8 @@ async fn runs_before_provider_headers_on_assembled_headers() {
         headers.get("x-hook"),
         Some(&Some("provider:model:explicit".to_owned()))
     );
-    capture.session.dispose();
+    session.dispose();
+    drop(session);
 }
 
 #[test]
@@ -583,6 +596,7 @@ async fn invalid_timeout_settings_fail_the_stream() {
             .contains("Invalid httpIdleTimeoutMs")
     );
     capture.session.dispose();
+    drop(capture);
 
     let capture = capture_stream_options(
         Settings::from_iter([("websocketConnectTimeoutMs".to_owned(), json!("bogus"))]),
@@ -600,6 +614,7 @@ async fn invalid_timeout_settings_fail_the_stream() {
             .contains("Invalid websocketConnectTimeoutMs")
     );
     capture.session.dispose();
+    drop(capture);
 }
 
 #[test]
@@ -644,7 +659,9 @@ fn block_images_filters_tool_result_images() {
 
 #[tokio::test]
 async fn request_websocket_and_retry_values_override_settings() {
-    let capture = capture_stream_options(
+    let Capture {
+        session, options, ..
+    } = capture_stream_options(
         Settings::from_iter([
             ("httpIdleTimeoutMs".to_owned(), json!(1234)),
             ("websocketConnectTimeoutMs".to_owned(), json!(1234)),
@@ -663,17 +680,20 @@ async fn request_websocket_and_retry_values_override_settings() {
         Vec::new(),
     )
     .await;
-    let options = capture.options.expect("captured");
+    let options = options.expect("captured");
     assert_eq!(options.websocket_connect_timeout_ms, Some(0));
     assert_eq!(options.websocket_idle_timeout_ms, Some(0));
     assert_eq!(options.max_retries, Some(5));
     assert_eq!(options.max_retry_delay_ms, Some(10));
-    capture.session.dispose();
+    session.dispose();
+    drop(session);
 }
 
 #[tokio::test]
 async fn negative_retry_settings_fall_back_to_request_values() {
-    let capture = capture_stream_options(
+    let Capture {
+        session, options, ..
+    } = capture_stream_options(
         Settings::from_iter([(
             "retry".to_owned(),
             json!({"provider": {"maxRetries": -1, "maxRetryDelayMs": -1, "timeoutMs": -1}}),
@@ -682,9 +702,10 @@ async fn negative_retry_settings_fall_back_to_request_values() {
         Vec::new(),
     )
     .await;
-    let options = capture.options.expect("captured");
+    let options = options.expect("captured");
     assert_eq!(options.max_retries, None);
-    capture.session.dispose();
+    session.dispose();
+    drop(session);
 }
 
 #[test]
@@ -1439,14 +1460,17 @@ async fn sdk_read_idle_timeout_captures_positive_zero_caller_overrides_and_keeps
         setting_ms: i64,
         request: Option<SimpleStreamOptions>,
     ) -> SimpleStreamOptions {
-        let capture = capture_stream_options(
+        let Capture {
+            session, options, ..
+        } = capture_stream_options(
             Settings::from_iter([("httpIdleTimeoutMs".to_owned(), json!(setting_ms))]),
             request,
             Vec::new(),
         )
         .await;
-        let opts = capture.options.expect("captured options");
-        capture.session.dispose();
+        let opts = options.expect("captured options");
+        session.dispose();
+        drop(session);
         opts
     }
 

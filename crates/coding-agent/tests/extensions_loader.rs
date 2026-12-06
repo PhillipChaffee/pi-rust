@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use pi_coding_agent::core::event_bus::EventBus;
+use pi_coding_agent::core::runtime_terminal::RuntimeLifecycle;
 use pi_coding_agent::extensions::api::{
     ExtensionApi, ExtensionFactory, ExtensionRuntime, InlineExtension, load_extension_from_factory,
 };
@@ -59,6 +60,7 @@ async fn loader_with(
             ..DefaultResourceLoaderOptions::default()
         },
         settings,
+        RuntimeLifecycle::default(),
     );
     loader.reload(None).await;
     loader
@@ -121,6 +123,7 @@ async fn named_factories_carry_the_hidden_mark() {
     assert_eq!(result.extensions.len(), 1);
     assert_eq!(result.extensions[0].path, "<inline:built-in>");
     assert!(result.extensions[0].hidden);
+    drop(loader);
 }
 
 #[tokio::test]
@@ -444,7 +447,7 @@ async fn reload_and_dispose_drop_extension_owned_bus_listeners() {
         (1, 1)
     );
 
-    session.reload(None).await;
+    session.reload(None).await.expect("manager");
     let stale = first_api
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -461,7 +464,7 @@ async fn reload_and_dispose_drop_extension_owned_bus_listeners() {
         (1, 1)
     );
 
-    session.reload(None).await;
+    session.reload(None).await.expect("manager");
     assert_eq!(
         emit_counts(&bus, &extension_calls, &host_calls).await,
         (1, 1)
@@ -472,4 +475,5 @@ async fn reload_and_dispose_drop_extension_owned_bus_listeners() {
         emit_counts(&bus, &extension_calls, &host_calls).await,
         (0, 1)
     );
+    drop(session);
 }

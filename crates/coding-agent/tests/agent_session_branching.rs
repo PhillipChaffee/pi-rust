@@ -62,6 +62,7 @@ async fn create_runtime(
     let runtime = create_agent_session_runtime(
         factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::default(),
             cwd: root.to_owned(),
             agent_dir,
             session_manager: manager,
@@ -95,7 +96,10 @@ async fn allows_forking_from_a_single_message() {
         .expect("prompt");
     runtime.session().agent().wait_for_idle().await;
 
-    let user_messages = runtime.session().user_messages_for_forking();
+    let user_messages = runtime
+        .session()
+        .user_messages_for_forking()
+        .expect("manager");
     assert_eq!(user_messages.len(), 1);
     assert_eq!(user_messages[0].1, "Say hello");
 
@@ -106,7 +110,7 @@ async fn allows_forking_from_a_single_message() {
     assert!(!outcome.cancelled);
     assert_eq!(outcome.selected_text.as_deref(), Some("Say hello"));
     assert!(runtime.session().agent().state().messages.is_empty());
-    assert!(runtime.session().session_file().is_some());
+    assert!(runtime.session().session_file().expect("manager").is_some());
     runtime.dispose().await;
 }
 
@@ -119,7 +123,7 @@ async fn supports_in_memory_forking_in_no_session_mode() {
     };
     let root = "/tmp/pi-session-branching-memory";
     let (mut runtime, _temp) = create_runtime(root, true).await;
-    assert!(runtime.session().session_file().is_none());
+    assert!(runtime.session().session_file().expect("manager").is_none());
 
     runtime
         .session()
@@ -127,7 +131,10 @@ async fn supports_in_memory_forking_in_no_session_mode() {
         .await
         .expect("prompt");
     runtime.session().agent().wait_for_idle().await;
-    let user_messages = runtime.session().user_messages_for_forking();
+    let user_messages = runtime
+        .session()
+        .user_messages_for_forking()
+        .expect("manager");
     assert_eq!(user_messages.len(), 1);
     assert!(!runtime.session().agent().state().messages.is_empty());
 
@@ -138,7 +145,7 @@ async fn supports_in_memory_forking_in_no_session_mode() {
     assert!(!outcome.cancelled);
     assert_eq!(outcome.selected_text.as_deref(), Some("Say hi"));
     assert!(runtime.session().agent().state().messages.is_empty());
-    assert!(runtime.session().session_file().is_none());
+    assert!(runtime.session().session_file().expect("manager").is_none());
     runtime.dispose().await;
 }
 
@@ -159,7 +166,10 @@ async fn forks_from_the_middle_of_a_conversation() {
             .expect("prompt");
         runtime.session().agent().wait_for_idle().await;
     }
-    let user_messages = runtime.session().user_messages_for_forking();
+    let user_messages = runtime
+        .session()
+        .user_messages_for_forking()
+        .expect("manager");
     assert_eq!(user_messages.len(), 3);
 
     let outcome = runtime

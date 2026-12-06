@@ -111,6 +111,7 @@ async fn a_local_child_handshakes_registers_and_reuses_one_process() {
 
     loader.invalidate().await;
     assert!(child.marker.exists(), "the child exited after stdin closed");
+    drop(loader);
 }
 
 #[tokio::test]
@@ -139,6 +140,7 @@ async fn retain_shuts_down_the_paths_that_left_the_set() {
 
     loader.invalidate().await;
     assert!(kept.marker.exists());
+    drop(loader);
 }
 
 #[tokio::test]
@@ -160,6 +162,7 @@ async fn a_cwd_change_respawns_every_child() {
         .await;
     assert!(second.errors.is_empty(), "{:?}", second.errors);
     assert_eq!(starts(&child.counter), 2, "a cwd change retires the cache");
+    drop(loader);
 }
 
 #[tokio::test]
@@ -185,6 +188,7 @@ async fn a_handshake_version_drift_fails_closed() {
         "{}",
         outcome.errors[0].error
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -207,6 +211,7 @@ async fn a_silent_child_hits_the_handshake_deadline() {
         "{}",
         outcome.errors[0].error
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -239,6 +244,7 @@ async fn a_child_that_ignores_stdin_end_is_killed_after_the_grace() {
         started.elapsed() < Duration::from_secs(1),
         "the grace expires and the child is killed"
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -259,6 +265,7 @@ async fn a_missing_binary_reports_a_load_error() {
         "{}",
         outcome.errors[0].error
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -393,12 +400,14 @@ async fn provider_registrations_queue_into_the_shared_runtime() {
     let pending = outcome.runtime.take_pending_provider_registrations();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].name, "demo-provider");
+    drop(loader);
 }
 
 #[test]
 fn the_spawn_surfaces_render() {
     let loader = ExtensionLoader::new();
     assert!(format!("{loader:?}").contains("ExtensionLoader"));
+    drop(loader);
     let error = SpawnError::new("boom");
     assert_eq!(error.to_string(), "boom");
     let options = SpawnOptions::new(
@@ -415,6 +424,7 @@ fn the_spawn_surfaces_render() {
         },
     );
     assert!(format!("{options:?}").contains("/cwd"));
+    drop(options);
 }
 
 #[test]
@@ -438,4 +448,5 @@ fn the_relay_reports_to_the_latest_bound_listener() {
     *lock(&loader.listener) = None;
     relay(&error);
     assert_eq!(*seen.lock().expect("seen"), 1);
+    drop(loader);
 }

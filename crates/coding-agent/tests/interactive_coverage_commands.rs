@@ -149,6 +149,7 @@ async fn settings_callbacks_write_every_setting_and_send_every_command() {
     );
     drop(guard);
     assert_eq!(harness.frame.current_tui_mode(), TuiMode::Fullscreen);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -182,6 +183,7 @@ async fn model_and_thinking_selectors_select_persist_and_cancel() {
     );
     common::interactive::submit(&harness, "/thinking bogus").await;
     assert!(harness.chat_text().contains("Unknown thinking level"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -216,6 +218,7 @@ async fn thinking_and_model_cycles_and_daxnuts_row_are_reachable_directly() {
     let before = harness.frame.chat_container().children.borrow().len();
     harness.frame.check_daxnuts_easter_egg(&daxnuts);
     assert!(harness.frame.chat_container().children.borrow().len() > before);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -268,6 +271,7 @@ async fn scoped_model_application_and_persistence_cover_every_branch() {
     assert!(harness.chat_text().contains("Model selection saved"));
     harness.frame.persist_scoped_models(Some(all));
     harness.frame.persist_scoped_models(None);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -304,11 +308,13 @@ async fn implicit_reload_trust_is_saved_once_for_the_armed_cwd() {
         harness
             .frame
             .maybe_save_implicit_project_trust_after_reload()
+            .expect("manager")
     );
     assert!(
         !harness
             .frame
             .maybe_save_implicit_project_trust_after_reload()
+            .expect("manager")
     );
 }
 
@@ -327,6 +333,7 @@ async fn implicit_reload_trust_skips_unarmed_or_untrusted_projects() {
         !harness
             .frame
             .maybe_save_implicit_project_trust_after_reload()
+            .expect("manager")
     );
     harness
         .frame
@@ -339,6 +346,7 @@ async fn implicit_reload_trust_skips_unarmed_or_untrusted_projects() {
         !harness
             .frame
             .maybe_save_implicit_project_trust_after_reload()
+            .expect("manager")
     );
 }
 
@@ -369,11 +377,12 @@ async fn tree_selector_navigates_to_an_entry_and_reports_the_leaf() {
     harness.frame.drain_commands().await;
     assert!(harness.chat_text().contains("Navigated to selected point"));
 
-    let Some(leaf) = harness.frame.session().leaf_id() else {
+    let Some(leaf) = harness.frame.session().leaf_id().expect("manager") else {
         return;
     };
     harness.frame.navigate_tree(&leaf).await;
     assert!(harness.chat_text().contains("Already at this point"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -386,46 +395,49 @@ async fn tree_selector_prompt_awaits_the_summary_choice() {
 
     common::interactive::submit(&harness, "/tree").await;
     harness.send_input("\r");
-    let mut drain = Box::pin(harness.frame.drain_commands());
-    tokio::select! {
-        () = &mut drain => {}
-        () = tokio::time::sleep(Duration::from_millis(40)) => {
-            harness.send_input("\r");
-            drain.await;
+    {
+        let mut drain = Box::pin(harness.frame.drain_commands());
+        tokio::select! {
+            () = &mut drain => {}
+            () = tokio::time::sleep(Duration::from_millis(40)) => {
+                harness.send_input("\r");
+                drain.await;
+            }
         }
-    }
-    assert!(
-        !harness.chat_text().is_empty(),
-        "the navigation outcome is reported"
-    );
+        assert!(
+            !harness.chat_text().is_empty(),
+            "the navigation outcome is reported"
+        );
 
-    common::interactive::submit(&harness, "/tree").await;
-    harness.send_input("\r");
-    let mut drain = Box::pin(harness.frame.drain_commands());
-    tokio::select! {
-        () = &mut drain => {}
-        () = tokio::time::sleep(Duration::from_millis(40)) => {
-            harness.send_input("\x1b");
-            drain.await;
+        common::interactive::submit(&harness, "/tree").await;
+        harness.send_input("\r");
+        let mut drain = Box::pin(harness.frame.drain_commands());
+        tokio::select! {
+            () = &mut drain => {}
+            () = tokio::time::sleep(Duration::from_millis(40)) => {
+                harness.send_input("\x1b");
+                drain.await;
+            }
         }
-    }
-    harness.send_input("\x1b");
+        harness.send_input("\x1b");
 
-    common::interactive::submit(&harness, "/tree").await;
-    harness.send_input("\r");
-    let mut drain = Box::pin(harness.frame.drain_commands());
-    tokio::select! {
-        () = &mut drain => {}
-        () = tokio::time::sleep(Duration::from_millis(40)) => {
-            harness.send_input("\x1b[B");
-            harness.send_input("\x1b[B");
-            harness.send_input("\r");
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            harness.send_input("notes");
-            harness.send_input("\r");
-            drain.await;
+        common::interactive::submit(&harness, "/tree").await;
+        harness.send_input("\r");
+        let mut drain = Box::pin(harness.frame.drain_commands());
+        tokio::select! {
+            () = &mut drain => {}
+            () = tokio::time::sleep(Duration::from_millis(40)) => {
+                harness.send_input("\x1b[B");
+                harness.send_input("\x1b[B");
+                harness.send_input("\r");
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                harness.send_input("notes");
+                harness.send_input("\r");
+                drain.await;
+            }
         }
     }
+    drop(harness);
 }
 
 #[tokio::test]
@@ -442,6 +454,7 @@ async fn user_message_selector_forks_and_cancels() {
     harness.send_input("\r");
     harness.frame.drain_commands().await;
     assert!(!harness.chat_text().contains("No messages to fork from"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -452,6 +465,7 @@ async fn fork_command_without_messages_and_clone_at_the_leaf() {
     common::interactive::submit(&harness, "/clone").await;
     assert!(!harness.chat_text().is_empty());
 
+    drop(harness);
     let harness = common::interactive::harness_with(HarnessOptions {
         messages: common::interactive::conversation_messages(),
         ..HarnessOptions::default()
@@ -459,6 +473,7 @@ async fn fork_command_without_messages_and_clone_at_the_leaf() {
     .await;
     common::interactive::submit(&harness, "/clone").await;
     assert!(harness.chat_text().contains("Cloned to new session"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -476,6 +491,7 @@ async fn session_selector_switches_and_cancels() {
     harness.send_input("\r");
     harness.frame.drain_commands().await;
     assert!(!harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -487,6 +503,7 @@ async fn switching_to_a_missing_session_reports_an_error() {
         .await;
     assert!(result.is_err());
     assert!(!harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -495,6 +512,7 @@ async fn settings_selector_mounts_and_cancels() {
     common::interactive::submit(&harness, "/settings").await;
     harness.send_input("\x1b");
     assert!(harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -526,6 +544,7 @@ async fn fatal_runtime_errors_report_and_stop_the_frame() {
     assert!(harness.chat_text().contains("Fatal: boom"));
     assert!(harness.frame.tui().is_stopped());
     harness.frame.shutdown().await;
+    drop(harness);
 }
 
 fn api_key_auth(key: &str) -> pi_coding_agent::auth_storage::AuthStorageData {
@@ -558,6 +577,7 @@ async fn export_html_jsonl_and_failure_paths_report_status() {
 
     common::interactive::submit(&harness, "/export /definitely/missing/out.html").await;
     assert!(harness.chat_text().contains("Failed to export session"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -569,6 +589,7 @@ async fn name_command_reports_usage_sets_and_reads_the_name() {
     assert!(harness.chat_text().contains("Session name set: boundary"));
     common::interactive::submit(&harness, "/name").await;
     assert!(harness.chat_text().contains("Session name: boundary"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -597,8 +618,18 @@ async fn session_info_renders_cost_breakdown_and_usage() {
     .await;
     common::interactive::submit(&harness, "/session").await;
     let text = harness.chat_text();
-    assert!(harness.frame.session().session_stats().cost > 0.0, "{text}");
+    assert!(
+        harness
+            .frame
+            .session()
+            .session_stats()
+            .expect("manager")
+            .cost
+            > 0.0,
+        "{text}"
+    );
     assert!(text.contains("Session Info"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -612,6 +643,7 @@ async fn copy_command_copies_the_last_assistant_message() {
     common::interactive::submit(&harness, "/copy").await;
     assert_eq!(clipboard.copied(), vec!["reply".to_owned()]);
     assert!(harness.chat_text().contains("Copied last agent message"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -645,6 +677,7 @@ async fn login_and_logout_selectors_cover_selection_and_cancel() {
             .any(|provider| provider.id == "faux"),
         "the fixture provider offers a login option"
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -682,6 +715,7 @@ async fn login_command_starts_a_provider_and_finishes_on_the_frame_command() {
         )
         .await;
     assert!(harness.chat_text().contains("failed: denied"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -689,6 +723,7 @@ async fn logout_failure_reports_an_error() {
     let harness = Harness::new(HarnessOptions::default()).await;
     harness.frame.logout_provider("no-such-provider").await;
     assert!(!harness.chat_text().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -797,6 +832,7 @@ async fn auth_prompts_round_trip_every_kind_through_the_login_dialog() {
         receiver.await.expect("prompt"),
         Err("Login cancelled".to_owned())
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -852,6 +888,7 @@ async fn auth_notifications_render_every_event() {
         harness.frame.drain_ui_requests();
     }
     assert!(harness.frame.login_dialog().is_some());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -860,6 +897,7 @@ async fn startup_submit_keeps_the_text_and_reports_progress() {
     harness.frame.handle_startup_submit("typed early");
     assert_eq!(harness.frame.editor().get_text(), "typed early");
     assert!(harness.chat_text().contains("Startup is still in progress"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -872,6 +910,7 @@ async fn tui_mode_change_reports_an_open_overlay() {
     harness.frame.drain_commands().await;
     assert!(harness.chat_text().contains("Close active overlays"));
     assert_eq!(harness.frame.current_tui_mode(), TuiMode::Regular);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -913,6 +952,7 @@ async fn tree_navigation_cancel_reopens_and_custom_prompt_uses_the_editor() {
         result.is_ok(),
         "the custom prompt editor releases navigation"
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -959,6 +999,7 @@ async fn login_selector_selects_a_provider_and_returns_to_the_selector() {
     harness.frame.drain_commands().await;
     assert!(harness.frame.login_dialog().is_some());
     harness.frame.shutdown().await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -1012,6 +1053,7 @@ async fn implicit_trust_matching_cwd_skips_untrusted_or_recorded_projects() {
         !harness
             .frame
             .maybe_save_implicit_project_trust_after_reload()
+            .expect("manager")
     );
 
     harness
@@ -1026,7 +1068,9 @@ async fn implicit_trust_matching_cwd_skips_untrusted_or_recorded_projects() {
         !harness
             .frame
             .maybe_save_implicit_project_trust_after_reload()
+            .expect("manager")
     );
+    drop(harness);
 }
 
 fn trust_store(agent_dir: &str, cwd: &str) {
@@ -1192,6 +1236,7 @@ async fn settings_http_idle_timeout_callback_reconfigures_live_default_http_clie
         pi_ai::http::default_http_config().idle_timeout_ms,
         Some(150)
     );
+    drop(harness);
 }
 
 struct ResetCodexWebsocketGuard;
@@ -1400,6 +1445,8 @@ async fn settings_http_idle_timeout_preserves_trusted_project_override_for_http_
         !chat.contains("HTTP idle timeout: disabled"),
         "chat notice must report effective merged timeout, not raw global disabled; got: {chat}"
     );
+    drop(session);
+    drop(harness);
 }
 
 async fn spawn_chunked_pause_origin(pause: Duration) -> String {
@@ -1540,4 +1587,6 @@ async fn settings_http_idle_timeout_change_does_not_retime_in_flight_request() {
             .expect_err("subsequent ambient request enforces new 120ms read-idle"),
         pi_ai::http::HttpError::Timeout
     );
+    drop(session);
+    drop(harness);
 }

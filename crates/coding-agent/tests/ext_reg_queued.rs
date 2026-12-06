@@ -140,4 +140,5 @@ async fn queued_slash_command_follow_up_stays_raw_user_text() {
             .iter()
             .any(|text| text == "queued follow-up handled by model")
     );
+    drop(session);
 }

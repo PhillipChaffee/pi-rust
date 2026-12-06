@@ -158,16 +158,17 @@ async fn context_accessors_bind_default_and_fail_stale() {
             Arc::new(move || flag.store(true, Ordering::SeqCst))
         }),
         get_context_usage: Some(Arc::new(|| {
-            Some(ContextUsage {
+            Ok(Some(ContextUsage {
                 tokens: Some(1_000),
                 context_window: 200_000,
                 percent: Some(0.5),
-            })
+            }))
         })),
         compact: Some({
             let flag = Arc::clone(&ran_compact);
             Arc::new(move |_instructions: Option<String>| {
                 flag.store(true, Ordering::SeqCst);
+                Ok(())
             })
         }),
         get_system_prompt: Some(Arc::new(|| "bound prompt".to_string())),
@@ -245,6 +246,7 @@ async fn context_accessors_bind_default_and_fail_stale() {
     };
     assert!(format!("{command:?}").contains("ResolvedCommand"));
     assert!(format!("{:?}", Arc::clone(&bound_actions)).contains("bound_actions: 13"));
+    drop(bound);
 
     let unbound = HandlerContext::new(
         "/tmp/project".to_string(),
@@ -273,6 +275,7 @@ async fn context_accessors_bind_default_and_fail_stale() {
     unbound.compact(None).expect("compact");
     assert!(unbound.get_system_prompt().expect("prompt").is_empty());
     let options = unbound.get_system_prompt_options().expect("options");
+    drop(unbound);
     assert_eq!(options.cwd, "/tmp/project");
 
     let stale = HandlerContext::new(
@@ -304,6 +307,7 @@ async fn context_accessors_bind_default_and_fail_stale() {
     assert!(stale.compact(None).is_err());
     assert!(stale.get_system_prompt().is_err());
     assert!(stale.get_system_prompt_options().is_err());
+    drop(stale);
 }
 
 #[test]

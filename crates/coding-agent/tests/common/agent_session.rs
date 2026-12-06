@@ -233,6 +233,7 @@ pub async fn build(setup: SessionSetup) -> Arc<AgentSession<InMemorySettingsStor
     });
     let settings_manager =
         SettingsManager::in_memory(&settings, SettingsManagerCreateOptions::default());
+    let lifecycle = pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new();
     let mut loader = DefaultResourceLoader::new(
         DefaultResourceLoaderOptions {
             cwd: root.clone(),
@@ -246,9 +247,11 @@ pub async fn build(setup: SessionSetup) -> Arc<AgentSession<InMemorySettingsStor
             ..DefaultResourceLoaderOptions::default()
         },
         settings_manager,
+        lifecycle.clone(),
     );
     loader.reload(None).await;
     let session = AgentSession::new(AgentSessionConfig {
+        lifecycle,
         agent,
         session_manager: manager,
         resource_loader: pi_coding_agent::resource_loader::shared_resource_loader(loader),
@@ -384,6 +387,7 @@ pub fn runtime_factory(
         Box::pin(async move {
             let services = create_agent_session_services::<InMemorySettingsStorage>(
                 CreateAgentSessionServicesOptions {
+                    lifecycle: options.lifecycle.clone(),
                     cwd: options.cwd.clone(),
                     agent_dir: Some(options.agent_dir.clone()),
                     settings_manager: None,

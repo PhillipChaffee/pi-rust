@@ -118,6 +118,7 @@ async fn agent_settled_emits_once_after_retry() {
             "agent_settled:true".to_owned(),
         ]
     );
+    drop(session);
 }
 
 /// #6363: settlement waits for `agent_end` follow-ups.
@@ -211,4 +212,5 @@ async fn agent_settled_waits_for_agent_end_follow_ups() {
     assert_eq!(public_ends.load(Ordering::SeqCst), 2);
     assert_eq!(public_settled.load(Ordering::SeqCst), 1);
     assert_eq!(settled_states.lock().expect("lock").clone(), vec![true]);
+    drop(session);
 }

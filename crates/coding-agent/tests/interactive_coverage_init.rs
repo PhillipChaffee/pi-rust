@@ -88,6 +88,8 @@ async fn run_initializes_reports_startup_state_and_shuts_down_on_quit() {
     assert!(text.contains("startup info"), "{text}");
     assert!(text.contains("Migrated credentials"), "{text}");
     assert!(text.contains("fell back"), "{text}");
+    drop(frame);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -151,6 +153,7 @@ async fn switch_tui_mode_restores_progress_and_blocks_on_overlays() {
     );
     release.notify_waiters();
     let _ = prompt.await;
+    drop(harness);
 }
 
 #[tokio::test]
@@ -191,6 +194,7 @@ async fn apply_runtime_settings_rebinds_every_surface() {
             .contains("Invalid httpIdleTimeoutMs")
     );
     let _ = pi_ai::http::configure_default_http_client(previous_http);
+    drop(bad_harness);
 }
 
 fn guard<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -204,7 +208,11 @@ async fn terminal_title_and_progress_write_the_osc_sequences() {
     let harness = Harness::new(HarnessOptions::default()).await;
     harness.frame.update_terminal_title();
     assert!(harness.terminal.writes().contains("\x1b]0;"));
-    harness.frame.session().set_session_name("title test");
+    harness
+        .frame
+        .session()
+        .set_session_name("title test")
+        .expect("manager");
     harness.frame.update_terminal_title();
     assert!(harness.terminal.writes().contains("title test"));
 
@@ -212,6 +220,7 @@ async fn terminal_title_and_progress_write_the_osc_sequences() {
     assert!(harness.terminal.writes().contains("\x1b]9;4;3\x07"));
     harness.frame.set_terminal_progress(false);
     assert!(harness.terminal.writes().contains("\x1b]9;4;0\x07"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -262,6 +271,7 @@ async fn init_and_shutdown_are_idempotent_and_fullscreen_stop_preserves_the_scre
     harness.frame.shutdown().await;
     harness.frame.shutdown().await;
     assert!(harness.frame.tui().is_stopped());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -310,6 +320,7 @@ async fn initialized_submit_and_control_keys_reach_the_frame() {
     harness.frame.drain_commands().await;
     assert!(harness.frame.tui().is_stopped());
     harness.frame.shutdown().await;
+    drop(harness);
 }
 
 #[tokio::test]

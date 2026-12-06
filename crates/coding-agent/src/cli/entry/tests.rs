@@ -351,7 +351,14 @@ async fn build_session_options_projects_scoped_models_thinking_and_tools() {
         "--exclude-tools",
         "edit",
     ]);
-    let built = build_session_options(&parsed, &scoped, false, &runtime, &settings);
+    let built = build_session_options(
+        &parsed,
+        &scoped,
+        false,
+        &runtime,
+        &settings,
+        crate::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     assert_eq!(
         built.options.model.as_ref().map(|m| m.id.as_str()),
         Some("m1")
@@ -364,9 +371,17 @@ async fn build_session_options_projects_scoped_models_thinking_and_tools() {
     );
     assert_eq!(built.options.exclude_tools, Some(vec!["edit".to_owned()]));
     assert!(!built.cli_thinking_from_model);
+    drop(built);
 
     let explicit_thinking = parse_args(&["--thinking", "high", "--no-tools"]);
-    let built = build_session_options(&explicit_thinking, &scoped, false, &runtime, &settings);
+    let built = build_session_options(
+        &explicit_thinking,
+        &scoped,
+        false,
+        &runtime,
+        &settings,
+        crate::core::runtime_terminal::RuntimeLifecycle::new(),
+    );
     assert_eq!(built.options.thinking_level, Some(ThinkingLevel::High));
     assert_eq!(built.options.no_tools, Some(NoTools::All));
 }
@@ -685,6 +700,7 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
         false,
         &runtime,
         &settings_empty,
+        crate::core::runtime_terminal::RuntimeLifecycle::new(),
     );
     assert_eq!(
         built_cli.options.model.as_ref().map(|m| m.id.as_str()),
@@ -692,6 +708,7 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
     );
     assert_eq!(built_cli.options.thinking_level, Some(ThinkingLevel::High));
     assert!(built_cli.cli_thinking_from_model);
+    drop(built_cli);
 
     let built_warn = build_session_options(
         &parse_args(&["--model", "openai/does-not-exist"]),
@@ -699,6 +716,7 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
         false,
         &runtime,
         &settings_empty,
+        crate::core::runtime_terminal::RuntimeLifecycle::new(),
     );
     assert!(
         built_warn
@@ -706,6 +724,7 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
             .iter()
             .any(|d| d.kind == AgentSessionRuntimeDiagnosticKind::Warning)
     );
+    drop(built_warn);
 
     let built_err = build_session_options(
         &parse_args(&["--provider", "nonexistent-provider", "--model", "nope"]),
@@ -713,6 +732,7 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
         false,
         &runtime,
         &settings_empty,
+        crate::core::runtime_terminal::RuntimeLifecycle::new(),
     );
     assert!(
         built_err
@@ -720,6 +740,7 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
             .iter()
             .any(|d| d.kind == AgentSessionRuntimeDiagnosticKind::Error)
     );
+    drop(built_err);
 
     let mut saved_global = Settings::new();
     saved_global.insert(
@@ -748,6 +769,7 @@ async fn build_session_options_covers_cli_model_diagnostics_and_saved_default_se
         false,
         &runtime,
         &settings_saved,
+        crate::core::runtime_terminal::RuntimeLifecycle::new(),
     );
     assert_eq!(
         built_saved.options.model.as_ref().map(|m| m.id.as_str()),
@@ -1066,6 +1088,7 @@ async fn entry_deprecation_extension_flags_themes_and_runtime_factory_work() {
     let runtime = crate::core::agent_session_runtime::create_agent_session_runtime(
         factory,
         crate::core::agent_session_runtime::CreateAgentSessionRuntimeOptions {
+            lifecycle: crate::core::runtime_terminal::RuntimeLifecycle::new(),
             cwd: project_dir.display().to_string(),
             agent_dir: agent_dir.display().to_string(),
             session_manager: sm,
@@ -1086,4 +1109,5 @@ async fn entry_deprecation_extension_flags_themes_and_runtime_factory_work() {
             .iter()
             .any(|d| d.message.contains("factory-load-boom"))
     );
+    drop(runtime);
 }

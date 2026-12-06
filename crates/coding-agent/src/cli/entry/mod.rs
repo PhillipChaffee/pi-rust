@@ -612,6 +612,7 @@ pub async fn run_cli(args: &[String], options: EntryOptions) -> i32 {
     let runtime = match create_agent_session_runtime(
         create_runtime,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: crate::core::runtime_terminal::RuntimeLifecycle::new(),
             cwd: session_cwd,
             agent_dir: agent_dir_str,
             session_manager,
@@ -773,18 +774,18 @@ pub async fn run_cli(args: &[String], options: EntryOptions) -> i32 {
         });
     }
 
-    match app_mode {
-        AppMode::Rpc => {
+    match (app_mode, runtime) {
+        (AppMode::Rpc, runtime) => {
             print_timings();
             let lines = spawn_stdin_jsonl_reader();
             run_rpc_mode(runtime, lines).await
         }
-        AppMode::Interactive => {
+        (AppMode::Interactive, runtime) => {
             let model_fallback_message = runtime.model_fallback_message().map(str::to_owned);
             let fullscreen_exit_output =
                 crate::core::agent_session::lock(&runtime.services().settings_manager)
                     .get_fullscreen_exit_output();
-            let interactive_mode = InteractiveMode::new(
+            let interactive_mode = match InteractiveMode::new(
                 runtime,
                 InteractiveModeOptions {
                     migrated_providers: migration_report.migrated_auth_providers,
@@ -800,7 +801,13 @@ pub async fn run_cli(args: &[String], options: EntryOptions) -> i32 {
                     skip_managed_tool_setup: false,
                     offline: offline_mode,
                 },
-            );
+            ) {
+                Ok(mode) => mode,
+                Err(error) => {
+                    write_stderr_line(&error.to_string());
+                    return 1;
+                }
+            };
             if startup_benchmark {
                 interactive_mode.init().await;
                 time("interactiveMode.init", TIMING_NAMESPACE);
@@ -815,7 +822,7 @@ pub async fn run_cli(args: &[String], options: EntryOptions) -> i32 {
             print_timings();
             Box::pin(interactive_mode.run()).await
         }
-        AppMode::Print | AppMode::Json => {
+        (AppMode::Print | AppMode::Json, runtime) => {
             print_timings();
             let exit_code = run_print_mode(
                 runtime,

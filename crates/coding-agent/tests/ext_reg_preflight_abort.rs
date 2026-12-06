@@ -189,4 +189,5 @@ async fn parallel_preflight_abort_skips_execution() {
             .iter()
             .all(|(_, text)| text == "Operation aborted")
     );
+    drop(session);
 }

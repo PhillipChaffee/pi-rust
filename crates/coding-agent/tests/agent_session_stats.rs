@@ -94,7 +94,7 @@ fn entries(manager: &SessionManager) -> Vec<SessionEntry> {
 }
 
 fn assert_cost_totals(session: &AgentSession<InMemorySettingsStorage>) {
-    let stats = session.session_stats();
+    let stats = session.session_stats().expect("manager");
     assert_eq!(
         (
             stats.tokens.input,
@@ -149,8 +149,11 @@ async fn exposes_the_current_context_usage_alongside_token_totals() {
         .expect("append");
     let session = create_session(manager).await;
 
-    let stats = session.session_stats();
-    assert_eq!(stats.context_usage, session.context_usage());
+    let stats = session.session_stats().expect("manager");
+    assert_eq!(
+        stats.context_usage,
+        session.context_usage().expect("manager")
+    );
     let context_usage = stats.context_usage.expect("context usage");
     assert_eq!(context_usage.tokens, Some(200));
     assert_eq!(
@@ -168,11 +171,12 @@ async fn reports_unknown_current_context_usage_immediately_after_compaction() {
     let manager = compacted_history("/tmp/pi-session-stats");
     let session = create_session(manager).await;
 
-    let stats = session.session_stats();
+    let stats = session.session_stats().expect("manager");
     assert_eq!(stats.tokens.input, 375_000);
     let context_usage = stats.context_usage.expect("context usage");
     assert_eq!(context_usage.tokens, None);
     assert_eq!(context_usage.percent, None);
+    drop(session);
 }
 
 #[tokio::test]
@@ -185,7 +189,7 @@ async fn uses_post_compaction_usage_for_current_context_instead_of_stale_kept_us
         .expect("append");
     let session = create_session(manager).await;
 
-    let stats = session.session_stats();
+    let stats = session.session_stats().expect("manager");
     assert_eq!(stats.tokens.input, 400_000);
     let context_usage = stats.context_usage.expect("context usage");
     assert_eq!(context_usage.tokens, Some(25_000));
@@ -193,6 +197,7 @@ async fn uses_post_compaction_usage_for_current_context_instead_of_stale_kept_us
         context_usage.percent,
         Some((25_000.0 / anthropic_model().context_window as f64) * 100.0)
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -311,8 +316,9 @@ async fn ignores_zero_usage_messages_when_checking_for_post_compaction_context_u
         .expect("append");
     let session = create_session(manager).await;
 
-    let stats = session.session_stats();
+    let stats = session.session_stats().expect("manager");
     let context_usage = stats.context_usage.expect("context usage");
     let tokens = context_usage.tokens.expect("known tokens");
     assert!(tokens > 25_000);
+    drop(session);
 }

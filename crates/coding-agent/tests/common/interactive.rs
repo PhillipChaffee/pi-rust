@@ -653,6 +653,7 @@ impl Harness {
             Box::pin(async move {
                 let services = create_agent_session_services::<InMemorySettingsStorage>(
                     CreateAgentSessionServicesOptions {
+                        lifecycle: runtime_options.lifecycle.clone(),
                         cwd: runtime_options.cwd.clone(),
                         agent_dir: Some(runtime_options.agent_dir.clone()),
                         settings_manager: Some(build_in_memory_settings_manager(
@@ -699,6 +700,7 @@ impl Harness {
         let runtime = create_agent_session_runtime(
             factory,
             CreateAgentSessionRuntimeOptions {
+                lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
                 cwd: cwd.clone(),
                 agent_dir: agent_dir.clone(),
                 session_manager: manager,
@@ -718,7 +720,8 @@ impl Harness {
             runtime,
             frame_options,
             Some(Box::new(terminal.clone())),
-        );
+        )
+        .expect("interactive mode");
         Self {
             frame,
             terminal,
@@ -1033,6 +1036,7 @@ pub fn first_user_message_id(harness: &Harness) -> String {
         .frame
         .session()
         .user_messages_for_forking()
+        .expect("manager available")
         .first()
         .map(|(id, _)| id.clone())
         .expect("the fixture seeds a user message")

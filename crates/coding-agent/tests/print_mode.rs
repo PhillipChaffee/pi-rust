@@ -128,6 +128,7 @@ async fn build_runtime(
     create_agent_session_runtime(
         factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
             cwd: fixture.cwd.clone(),
             agent_dir: fixture.agent_dir.clone(),
             session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
@@ -177,29 +178,34 @@ async fn registry_with_error_reply() -> pi_coding_agent::model_registry::ModelRe
 async fn text_mode_prompts_with_images_and_emits_shutdown() {
     let fixture = Fixture::new();
     let log: Arc<Mutex<Vec<SessionShutdownReason>>> = Arc::new(Mutex::new(Vec::new()));
-    let runtime = build_runtime(
-        &fixture,
-        shutdown_extension(Arc::clone(&log)),
-        registry_with_faux().await,
-    )
-    .await;
-    let session = Arc::clone(runtime.session());
-    let captured = CapturedStdout::new();
-    let images = vec![ImageContent {
-        data: "abc".to_owned(),
-        mime_type: "image/png".to_owned(),
-    }];
+    let session;
+    let captured;
+    let images;
+    let code = {
+        let runtime = build_runtime(
+            &fixture,
+            shutdown_extension(Arc::clone(&log)),
+            registry_with_faux().await,
+        )
+        .await;
+        session = Arc::clone(runtime.session());
+        captured = CapturedStdout::new();
+        images = vec![ImageContent {
+            data: "abc".to_owned(),
+            mime_type: "image/png".to_owned(),
+        }];
 
-    let code = Box::pin(run_print_mode(
-        runtime,
-        PrintModeOptions {
-            mode: PrintModeKind::Text,
-            initial_message: Some("Say done".to_owned()),
-            initial_images: images.clone(),
-            ..PrintModeOptions::default()
-        },
-    ))
-    .await;
+        Box::pin(run_print_mode(
+            runtime,
+            PrintModeOptions {
+                mode: PrintModeKind::Text,
+                initial_message: Some("Say done".to_owned()),
+                initial_images: images.clone(),
+                ..PrintModeOptions::default()
+            },
+        ))
+        .await
+    };
 
     assert_eq!(code, 0);
     assert_eq!(captured.text(), "ok\n");
@@ -227,29 +233,33 @@ async fn text_mode_prompts_with_images_and_emits_shutdown() {
     assert!(blocks.iter().any(
         |block| matches!(block, pi_ai::types::UserBlock::Image(image) if image == &images[0])
     ));
+    drop(session);
 }
 
 #[tokio::test]
 async fn json_mode_streams_events_and_emits_shutdown() {
     let fixture = Fixture::new();
     let log: Arc<Mutex<Vec<SessionShutdownReason>>> = Arc::new(Mutex::new(Vec::new()));
-    let runtime = build_runtime(
-        &fixture,
-        shutdown_extension(Arc::clone(&log)),
-        registry_with_faux().await,
-    )
-    .await;
-    let captured = CapturedStdout::new();
+    let captured;
+    let code = {
+        let runtime = build_runtime(
+            &fixture,
+            shutdown_extension(Arc::clone(&log)),
+            registry_with_faux().await,
+        )
+        .await;
+        captured = CapturedStdout::new();
 
-    let code = Box::pin(run_print_mode(
-        runtime,
-        PrintModeOptions {
-            mode: PrintModeKind::Json,
-            messages: vec!["hello".to_owned()],
-            ..PrintModeOptions::default()
-        },
-    ))
-    .await;
+        Box::pin(run_print_mode(
+            runtime,
+            PrintModeOptions {
+                mode: PrintModeKind::Json,
+                messages: vec!["hello".to_owned()],
+                ..PrintModeOptions::default()
+            },
+        ))
+        .await
+    };
 
     assert_eq!(code, 0);
     let output = captured.text();
@@ -273,18 +283,21 @@ async fn text_mode_reports_an_assistant_error_and_emits_shutdown() {
     let fixture = Fixture::new();
     let log: Arc<Mutex<Vec<SessionShutdownReason>>> = Arc::new(Mutex::new(Vec::new()));
     let registry = registry_with_error_reply().await;
-    let runtime = build_runtime(&fixture, shutdown_extension(Arc::clone(&log)), registry).await;
-    let captured = CapturedStdout::new();
+    let captured;
+    let code = {
+        let runtime = build_runtime(&fixture, shutdown_extension(Arc::clone(&log)), registry).await;
+        captured = CapturedStdout::new();
 
-    let code = Box::pin(run_print_mode(
-        runtime,
-        PrintModeOptions {
-            mode: PrintModeKind::Text,
-            initial_message: Some("fail".to_owned()),
-            ..PrintModeOptions::default()
-        },
-    ))
-    .await;
+        Box::pin(run_print_mode(
+            runtime,
+            PrintModeOptions {
+                mode: PrintModeKind::Text,
+                initial_message: Some("fail".to_owned()),
+                ..PrintModeOptions::default()
+            },
+        ))
+        .await
+    };
 
     assert_eq!(code, 1);
     assert_eq!(captured.text(), "");

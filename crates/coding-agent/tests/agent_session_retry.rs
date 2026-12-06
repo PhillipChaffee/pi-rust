@@ -135,6 +135,7 @@ async fn retries_after_a_transient_error_and_succeeds() {
 
     assert_retries_once(&session, &counter, &events).await;
     assert!(!session.is_retrying());
+    drop(session);
 }
 
 #[tokio::test]
@@ -211,6 +212,7 @@ async fn retries_provider_network_error_failures() {
     let _unsubscribe = session.subscribe(listener);
 
     assert_retries_once(&session, &counter, &events).await;
+    drop(session);
 }
 
 fn echo_tool(executed: Arc<AtomicUsize>) -> AgentTool {
@@ -272,4 +274,5 @@ async fn prompt_waits_for_the_full_agent_loop_when_the_retry_produces_tool_calls
         .await
         .expect("follow-up");
     assert_eq!(counter.load(Ordering::SeqCst), 4);
+    drop(session);
 }

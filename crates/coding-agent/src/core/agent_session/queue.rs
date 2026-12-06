@@ -67,26 +67,36 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         let text = self.expand_skill_command(&text);
         let text = crate::prompt_templates::expand_prompt_template(&text, &self.prompt_templates());
         if behavior == StreamingBehavior::Steer {
-            self.queue_steer(text, images);
+            self.queue_steer(text, images)
+                .map_err(|error| self.manager_error("queue_steer", error))?;
         } else {
-            self.queue_follow_up(text, images);
+            self.queue_follow_up(text, images)
+                .map_err(|error| self.manager_error("queue_follow_up", error))?;
         }
         Ok(())
     }
 
-    pub(crate) fn queue_steer(&self, text: String, images: Option<Vec<ImageContent>>) {
-        lock(&self.steering_messages).push(text.clone());
+    pub(crate) fn queue_steer(
+        &self,
+        text: String,
+        images: Option<Vec<ImageContent>>,
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        self.manager_update(|_| lock(&self.steering_messages).push(text.clone()))?;
         self.emit_queue_update();
-        self.agent.steer(user_message(text, images));
+        self.manager_update(|_| self.agent.steer(user_message(text, images)))
     }
 
-    pub(crate) fn queue_follow_up(&self, text: String, images: Option<Vec<ImageContent>>) {
-        lock(&self.follow_up_messages).push(text.clone());
+    pub(crate) fn queue_follow_up(
+        &self,
+        text: String,
+        images: Option<Vec<ImageContent>>,
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        self.manager_update(|_| lock(&self.follow_up_messages).push(text.clone()))?;
         self.emit(AgentSessionEvent::QueueUpdate {
             steering: lock(&self.steering_messages).clone(),
             follow_up: lock(&self.follow_up_messages).clone(),
         });
-        self.agent.follow_up(user_message(text, images));
+        self.manager_update(|_| self.agent.follow_up(user_message(text, images)))
     }
 
     pub(crate) fn expand_skill_command(&self, text: &str) -> String {

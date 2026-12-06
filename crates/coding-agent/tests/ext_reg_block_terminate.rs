@@ -124,4 +124,5 @@ async fn blocked_tool_can_terminate_the_run() {
             .iter()
             .any(|message| matches!(message, AgentMessage::Standard(Message::ToolResult(result)) if result.is_error))
     );
+    drop(session);
 }

@@ -1041,8 +1041,10 @@ async fn resolve_command_project_trust(request: CommandTrustRequest<'_>) -> (boo
             ..DefaultResourceLoaderOptions::default()
         },
         untrusted_loader_settings,
+        crate::core::runtime_terminal::RuntimeLifecycle::new(),
     );
     let extensions_result = loader.load_project_trust_extensions().await;
+    drop(loader);
     for error in &extensions_result.errors {
         warnings
             .lock()

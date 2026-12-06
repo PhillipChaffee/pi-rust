@@ -34,7 +34,7 @@ async fn clones_the_current_leaf_into_a_new_session() {
     })
     .await;
     let before = harness.frame.session();
-    assert!(before.leaf_id().is_some());
+    assert!(before.leaf_id().expect("manager").is_some());
 
     harness.frame.handle_clone_command().await;
 
@@ -42,8 +42,10 @@ async fn clones_the_current_leaf_into_a_new_session() {
     assert!(!std::sync::Arc::ptr_eq(&before, &after));
     assert!(harness.chat_text().contains("Cloned to new session"));
     assert_eq!(harness.frame.editor().get_text(), "");
-    let messages = &after.agent().state().messages;
-    assert_eq!(messages.len(), 2);
+    assert_eq!(after.agent().state().messages.len(), 2);
+    drop(after);
+    drop(before);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -51,10 +53,11 @@ async fn shows_a_status_message_when_there_is_nothing_to_clone() {
     let harness = Harness::new(HarnessOptions::default()).await;
     // A fresh session persists its initial model and thinking entries; the
     // leaf-less state upstream mocks is the explicitly reset pointer.
-    harness.frame.session().reset_leaf();
+    harness.frame.session().reset_leaf().expect("manager");
 
     harness.frame.handle_clone_command().await;
 
     assert!(harness.chat_text().contains("Nothing to clone yet"));
     assert!(!harness.chat_text().contains("Cloned to new session"));
+    drop(harness);
 }

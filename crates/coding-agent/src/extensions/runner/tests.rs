@@ -707,6 +707,54 @@ async fn on_error_unsubscribe_stops_listening() {
 }
 
 #[tokio::test]
+async fn error_listener_can_unregister_register_and_reenter_delivery() {
+    type Unsubscribe = Box<dyn Fn() + Send>;
+    let runner = Arc::new(runner_with(&[extension_with(Vec::new())], plain_actions()).await);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let unsubscribe: Arc<Mutex<Option<Unsubscribe>>> = Arc::new(Mutex::new(None));
+    let weak = Arc::downgrade(&runner);
+    let first_calls = calls.clone();
+    let first_unsubscribe = unsubscribe.clone();
+    let remove = runner.on_error(Arc::new(move |error| {
+        let runner = weak.upgrade().expect("runner retained");
+        assert!(
+            runner.error_listeners.try_lock().is_ok(),
+            "callbacks run outside listener lock"
+        );
+        first_calls.lock().expect("calls").push("first");
+        first_unsubscribe
+            .lock()
+            .expect("unsubscribe")
+            .take()
+            .expect("registered")();
+        let added_calls = first_calls.clone();
+        let _remove_added = runner.on_error(Arc::new(move |_| {
+            added_calls.lock().expect("calls").push("added");
+        }));
+        runner.emit_error(error);
+    }));
+    *unsubscribe.lock().expect("unsubscribe") = Some(Box::new(remove));
+    let second_calls = calls.clone();
+    let _remove_second = runner.on_error(Arc::new(move |_| {
+        second_calls.lock().expect("calls").push("second");
+    }));
+    let error = ExtensionError {
+        extension_path: "/ext/test.ts".into(),
+        event: "shutdown".into(),
+        error: "cleanup failed".into(),
+        stack: None,
+    };
+    runner.emit_error(&error);
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        ["first", "second", "added", "second"]
+    );
+    calls.lock().expect("calls").clear();
+    runner.emit_error(&error);
+    assert_eq!(*calls.lock().expect("calls"), ["second", "added"]);
+}
+
+#[tokio::test]
 async fn emit_session_shutdown_event_gates_on_registered_handlers() {
     let runner = runner_with(&[extension_with(Vec::new())], plain_actions()).await;
     let emitted = emit_session_shutdown_event(
@@ -748,24 +796,26 @@ async fn emit_project_trust_first_decision_wins_undecided_falls_through() {
             remember: None,
         })),
     )]);
-    let context = HandlerContext::new(
-        "/tmp/project".to_string(),
-        ExtensionMode::Print,
-        None,
-        plain_manager(),
-        offline_registry().await,
-        always_active(),
-        plain_actions(),
-    );
-    let outcome = emit_project_trust_decision(std::slice::from_ref(&deny), context.clone()).await;
-    assert_eq!(
-        outcome.result.and_then(|resolved| resolved.trusted),
-        Some(ProjectTrustDecision::No)
-    );
-    assert!(outcome.errors.is_empty());
+    let undecided_runner = {
+        let context = HandlerContext::new(
+            "/tmp/project".to_string(),
+            ExtensionMode::Print,
+            None,
+            plain_manager(),
+            offline_registry().await,
+            always_active(),
+            plain_actions(),
+        );
+        let outcome =
+            emit_project_trust_decision(std::slice::from_ref(&deny), context.clone()).await;
+        assert_eq!(
+            outcome.result.and_then(|resolved| resolved.trusted),
+            Some(ProjectTrustDecision::No)
+        );
+        assert!(outcome.errors.is_empty());
 
-    let undecided_runner =
-        emit_project_trust_decision(std::slice::from_ref(&undecided), context).await;
+        emit_project_trust_decision(std::slice::from_ref(&undecided), context).await
+    };
     assert!(undecided_runner.result.is_none());
     assert_eq!(undecided_runner.errors.len(), 0);
 }
@@ -798,18 +848,18 @@ fn trivial_actions() -> ExtensionActions {
         send_user_message: Arc::new(
             |_content: UserContent, _options: Option<SendUserMessageOptions>| {},
         ),
-        append_entry: Arc::new(|_custom_type: String, _data: Option<Value>| {}),
-        set_session_name: Arc::new(|_name: String| {}),
-        get_session_name: Arc::new(|| None),
-        set_label: Arc::new(|_entry_id: String, _label: Option<String>| {}),
+        append_entry: Arc::new(|_custom_type: String, _data: Option<Value>| Ok(())),
+        set_session_name: Arc::new(|_name: String| Ok(())),
+        get_session_name: Arc::new(|| Ok(None)),
+        set_label: Arc::new(|_entry_id: String, _label: Option<String>| Ok(())),
         get_active_tools: Arc::new(Vec::new),
         get_all_tools: Arc::new(Vec::new),
         set_active_tools: Arc::new(|_tool_names: Vec<String>| {}),
         refresh_tools: Arc::new(|| {}),
         get_commands: Arc::new(Vec::new),
-        set_model: Arc::new(|_model: Model| Box::pin(async { false })),
+        set_model: Arc::new(|_model: Model| Box::pin(async { Ok(false) })),
         get_thinking_level: Arc::new(|| ThinkingLevel::Off),
-        set_thinking_level: Arc::new(|_level: ThinkingLevel| {}),
+        set_thinking_level: Arc::new(|_level: ThinkingLevel| Ok(())),
     }
 }
 
@@ -918,19 +968,19 @@ async fn bound_actions_read_after_bind_and_fail_before() {
             expand_prompt_templates: Some(true),
         }),
     );
-    (bundle.append_entry)("entries".to_string(), Some(json!({ "kind": 1 })));
-    (bundle.set_session_name)("session-name".to_string());
-    assert!((bundle.get_session_name)().is_none());
-    (bundle.set_label)("entry-1".to_string(), Some("label".to_string()));
+    (bundle.append_entry)("entries".to_string(), Some(json!({ "kind": 1 }))).expect("append");
+    (bundle.set_session_name)("session-name".to_string()).expect("name");
+    assert!((bundle.get_session_name)().expect("name").is_none());
+    (bundle.set_label)("entry-1".to_string(), Some("label".to_string())).expect("label");
     assert!((bundle.get_active_tools)().is_empty());
     assert!((bundle.get_all_tools)().is_empty());
     (bundle.set_active_tools)(vec!["read".to_string()]);
     (bundle.refresh_tools)();
     assert!((bundle.get_commands)().is_empty());
-    let refused = (bundle.set_model)(trivial_model()).await;
+    let refused = (bundle.set_model)(trivial_model()).await.expect("model");
     assert!(!refused);
     assert_eq!((bundle.get_thinking_level)(), ThinkingLevel::Off);
-    (bundle.set_thinking_level)(ThinkingLevel::High);
+    (bundle.set_thinking_level)(ThinkingLevel::High).expect("thinking");
     assert!(
         runner.active_tools().expect("the bound reader").is_empty(),
         "the bind arms the wrapper's reader too"
@@ -1281,15 +1331,17 @@ async fn command_context_defaults_and_bound_handlers_route() {
                 Ok(())
             })
         }),
-        new_session: Arc::new(move |_options: NewSessionOptions| {
-            let log = Arc::clone(&hold_idle);
-            Box::pin(async move {
-                log.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push("new-session".to_string());
-                Ok(SessionReplaceOutcome::proceeded())
-            })
-        }),
+        new_session: Arc::new(
+            move |_options: crate::extensions::lifecycle::NewSessionInvocation| {
+                let log = Arc::clone(&hold_idle);
+                Box::pin(async move {
+                    log.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("new-session".to_string());
+                    Ok(SessionReplaceOutcome::proceeded())
+                })
+            },
+        ),
         fork: Arc::new(move |entry_id: String, options: ForkOptions| {
             let log = Arc::clone(&hold_fork);
             *entry_read
@@ -1366,6 +1418,7 @@ async fn command_context_defaults_and_bound_handlers_route() {
         .await
         .expect("the bound switch");
     context.reload().await.expect("the bound reload");
+    drop(context);
     assert_eq!(
         *fork_entry
             .lock()
@@ -1402,6 +1455,7 @@ async fn command_context_defaults_and_bound_handlers_route() {
             .expect("the reset replacement")
             .cancelled
     );
+    drop(context);
 }
 
 #[tokio::test]
@@ -1494,10 +1548,12 @@ async fn no_op_command_actions_decline_every_replacement() {
     let actions = CommandContextActions::no_ops();
     (actions.wait_for_idle)().await.expect("wait_for_idle");
     assert!(
-        !(actions.new_session)(NewSessionOptions::default())
-            .await
-            .expect("new_session")
-            .cancelled
+        !(actions.new_session)(crate::extensions::lifecycle::NewSessionInvocation::Inline(
+            NewSessionOptions::default()
+        ))
+        .await
+        .expect("new_session")
+        .cancelled
     );
     assert!(
         !(actions.fork)("entry".to_string(), ForkOptions::default())
