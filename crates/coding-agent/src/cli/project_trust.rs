@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
@@ -48,7 +47,7 @@ pub enum TrustNotification {
 }
 
 /// Trust context before an interactive session exists.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProjectTrustContext {
     /// Working directory passed to extension trust handlers.
     pub cwd: String,
@@ -187,6 +186,67 @@ impl ProjectTrustContext {
     }
 }
 
+impl crate::extensions::host::UiCallHandler for ProjectTrustContext {
+    fn call(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> BoxedFuture<'static, Result<serde_json::Value, crate::extensions::host::HostCallError>>
+    {
+        use crate::extensions::host::HostCallError;
+
+        let context = self.clone();
+        let method = method.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(async move {
+                    let params = params.unwrap_or(serde_json::Value::Null);
+                    let text = |name: &str| {
+                        params
+                            .get(name)
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| {
+                                HostCallError::new(
+                                    "invalid_params",
+                                    format!("missing string `{name}`"),
+                                )
+                            })
+                    };
+                    match method.as_str() {
+                        "confirm" => Ok(serde_json::Value::Bool(
+                            context.confirm(text("title")?, text("message")?).await,
+                        )),
+                        "select" => {
+                            let options = serde_json::from_value(
+                                params.get("options").cloned().unwrap_or_default(),
+                            )
+                            .map_err(|error| {
+                                HostCallError::new("invalid_params", error.to_string())
+                            })?;
+                            Ok(context
+                                .select(text("title")?, options)
+                                .await
+                                .map_or(serde_json::Value::Null, serde_json::Value::String))
+                        }
+                        "input" => Ok(context
+                            .input(
+                                text("title")?,
+                                params
+                                    .get("placeholder")
+                                    .and_then(serde_json::Value::as_str),
+                            )
+                            .await
+                            .map_or(serde_json::Value::Null, serde_json::Value::String)),
+                        _ => Err(HostCallError::unknown_method(&method)),
+                    }
+                })
+            })
+            .await
+            .map_err(|error| HostCallError::new("ui_error", error.to_string()))?
+        })
+    }
+}
+
 impl ProjectTrustSelector for ProjectTrustContext {
     fn has_ui(&self) -> bool {
         self.has_ui
@@ -214,7 +274,7 @@ pub struct LoadedExtensionTrustGate {
     extensions: Vec<Arc<Extension>>,
     cwd: String,
     mode: ExtensionMode,
-    ui: Option<Arc<dyn Any + Send + Sync>>,
+    ui: Option<Arc<dyn crate::extensions::host::UiCallHandler>>,
     model_runtime: Option<ModelRuntime>,
 }
 
@@ -251,7 +311,7 @@ impl LoadedExtensionTrustGate {
         };
         let ui = trust_context.has_ui.then(|| {
             let cloned = Arc::clone(trust_context);
-            let handle: Arc<dyn Any + Send + Sync> = cloned;
+            let handle: Arc<dyn crate::extensions::host::UiCallHandler> = cloned;
             handle
         });
         Self {

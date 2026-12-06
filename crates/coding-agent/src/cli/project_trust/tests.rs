@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use super::*;
+use crate::extensions::host::UiCallHandler;
 use crate::settings_manager::{Settings, SettingsManagerCreateOptions};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +120,166 @@ async fn cancelled_prompts_and_no_confirmation_refuse() {
         assert_eq!(context.select("Pick", Vec::new()).await, answer);
         assert_eq!(context.input("Name", None).await, answer);
     }
+}
+
+#[tokio::test]
+async fn ui_calls_preserve_prompt_arguments_and_json_answers() {
+    use serde_json::json;
+
+    for answer in [Some("Yes"), Some("No"), None] {
+        let mut context = context(AppMode::Interactive, true);
+        let prompts = Arc::new(Prompts {
+            answer: answer.map(str::to_string),
+            ..Prompts::default()
+        });
+        context.ui = prompts.clone();
+        assert_eq!(
+            UiCallHandler::call(
+                &context,
+                "confirm",
+                Some(json!({"title": "Trust", "message": "Allow?"})),
+            )
+            .await,
+            Ok(json!(answer == Some("Yes")))
+        );
+        assert_eq!(
+            *prompts
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![Prompt::Select(
+                "Trust\nAllow?".to_string(),
+                vec!["Yes".to_string(), "No".to_string()]
+            )]
+        );
+    }
+
+    for answer in [Some("Allow once"), Some(""), None] {
+        let mut context = context(AppMode::Interactive, true);
+        let prompts = Arc::new(Prompts {
+            answer: answer.map(str::to_string),
+            ..Prompts::default()
+        });
+        context.ui = prompts.clone();
+        assert_eq!(
+            UiCallHandler::call(
+                &context,
+                "select",
+                Some(json!({"title": "Pick", "options": ["Allow once", "Deny"]})),
+            )
+            .await,
+            Ok(json!(answer))
+        );
+        for placeholder in [Some("hint"), None] {
+            assert_eq!(
+                UiCallHandler::call(
+                    &context,
+                    "input",
+                    Some(json!({"title": "Name", "placeholder": placeholder})),
+                )
+                .await,
+                Ok(json!(answer))
+            );
+        }
+        assert_eq!(
+            *prompts
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![
+                Prompt::Select(
+                    "Pick".to_string(),
+                    vec!["Allow once".to_string(), "Deny".to_string()]
+                ),
+                Prompt::Input("Name".to_string(), Some("hint".to_string())),
+                Prompt::Input("Name".to_string(), None),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn ui_calls_without_interactive_ui_return_refusal_without_prompting() {
+    use serde_json::json;
+
+    for (mode, has_ui) in [
+        (AppMode::Interactive, false),
+        (AppMode::Print, true),
+        (AppMode::Json, true),
+        (AppMode::Rpc, true),
+    ] {
+        let mut context = context(mode, has_ui);
+        let prompts = Arc::new(Prompts {
+            answer: Some("Yes".to_string()),
+            ..Prompts::default()
+        });
+        context.ui = prompts.clone();
+        for (method, params, expected) in [
+            (
+                "confirm",
+                json!({"title": "Trust", "message": "Allow?"}),
+                json!(false),
+            ),
+            (
+                "select",
+                json!({"title": "Pick", "options": ["Yes"]}),
+                json!(null),
+            ),
+            ("input", json!({"title": "Name"}), json!(null)),
+        ] {
+            assert_eq!(
+                UiCallHandler::call(&context, method, Some(params)).await,
+                Ok(expected)
+            );
+        }
+        assert!(
+            prompts
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn ui_calls_reject_malformed_params_and_unknown_methods_without_prompting() {
+    use serde_json::json;
+
+    let mut context = context(AppMode::Interactive, true);
+    let prompts = Arc::new(Prompts::default());
+    context.ui = prompts.clone();
+    for (method, params) in [
+        ("confirm", None),
+        ("confirm", Some(json!({"title": 7, "message": "Allow?"}))),
+        ("confirm", Some(json!({"title": "Trust"}))),
+        ("confirm", Some(json!({"title": "Trust", "message": false}))),
+        ("select", Some(json!({"title": "Pick"}))),
+        ("select", Some(json!({"title": "Pick", "options": "Yes"}))),
+        ("select", Some(json!({"title": "Pick", "options": [7]}))),
+        ("select", Some(json!({"options": ["Yes"]}))),
+        ("input", None),
+        ("input", Some(json!({"title": false}))),
+    ] {
+        let result = UiCallHandler::call(&context, method, params).await;
+        assert!(
+            matches!(result, Err(ref error) if error.code() == "invalid_params"),
+            "{method}: {result:?}"
+        );
+    }
+    assert_eq!(
+        UiCallHandler::call(&context, "missing", None).await,
+        Err(crate::extensions::host::HostCallError::unknown_method(
+            "missing"
+        ))
+    );
+    assert!(
+        prompts
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
 }
 
 #[tokio::test]

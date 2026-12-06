@@ -148,7 +148,6 @@ where
                                     context,
                                     &method,
                                     params.as_ref(),
-                                    self.ui.is_some(),
                                     &mut |signal| scope.allocate(signal),
                                 ),
                             );
@@ -166,7 +165,7 @@ where
                                 .map_err(|error| self.fail(event, Self::write_failure(&error)))?;
                         }
                         Frame::UiCall { call: owner, id, method, params } if owner == call => {
-                            let answer = self.answer_ui(call, id, &method, params).await;
+                            let answer = Self::answer_ui(context, call, id, &method, params).await;
                             link.write_frame(&answer)
                                 .await
                                 .map_err(|error| self.fail(event, Self::write_failure(&error)))?;
@@ -204,17 +203,24 @@ where
         }
     }
 
-    async fn answer_ui(&self, call: u64, id: u64, method: &str, params: Option<Value>) -> Frame {
-        let Some(ui) = &self.ui else {
-            let error = HostCallError::unsupported("no UI is bound to this extension session");
-            return Frame::UiError {
-                call,
-                id,
-                code: error.code().to_string(),
-                message: error.message().to_string(),
-            };
+    async fn answer_ui(
+        context: Option<&HandlerContext>,
+        call: u64,
+        id: u64,
+        method: &str,
+        params: Option<Value>,
+    ) -> Frame {
+        let result = match context {
+            Some(context) => match context.ui().map_err(HostCallError::stale) {
+                Ok(Some(ui)) => ui.call(method, params).await,
+                Ok(None) => Err(HostCallError::unsupported(
+                    "no UI is bound to this extension session",
+                )),
+                Err(error) => Err(error),
+            },
+            None => Err(HostCallError::unsupported("no session context is bound")),
         };
-        match ui.call(method, params).await {
+        match result {
             Ok(value) => Frame::UiResult { call, id, value },
             Err(error) => Frame::UiError {
                 call,

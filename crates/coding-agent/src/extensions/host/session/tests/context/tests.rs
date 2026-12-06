@@ -223,9 +223,11 @@ async fn stale_accessors_answer_stale() {
         Arc::new(|| Err("the runtime is stale".to_string())),
         Arc::new(ContextActions::default()),
     );
-    let error = call_context(&context, "cwd", None, false, &mut |_signal| 1)
-        .expect_err("the accessor is stale");
-    assert_eq!(error.code(), "stale");
+    for method in ["cwd", "has_ui"] {
+        let error = call_context(&context, method, None, &mut |_signal| 1)
+            .expect_err("the accessor is stale");
+        assert_eq!(error.code(), "stale");
+    }
 }
 
 #[test]
@@ -280,15 +282,14 @@ async fn rich_prompt_options_keep_upstream_shapes() {
         ..Default::default()
     };
     let context = test_context(actions).await;
-    let scoped = call_context(&context, "scoped_models", None, false, &mut |_signal| 1)
-        .expect("scoped models");
+    let scoped =
+        call_context(&context, "scoped_models", None, &mut |_signal| 1).expect("scoped models");
     assert_eq!(scoped[0]["model"]["id"], json!("demo-model"));
     assert_eq!(scoped[0]["thinkingLevel"], json!("high"));
     let options = call_context(
         &context,
         "get_system_prompt_options",
         None,
-        false,
         &mut |_signal| 1,
     )
     .expect("prompt options");
@@ -321,7 +322,7 @@ async fn every_mode_reads_its_wire_name() {
             Arc::new(ContextActions::default()),
         );
         assert_eq!(
-            call_context(&context, "mode", None, false, &mut |_signal| 1).expect("mode"),
+            call_context(&context, "mode", None, &mut |_signal| 1).expect("mode"),
             json!(name),
         );
     }
@@ -330,14 +331,13 @@ async fn every_mode_reads_its_wire_name() {
 #[tokio::test]
 async fn unknown_domain_names_and_bad_params_answer_in_scope() {
     let context = test_context(ContextActions::default()).await;
-    let error = call_context(&context, "session.nope", None, false, &mut |_signal| 1)
+    let error = call_context(&context, "session.nope", None, &mut |_signal| 1)
         .expect_err("unknown domain method");
     assert_eq!(error.code(), "unknown_method");
     let error = call_context(
         &context,
         "compact",
         Some(&json!("not an object")),
-        false,
         &mut |_signal| 1,
     )
     .expect_err("bad params");
@@ -353,12 +353,11 @@ async fn debug_views_carry_the_bound_shape() {
         resolved_path: "/ext/demo".to_string(),
         source_info: source_info(),
         context: shared_context(context),
-        ui: None,
         error_listener: None,
     };
     let debug = format!("{options:?}");
     assert!(debug.contains("/ext/demo"));
-    assert!(debug.contains("has_ui: false"));
+    assert!(debug.contains("context_bound: true"));
 }
 
 #[tokio::test]

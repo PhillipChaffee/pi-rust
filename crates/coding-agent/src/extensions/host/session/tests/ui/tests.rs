@@ -106,3 +106,49 @@ async fn ui_calls_without_a_handler_answer_unsupported() {
         .expect("result");
     let _ = task.await.expect("join");
 }
+
+#[tokio::test]
+async fn ui_calls_use_the_invocation_context_and_reject_stale_capabilities() {
+    let (session, mut child, _errors) = ready_session_with(
+        vec![Frame::RegisterEvent {
+            channel: "agent_start".to_string(),
+        }],
+        ContextActions::default(),
+        Some(Arc::new(EchoUi)),
+    )
+    .await;
+    let handler = handler(&session, "agent_start");
+    let context = HandlerContext::new(
+        "/tmp/project".to_string(),
+        ExtensionMode::Rpc,
+        Some(Arc::new(EchoUi)),
+        plain_manager(),
+        offline_registry().await,
+        Arc::new(|| Err("the invocation is stale".to_string())),
+        Arc::new(ContextActions::default()),
+    );
+    let task = tokio::spawn(async move { handler(ExtensionEvent::AgentStart, context).await });
+    let Some(Frame::CallEvent { call, .. }) = child.read_frame().await.expect("call") else {
+        panic!("expected an event call");
+    };
+    child
+        .write_frame(&Frame::UiCall {
+            call,
+            id: 1,
+            method: "confirm".to_string(),
+            params: None,
+        })
+        .await
+        .expect("ui call");
+    assert!(
+        matches!(child.read_frame().await.expect("answer"), Some(Frame::UiError { call: owner, id: 1, code, .. }) if owner == call && code == "stale")
+    );
+    child
+        .write_frame(&Frame::CallResult {
+            call,
+            result: Value::Null,
+        })
+        .await
+        .expect("result");
+    let _ = task.await.expect("join");
+}

@@ -641,7 +641,7 @@ pub struct ExtensionRunner {
     actions: Arc<ContextActions>,
     cwd: String,
     mode: ExtensionMode,
-    ui: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ui: Option<Arc<dyn crate::extensions::host::UiCallHandler>>,
     session_manager: crate::session_manager::SessionManager,
     model_registry: crate::model_registry::ModelRegistry,
     /// The loader runtime handle, upstream's constructor `runtime` arg: the
@@ -716,7 +716,7 @@ impl ExtensionRunner {
         assert_active: AssertActiveFn,
         cwd: String,
         mode: ExtensionMode,
-        ui: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        ui: Option<Arc<dyn crate::extensions::host::UiCallHandler>>,
         session_manager: crate::session_manager::SessionManager,
         model_registry: crate::model_registry::ModelRegistry,
         runtime: crate::extensions::api::ExtensionRuntime,

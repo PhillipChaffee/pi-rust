@@ -157,6 +157,17 @@ pub struct TestUi {
     pub widgets: Mutex<Vec<(String, Option<Vec<String>>)>>,
 }
 
+impl pi_coding_agent::extensions::host::UiCallHandler for TestUi {
+    fn call(
+        &self,
+        method: &str,
+        _params: Option<Value>,
+    ) -> BoxedFuture<'static, Result<Value, pi_coding_agent::extensions::host::HostCallError>> {
+        let error = pi_coding_agent::extensions::host::HostCallError::unknown_method(method);
+        Box::pin(async move { Err(error) })
+    }
+}
+
 impl TestUi {
     /// Script one `ui.select` answer.
     pub fn select_with(&self, choice: Option<&str>) {
@@ -248,9 +259,9 @@ impl TestUi {
 }
 
 /// The downcast the example bodies run: the UI the runner carries.
-pub fn test_ui(ui: &Arc<dyn Any + Send + Sync>) -> Arc<TestUi> {
-    Arc::clone(ui)
-        .downcast::<TestUi>()
+pub fn test_ui(ui: &Arc<dyn pi_coding_agent::extensions::host::UiCallHandler>) -> Arc<TestUi> {
+    let ui: Arc<dyn Any + Send + Sync> = ui.clone();
+    ui.downcast::<TestUi>()
         .expect("the suite binds its TestUi double")
 }
 
@@ -295,7 +306,7 @@ pub async fn harness(
         .collect();
     let manager = SessionManager::in_memory(Some(cwd), None, None).expect("the session manager");
     let ui_arc: Arc<TestUi> = Arc::clone(&ui);
-    let ui_double: Arc<dyn Any + Send + Sync> = ui_arc;
+    let ui_double: Arc<dyn pi_coding_agent::extensions::host::UiCallHandler> = ui_arc;
     let mut runner = ExtensionRunner::new(
         extensions,
         Arc::new(context_actions),

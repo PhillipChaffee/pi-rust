@@ -232,9 +232,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     pub(crate) async fn bind_current_session_extensions(&self) {
         let bindings = ExtensionBindings {
             mode: Some(ExtensionMode::Tui),
-            ui_context: Some(
-                self.ui_context.clone() as std::sync::Arc<dyn std::any::Any + Send + Sync>
-            ),
+            ui_context: Some(self.ui_context.clone()),
             ..ExtensionBindings::default()
         };
         let session = self.session();

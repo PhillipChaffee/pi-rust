@@ -1440,6 +1440,11 @@ impl<S: SettingsStorage + 'static> DefaultResourceLoader<S> {
         }
     }
 
+    #[must_use]
+    pub(crate) fn default_native_extension_loader(&self) -> Option<Arc<ExtensionLoader>> {
+        self.extension_loader.clone()
+    }
+
     /// The extension load path resolver, upstream's
     /// `resolveExtensionLoadPath`: cwd-based with unicode space variants
     /// normalized.
