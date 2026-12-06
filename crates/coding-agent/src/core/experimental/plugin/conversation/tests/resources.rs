@@ -227,18 +227,7 @@ async fn encoded_snapshot_installation_precedes_updates_without_waiting_for_next
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;
-        let original = peer
-            .request(
-                owner,
-                Operation::Call {
-                    target: Target::Object {
-                        object: method(plan, "run")?,
-                    },
-                    args: Payload::Tuple(Vec::new()),
-                    offers: Vec::new(),
-                },
-            )
-            .await?;
+        let original = peer.call_empty(owner, method(plan, "run")?).await?;
         let Message::Request {
             request,
             operation: Operation::Subscribe { subscription, .. },
@@ -518,18 +507,7 @@ async fn encoded_runtime_resources_wait_for_acks_and_close_exact_instances() -> 
 }
 
 async fn progress_before_resource_ack(peer: &mut Peer, owner: Owner, plan: &Plan) -> Result<()> {
-    let ping = peer
-        .request(
-            owner,
-            Operation::Call {
-                target: Target::Object {
-                    object: method(plan, "ping")?,
-                },
-                args: Payload::Tuple(Vec::new()),
-                offers: Vec::new(),
-            },
-        )
-        .await?;
+    let ping = peer.call_empty(owner, method(plan, "ping")?).await?;
     expect_value(peer, ping, json!(true)).await?;
     Ok(())
 }

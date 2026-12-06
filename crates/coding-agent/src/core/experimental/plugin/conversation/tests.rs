@@ -9,13 +9,20 @@ use crate::experimental::plugin::{
     Presence, Producer, Service, ServiceBuilder, Setup, Singleton,
 };
 
+mod abandoned;
+mod authoring;
 mod cleanup;
 mod failure;
 mod lifecycle;
 mod lifetime;
+mod mutations;
+mod ownership;
+mod payloads;
+mod protocol_boundaries;
 mod regressions;
 mod rejection;
 mod resources;
+mod subscriptions;
 
 struct Peer {
     io: DuplexStream,
@@ -43,6 +50,17 @@ impl Peer {
     }
     async fn request(&mut self, owner: Owner, operation: Operation) -> Result<Request> {
         self.request_with_parent(owner, operation, None).await
+    }
+    async fn call_empty(&mut self, owner: Owner, object: ObjectId) -> Result<Request> {
+        self.request(
+            owner,
+            Operation::Call {
+                target: Target::Object { object },
+                args: Payload::Tuple(Vec::new()),
+                offers: Vec::new(),
+            },
+        )
+        .await
     }
     async fn request_with_parent(
         &mut self,
@@ -126,6 +144,22 @@ impl Peer {
         let activate = self.request(owner, Operation::Activate).await?;
         expect_outcome(self, activate, Outcome::Activated).await?;
         Ok(owner)
+    }
+    async fn prepare_one(&mut self) -> Result<Plan> {
+        let plans = self.prepare().await?;
+        assert_eq!(plans.len(), 1);
+        plans
+            .into_iter()
+            .next()
+            .ok_or_else(|| protocol("missing plan"))
+    }
+    async fn expect_eof(&mut self) -> Result<()> {
+        let mut byte = [0];
+        assert_eq!(
+            self.io.read(&mut byte).await.map_err(super::super::codec)?,
+            0
+        );
+        Ok(())
     }
     async fn dispose(&mut self, _owner: Owner) -> Result<()> {
         self.next += 1;

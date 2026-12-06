@@ -534,18 +534,7 @@ async fn encoded_key_reuse_keeps_live_duplicates_and_delayed_old_close_fenced() 
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
         let owner = peer.activate(plan).await?;
-        let run = peer
-            .request(
-                owner,
-                Operation::Call {
-                    target: Target::Object {
-                        object: method(plan, "run")?,
-                    },
-                    args: Payload::Tuple(Vec::new()),
-                    offers: Vec::new(),
-                },
-            )
-            .await?;
+        let run = peer.call_empty(owner, method(plan, "run")?).await?;
         for instance in [InstanceId(10), InstanceId(11)] {
             acknowledge_keyed_incarnation(&mut peer, instance).await?;
         }
