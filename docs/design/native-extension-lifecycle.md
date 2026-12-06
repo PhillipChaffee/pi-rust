@@ -120,7 +120,8 @@ This is inactive runtime binding, not production activation or parent parity pro
 Do not add meaningless traffic or broad dead-code suppressions to hide an incomplete unit.
 
 The initial ownership-only draft failed source review and was replaced with a coupled inactive setup slice.
-The [first-unit plan](../superpowers/plans/2026-12-06-native-extension-lifecycle.md) now links the proposed interfaces and waits for human review before source changes.
+The user approved the [first-unit plan](../superpowers/plans/2026-12-06-native-extension-lifecycle.md) after reviewing the proposed experience.
+That approval covers the inactive setup slice, not production activation or a finished interactive experience.
 
 The [access inventory](native-lifecycle-access-contracts.md) specifies consumer returns and listener ordering.
 The [setup contract](native-lifecycle-setup-contracts.md) specifies typed setup, actor admission, routing, loading, and manager-independent cleanup.

@@ -1,6 +1,6 @@
 # Inactive native setup implementation plan
 
-> **Proposed for human review. No source implementation has started.** After approval, use `subagent-driven-development`. Tests run only in CI.
+> **Approved to begin the inactive first slice after UX review on 2026-12-06.** Use one implementation owner for the coupled work. Tests run only in CI.
 
 **Goal:** Prove real native new-session setup ownership and terminal cleanup through actual command dispatch, while production remains v1.
 
@@ -207,7 +207,10 @@ The complete ticket still requires all six lifecycle actions, both fork position
 It also requires the working child SDK, ordinary event/tool/provider adapters, interactive lifecycle binding, self-retirement and pending-dialog signal coverage, and atomic production activation with rebuild and reinstall instructions.
 The [integration design](../../design/native-extension-lifecycle.md) records their delivery sequence.
 
-## Human review checkpoint
+## Approval and delivery gates
 
-Review the public availability-return changes, typed action and constructor migration, and this limited inactive proof scope before code starts.
-No implementation, Rust test, CI result, or native parity result is claimed by these documents.
+The user approved the availability-return changes, typed action and constructor migration, and limited inactive setup scope after reviewing the proposed user experience.
+This does not activate v2, approve a finished interactive experience, waive the required approving GitHub review, or close the parent ticket.
+
+Tasks 1 through 5 form one coupled implementation and review unit.
+Task 6 remains the delivery gate; no test or native-parity result follows from approval alone.
