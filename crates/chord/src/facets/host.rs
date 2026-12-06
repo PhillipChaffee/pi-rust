@@ -537,6 +537,14 @@ impl StagedServiceSpawner {
             })
             .collect();
         for (identity, key, implementation) in staged {
+            if !self
+                .instances
+                .borrow()
+                .iter()
+                .any(|instance| Rc::ptr_eq(&instance.identity, &identity))
+            {
+                continue;
+            }
             let release = installer(&key, implementation)?;
             let attached = {
                 let instances = self.instances.borrow();
@@ -1055,8 +1063,36 @@ impl FacetKernel {
             runtime: record.clone(),
             slots: core.slots.clone(),
         };
-        (facet.setup)(&mut environment)?;
+        facet.setup.run(&mut environment)?;
         record.lifecycle.prepared()
+    }
+
+    fn abandon_facets(
+        core: &Rc<KernelCore>,
+        facets: impl Iterator<Item = FacetDef>,
+        records: &mut Vec<Rc<RuntimeRecord>>,
+        error: ChordError,
+    ) -> ChordError {
+        let mut errors = vec![error];
+        for facet in facets {
+            let record = Self::create_runtime(core, &facet.id);
+            let mut environment = FacetEnvironment {
+                runtime: record.clone(),
+                slots: core.slots.clone(),
+            };
+            records.push(record);
+            if let Err(error) = facet.setup.abandon(&mut environment) {
+                errors.push(error);
+            }
+        }
+        if errors.len() == 1 {
+            errors.remove(0)
+        } else {
+            ChordError::Aggregate(
+                errors,
+                "Facet setup and pending ownership transfer failed".into(),
+            )
+        }
     }
 
     /// The assembled provider, available between assembling and death.
@@ -1097,14 +1133,24 @@ impl FacetKernel {
     }
 
     async fn activate_inner(&self) -> Result<(), ChordError> {
-        let facets: Vec<FacetDef> = self.core.initial_facets.borrow_mut().drain(..).collect();
-        for facet in facets {
+        let facets = std::mem::take(&mut *self.core.initial_facets.borrow_mut());
+        let mut facets = facets.into_iter();
+        while let Some(facet) = facets.next() {
             let record = Self::create_runtime(&self.core, &facet.id);
             self.core
                 .facets
                 .borrow_mut()
                 .push((facet.id.clone(), record.clone()));
-            Self::setup_facet(&self.core, &facet, &record)?;
+            if let Err(error) = Self::setup_facet(&self.core, &facet, &record) {
+                let mut pending = Vec::new();
+                let error = Self::abandon_facets(&self.core, facets, &mut pending, error);
+                self.core.facets.borrow_mut().extend(
+                    pending
+                        .into_iter()
+                        .map(|record| (record.facet_id.clone(), record)),
+                );
+                return Err(error);
+            }
         }
         self.core.phase.set(GenerationPhase::Assembling);
         let external = self.resolve_external_services().await?;
@@ -1349,34 +1395,34 @@ impl FacetKernel {
 
     fn stage_generation(&self, facets: Vec<FacetDef>) -> StagedGeneration {
         let mut staged: Vec<Rc<RuntimeRecord>> = Vec::new();
-        for facet in facets {
+        let mut facets = facets.into_iter();
+        while let Some(facet) = facets.next() {
             let record = Self::create_runtime(&self.core, &facet.id);
             staged.push(record.clone());
-            if let Err(error) = Self::setup_facet(&self.core, &facet, &record) {
-                return Err((error, staged));
-            }
-            #[allow(
-                clippy::expect_used,
-                reason = "reload checks every facet is active before staging"
-            )]
-            let previous = self
-                .core
-                .facets
-                .borrow()
-                .iter()
-                .find(|(id, _)| id == &record.facet_id)
-                .map(|(_, record)| record.clone())
-                .expect("reload checks the facet is active before staging");
-            if !same_facet_shape(&previous, &record) {
-                return Err((
-                    ChordError::Message(format!(
+            let result = (|| {
+                Self::setup_facet(&self.core, &facet, &record)?;
+                #[allow(
+                    clippy::expect_used,
+                    reason = "reload checks every facet is active before staging"
+                )]
+                let previous = self
+                    .core
+                    .facets
+                    .borrow()
+                    .iter()
+                    .find(|(id, _)| id == &record.facet_id)
+                    .map(|(_, record)| record.clone())
+                    .expect("reload checks the facet is active before staging");
+                if !same_facet_shape(&previous, &record) {
+                    return Err(ChordError::Message(format!(
                         "Reloaded facet {} must preserve its service requirements and provisions",
                         record.facet_id
-                    )),
-                    staged,
-                ));
-            }
-            if let Err(error) = self.validate_replacement_provisions(&record) {
+                    )));
+                }
+                self.validate_replacement_provisions(&record)
+            })();
+            if let Err(error) = result {
+                let error = Self::abandon_facets(&self.core, facets, &mut staged, error);
                 return Err((error, staged));
             }
         }

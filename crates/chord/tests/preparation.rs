@@ -1,3 +1,5 @@
+//! Checked facet preparation and state-bridge behavior.
+
 #![allow(
     clippy::expect_used,
     reason = "fixture failures name the violated behavior"
@@ -231,7 +233,7 @@ async fn fallible_setup_cleans_partial_records_and_checked_generations_are_claim
     let disposed = Rc::new(Cell::new(false));
     let failed = FacetDef {
         id: "fallible".into(),
-        setup: Rc::new({
+        setup: pi_chord::types::FacetSetup::new({
             let disposed = disposed.clone();
             move |env| {
                 let disposed = disposed.clone();
@@ -248,12 +250,268 @@ async fn fallible_setup_cleans_partial_records_and_checked_generations_are_claim
         .expect_err("setup fails explicitly");
     assert!(error.to_string().contains("setup refused"));
     assert!(disposed.get());
-    let facet = planned("once", scope(), vec![]);
+    let owner = scope();
+    let input = owner
+        .incoming_state(initial(1, "live"), no_error_reporter())
+        .expect("live base");
+    let facet = planned(
+        "once",
+        owner,
+        vec![Declaration::State {
+            slot: StateSlot(0),
+            state: input.source(),
+        }],
+    );
     let host = create_facet_host(options(vec![facet.clone()]))
         .await
         .expect("first replay");
-    assert!(create_facet_host(options(vec![facet])).await.is_err());
+    assert!(
+        create_facet_host(options(vec![facet.clone()]))
+            .await
+            .is_err()
+    );
+    assert!(
+        create_facet_host(options(vec![failing_setup(), facet]))
+            .await
+            .is_err()
+    );
+    input
+        .accept(
+            &StatePublication {
+                sequence: 2,
+                ops: vec![Op::Replace(text("still owned"))],
+            },
+            &background_context(),
+        )
+        .expect("neither replay nor abandonment steals a live owner");
     host.dispose().await.expect("dispose first owner");
+}
+
+#[tokio::test]
+async fn earlier_setup_failure_retires_unattempted_checked_plans() {
+    for cleanup_fails in [false, true] {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let owner = scope();
+        let input = owner
+            .incoming_state(initial(8, "pending"), no_error_reporter())
+            .expect("pending base");
+        let pending = pending_cleanup_plan(owner, input.source(), trace.clone(), cleanup_fails);
+        let ordinary_called = Rc::new(Cell::new(false));
+        let untouched = FacetDef {
+            id: "untouched".into(),
+            setup: pi_chord::types::FacetSetup::new({
+                let called = ordinary_called.clone();
+                move |_| {
+                    called.set(true);
+                    Ok(())
+                }
+            }),
+        };
+        let error = create_facet_host(options(vec![failing_setup(), pending.clone(), untouched]))
+            .await
+            .expect_err("earlier setup fails");
+        assert!(format!("{error:?}").contains("earlier setup refused"));
+        assert_eq!(&*trace.borrow(), &["deactivate", "owned"]);
+        assert!(!ordinary_called.get());
+        assert_eq!(
+            format!("{error:?}").contains("pending cleanup refused"),
+            cleanup_fails
+        );
+        assert_eq!(
+            format!("{error:?}").contains("pending deactivation refused"),
+            cleanup_fails
+        );
+        assert!(
+            input
+                .accept(
+                    &StatePublication {
+                        sequence: 9,
+                        ops: vec![]
+                    },
+                    &background_context(),
+                )
+                .is_err()
+        );
+        assert!(create_facet_host(options(vec![pending])).await.is_err());
+        assert_eq!(&*trace.borrow(), &["deactivate", "owned"]);
+    }
+}
+
+fn failing_setup() -> FacetDef {
+    FacetDef {
+        id: "first".into(),
+        setup: pi_chord::types::FacetSetup::new(|_| {
+            Err(ChordError::Message("earlier setup refused".into()))
+        }),
+    }
+}
+
+fn pending_cleanup_plan(
+    owner: FacetScope,
+    state: pi_chord::services::state::PublishedState,
+    trace: Rc<RefCell<Vec<&'static str>>>,
+    cleanup_fails: bool,
+) -> FacetDef {
+    planned(
+        "pending",
+        owner,
+        vec![
+            Declaration::State {
+                slot: StateSlot(0),
+                state,
+            },
+            Declaration::Own(sync_disposal({
+                let trace = trace.clone();
+                move || {
+                    trace.borrow_mut().push("owned");
+                    if cleanup_fails {
+                        Err(ChordError::Message("pending cleanup refused".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            })),
+            Declaration::Deactivate(Box::new({
+                let trace = trace.clone();
+                move || {
+                    let trace = trace.clone();
+                    boxed(async move {
+                        trace.borrow_mut().push("deactivate");
+                        if cleanup_fails {
+                            Err(ChordError::Message("pending deactivation refused".into()))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+            })),
+            Declaration::Activate(Box::new(move |_| {
+                trace.borrow_mut().push("activated");
+                boxed(async { Ok(()) })
+            })),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn failed_reload_cleans_unattempted_plans_and_preserves_old_graph_unless_cleanup_fails() {
+    for cleanup_fails in [false, true] {
+        let old_owner = scope();
+        let old_input = old_owner
+            .incoming_state(initial(3, "old"), no_error_reporter())
+            .expect("old base");
+        let old_runtime = Rc::new(RefCell::new(None));
+        let output = service("pending.old");
+        let views = Rc::new(RefCell::new(Vec::new()));
+        let host = create_facet_host(options(vec![
+            planned("first", scope(), vec![]),
+            planned(
+                "pending",
+                old_owner,
+                vec![
+                    Declaration::Provide {
+                        service: output.clone(),
+                        implementation: state_implementation(old_input.source()),
+                    },
+                    Declaration::Activate(Box::new({
+                        let runtime = old_runtime.clone();
+                        move |active| {
+                            *runtime.borrow_mut() = Some(active);
+                            boxed(async { Ok(()) })
+                        }
+                    })),
+                ],
+            ),
+            planned(
+                "reader",
+                scope(),
+                vec![
+                    Declaration::Use {
+                        slot: UseSlot(0),
+                        service: output,
+                    },
+                    Declaration::Activate(Box::new({
+                        let views = views.clone();
+                        move |runtime| {
+                            views
+                                .borrow_mut()
+                                .push(runtime.service(UseSlot(0)).expect("old slot"));
+                            boxed(async { Ok(()) })
+                        }
+                    })),
+                ],
+            ),
+        ]))
+        .await
+        .expect("old graph");
+        let next_owner = scope();
+        let next_input = next_owner
+            .incoming_state(initial(8, "pending"), no_error_reporter())
+            .expect("candidate base");
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let pending = pending_cleanup_plan(
+            next_owner,
+            next_input.source(),
+            trace.clone(),
+            cleanup_fails,
+        );
+        let error = host
+            .reload(vec![failing_setup(), pending.clone()])
+            .await
+            .expect_err("setup failed before second candidate");
+        assert!(format!("{error:?}").contains("earlier setup refused"));
+        assert_eq!(
+            format!("{error:?}").contains("pending cleanup refused"),
+            cleanup_fails
+        );
+        assert_eq!(
+            format!("{error:?}").contains("pending deactivation refused"),
+            cleanup_fails
+        );
+        assert_eq!(&*trace.borrow(), &["deactivate", "owned"]);
+        assert!(
+            next_input
+                .accept(
+                    &StatePublication {
+                        sequence: 9,
+                        ops: vec![]
+                    },
+                    &background_context(),
+                )
+                .is_err()
+        );
+        let update = old_input.accept(
+            &StatePublication {
+                sequence: 4,
+                ops: vec![Op::Replace(text("still old"))],
+            },
+            &background_context(),
+        );
+        assert_eq!(update.is_err(), cleanup_fails);
+        let view = views.borrow()[0].clone();
+        if cleanup_fails {
+            assert!(view.state("value").is_err());
+        } else {
+            assert_eq!(
+                view.state("value")
+                    .expect("live old view")
+                    .value()
+                    .expect("old value"),
+                Some(text("still old"))
+            );
+            assert!(
+                old_runtime
+                    .borrow()
+                    .as_ref()
+                    .expect("old runtime")
+                    .replicated_state(text("live"))
+                    .is_ok()
+            );
+        }
+        assert!(create_facet_host(options(vec![pending])).await.is_err());
+        assert_eq!(&*trace.borrow(), &["deactivate", "owned"]);
+        host.dispose().await.expect("dispose or already aborted");
+    }
 }
 
 #[tokio::test]
@@ -321,6 +579,110 @@ async fn replay_failure_disposes_even_resources_declared_after_the_failed_operat
 }
 
 #[tokio::test]
+async fn reload_skips_staged_instances_retired_by_reentrant_observers() {
+    let stream = local("reentrant.staged");
+    let close_b: Rc<RefCell<Option<pi_chord::facets::preparation::InstanceLease>>> =
+        Rc::new(RefCell::new(None));
+    let inputs = Rc::new(RefCell::new(Vec::new()));
+    let views = Rc::new(RefCell::new(Vec::new()));
+    let provider = |populate: bool| {
+        let mut declarations = vec![Declaration::ProvideMany {
+            slot: SpawnerSlot(0),
+            service: stream.clone(),
+            contract: InstanceContract::new(vec![("value".into(), PreparedMemberKind::State)])
+                .expect("state contract"),
+        }];
+        if populate {
+            declarations.push(Declaration::Activate(Box::new({
+                let close_b = close_b.clone();
+                let inputs = inputs.clone();
+                move |runtime| {
+                    for key in ["A", "B", "C"] {
+                        let input = runtime
+                            .incoming_state(initial(10, key), no_error_reporter())
+                            .expect("candidate incoming state");
+                        let close = runtime
+                            .spawn(SpawnerSlot(0), key, state_implementation(input.source()))
+                            .expect("stage instance");
+                        if key == "B" {
+                            *close_b.borrow_mut() = Some(close);
+                        }
+                        inputs.borrow_mut().push(input);
+                    }
+                    boxed(async { Ok(()) })
+                }
+            })));
+        }
+        planned("provider", scope(), declarations)
+    };
+    let observer = planned(
+        "observer",
+        scope(),
+        vec![Declaration::Observe {
+            service: stream.clone(),
+            handler: Rc::new({
+                let views = views.clone();
+                let close_b = close_b.clone();
+                move |_, view, _| {
+                    let value = view
+                        .state("value")
+                        .expect("observed state")
+                        .value()
+                        .expect("value");
+                    if value == Some(text("A")) {
+                        let close = close_b.borrow().as_ref().expect("staged B lease").clone();
+                        close.close().expect("retire B during A installation");
+                    }
+                    views.borrow_mut().push(view);
+                }
+            }),
+        }],
+    );
+    let host = create_facet_host(options(vec![provider(false), observer]))
+        .await
+        .expect("initial graph");
+    host.reload(vec![provider(true)])
+        .await
+        .expect("reentrant retirement does not abort reload");
+    assert_eq!(views.borrow().len(), 2);
+    for (view, expected) in views.borrow().iter().zip(["A", "C"]) {
+        assert_eq!(
+            view.state("value")
+                .expect("surviving instance")
+                .value()
+                .expect("value"),
+            Some(text(expected))
+        );
+    }
+    for (index, input) in inputs.borrow().iter().enumerate() {
+        let update = input.accept(
+            &StatePublication {
+                sequence: 11,
+                ops: vec![Op::Replace(text("updated"))],
+            },
+            &background_context(),
+        );
+        assert_eq!(update.is_err(), index == 1);
+    }
+    for view in views.borrow().iter() {
+        assert_eq!(
+            view.state("value")
+                .expect("live instance")
+                .value()
+                .expect("updated value"),
+            Some(text("updated"))
+        );
+    }
+    close_b
+        .borrow()
+        .as_ref()
+        .expect("old B close")
+        .close()
+        .expect("idempotent retirement");
+    host.dispose().await.expect("dispose live host");
+}
+
+#[tokio::test]
 async fn complete_vocabulary_uses_existing_lifecycle_and_exact_keyed_retirement() {
     let trace = Rc::new(RefCell::new(Vec::new()));
     let retained_runtime: Rc<RefCell<Option<FacetRuntime>>> = Rc::new(RefCell::new(None));
@@ -336,7 +698,7 @@ async fn complete_vocabulary_uses_existing_lifecycle_and_exact_keyed_retirement(
     let keyed_service = local("vocabulary.keyed");
     let host_provider = FacetDef {
         id: "host".into(),
-        setup: Rc::new({
+        setup: pi_chord::types::FacetSetup::new({
             let host_service = host_service.clone();
             let trace = trace.clone();
             move |env| {
@@ -548,7 +910,7 @@ async fn mixed_graph_cycles_and_activation_interleaving_use_one_coordinator() {
                    require: Option<Service>,
                    trace: Rc<RefCell<Vec<&'static str>>>| FacetDef {
         id: id.into(),
-        setup: Rc::new(move |env| {
+        setup: pi_chord::types::FacetSetup::new(move |env| {
             env.provide(&provide, method(id))?;
             if let Some(require) = &require {
                 env.use_service(require)?;
@@ -767,7 +1129,7 @@ async fn host_and_native_raw_object_edges_fail_in_both_directions() {
     let object_service = local("boundary.raw");
     let host_provider = FacetDef {
         id: "host-provider".into(),
-        setup: Rc::new({
+        setup: pi_chord::types::FacetSetup::new({
             let service = object_service.clone();
             move |env| {
                 let mut implementation = ServiceImplementation::new();
@@ -806,7 +1168,7 @@ async fn host_and_native_raw_object_edges_fail_in_both_directions() {
     );
     let host_consumer = FacetDef {
         id: "host-consumer".into(),
-        setup: Rc::new(move |env| {
+        setup: pi_chord::types::FacetSetup::new(move |env| {
             env.use_service(&object_service)?;
             Ok(())
         }),
@@ -1187,7 +1549,7 @@ async fn staged_candidates_read_live_old_providers_and_retained_sources_do_not_r
     let reader_view = Rc::new(RefCell::new(None));
     let reader = FacetDef {
         id: "unchanged-reader".into(),
-        setup: Rc::new({
+        setup: pi_chord::types::FacetSetup::new({
             let output = output.clone();
             let view = reader_view.clone();
             move |env| {

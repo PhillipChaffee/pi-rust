@@ -11,7 +11,7 @@ use crate::handle::{Disposal, ErrorReporter, ServiceImplementation, ServiceView}
 use crate::services::state::{
     IncomingState, MutableReplicatedState, PublishedState, StateSnapshot,
 };
-use crate::types::{FacetDef, JsonValue, Service, ServiceMode};
+use crate::types::{FacetDef, FacetSetup, FacetSetupKind, JsonValue, Service, ServiceMode};
 
 use super::host::{FacetEnvironment, StagedServiceSpawner, TeardownCallback};
 
@@ -274,7 +274,7 @@ impl FacetPlan {
     }
 }
 
-struct CheckedPlan {
+pub(crate) struct CheckedPlan {
     scope: FacetScope,
     declarations: Vec<Declaration>,
 }
@@ -442,10 +442,57 @@ impl CheckedPlan {
         }
         Ok(())
     }
+
+    fn abandon(self, env: &mut FacetEnvironment) -> Result<(), ChordError> {
+        env.attach_scope(self.scope)?;
+        for declaration in self.declarations {
+            match declaration {
+                Declaration::Own(disposal) => env.own(disposal)?,
+                Declaration::Deactivate(callback) => env.on_deactivate(callback)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FacetSetup {
+    /// Creates a reusable synchronous setup callback.
+    pub fn new(
+        callback: impl Fn(&mut FacetEnvironment) -> Result<(), ChordError> + 'static,
+    ) -> Self {
+        Self(Rc::new(FacetSetupKind::Callback(Box::new(callback))))
+    }
+
+    /// Compares setup ownership, including shared claim-once generations.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn run(&self, env: &mut FacetEnvironment) -> Result<(), ChordError> {
+        match &*self.0 {
+            FacetSetupKind::Callback(callback) => callback(env),
+            FacetSetupKind::Planned(checked) => checked
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| error("Checked facet generation has already been claimed"))?
+                .replay(env),
+        }
+    }
+
+    pub(crate) fn abandon(&self, env: &mut FacetEnvironment) -> Result<(), ChordError> {
+        if let FacetSetupKind::Planned(checked) = &*self.0
+            && let Some(checked) = checked.borrow_mut().take()
+        {
+            checked.abandon(env)?;
+        }
+        Ok(())
+    }
 }
 
 impl FacetDef {
-    /// Checks the complete plan before returning a synchronous, fallible setup.
+    /// Checks the complete plan and retains its cleanup until replay or abandonment.
     /// A checked generation is claim-once; reload loaders prepare fresh scopes.
     ///
     /// # Errors
@@ -461,16 +508,11 @@ impl FacetDef {
         }
         let checked = CheckedPlan::check(scope, plan)?;
         checked.scope.claim()?;
-        let checked = RefCell::new(Some(checked));
         Ok(Self {
             id,
-            setup: Rc::new(move |env| {
-                checked
-                    .borrow_mut()
-                    .take()
-                    .ok_or_else(|| error("Checked facet generation has already been replayed"))?
-                    .replay(env)
-            }),
+            setup: FacetSetup(Rc::new(FacetSetupKind::Planned(RefCell::new(Some(
+                checked,
+            ))))),
         })
     }
 }

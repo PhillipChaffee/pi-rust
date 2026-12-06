@@ -40,7 +40,7 @@ fn spells_the_vocabulary_debug_surfaces() {
     assert!(format!("{options:?}").contains("services"));
     let facet = FacetDef {
         id: "test.facet".to_string(),
-        setup: Rc::new(|_env: &mut crate::facets::host::FacetEnvironment| Ok(())),
+        setup: FacetSetup::new(|_env: &mut crate::facets::host::FacetEnvironment| Ok(())),
     };
     assert!(format!("{facet:?}").contains("test.facet"));
     let loaded = LoadedFacets {

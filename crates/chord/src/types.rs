@@ -8,6 +8,7 @@
 //! `JsonRepresentation`) restate here as trait bounds over owned wire-safe
 //! data.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -772,8 +773,22 @@ pub struct FacetDef {
 }
 
 /// Synchronous preparation; asynchronous work belongs to activation or the loader.
-pub type FacetSetup =
-    Rc<dyn Fn(&mut crate::facets::host::FacetEnvironment) -> Result<(), crate::errors::ChordError>>;
+#[derive(Clone)]
+pub struct FacetSetup(pub(crate) Rc<FacetSetupKind>);
+
+impl fmt::Debug for FacetSetup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FacetSetup").finish_non_exhaustive()
+    }
+}
+
+type FacetSetupCallback =
+    dyn Fn(&mut crate::facets::host::FacetEnvironment) -> Result<(), crate::errors::ChordError>;
+
+pub(crate) enum FacetSetupKind {
+    Callback(Box<FacetSetupCallback>),
+    Planned(RefCell<Option<crate::facets::preparation::CheckedPlan>>),
+}
 
 impl fmt::Debug for FacetDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -10,7 +10,7 @@ pin is `60e7e76bd7ea25cad1dd6f3f1ce0d18814a42759`.
 
 An asynchronous loader resolves its callbacks and initial snapshots first. It
 then gives chord an ordered `FacetPlan`. `FacetDef::planned` checks that plan
-and returns an ordinary synchronous, fallible setup callback:
+and returns a synchronous, fallible, claim-once setup:
 
 ```rust,ignore
 let scope = FacetScope::new(child_domain.clone());
@@ -32,12 +32,24 @@ let facet = FacetDef::planned("plugin.status", scope, FacetPlan::new(vec![
 
 The adapter retains `input` and calls `accept(&StatePublication, &Context)`.
 Consumers receive only its `PublishedState`. Normal Rust facets use
-`FacetDef { id, setup }`; every setup returns `Result<(), ChordError>`. The
-kernel propagates that result and disposes partially prepared records.
+`FacetDef { id, setup: FacetSetup::new(callback) }`; every setup returns
+`Result<(), ChordError>`. The kernel propagates that result and disposes partially
+prepared records.
 If replay fails before reaching an owned cleanup declaration, that cleanup still
 transfers to the failed record for asynchronous disposal. Before checked
 construction succeeds, the loader retains its startup cleanup guard: synchronous
 validation cannot await disposal of a rejected input plan.
+
+`FacetSetup` distinguishes reusable callbacks from shared, claim-once checked
+plans. Until replay, the checked setup owns the entire plan, including its scope,
+`Own` resources, and `Deactivate` callbacks; cloning does not duplicate ownership.
+When an earlier setup or replacement-shape check fails, the kernel claims each
+remaining checked plan into a cleanup-only runtime record. This transfer attaches
+its scope and registers only `Own` and `Deactivate`, in declaration order. It runs
+neither ordinary setup callbacks nor the other declarations. These records join
+the same awaited reverse-order failure disposal as attempted records, including
+scope retirement, cleanup-error aggregation, and reload's cleanup-failure abort
+rule. A consumed plan cannot replay or clean up twice, even through a clone.
 
 The plan covers singleton and keyed provisions, requirements, observations,
 incoming and local setup state, owned resources, activation, and teardown.

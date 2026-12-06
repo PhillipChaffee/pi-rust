@@ -150,7 +150,7 @@ fn deactivate_hook(
 fn facet(id: &str, setup: impl Fn(&mut FacetEnvironment) + 'static) -> FacetDef {
     FacetDef {
         id: id.to_string(),
-        setup: Rc::new(move |env| {
+        setup: pi_chord::types::FacetSetup::new(move |env| {
             setup(env);
             Ok(())
         }),
