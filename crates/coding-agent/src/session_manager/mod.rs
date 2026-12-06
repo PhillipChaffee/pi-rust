@@ -31,6 +31,7 @@ pub mod lifecycle;
 pub mod manager;
 pub mod migrate;
 pub mod parse;
+pub mod transfer;
 pub mod tree;
 pub mod types;
 
