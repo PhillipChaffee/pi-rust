@@ -570,15 +570,7 @@ async fn inactive_v2_handshake_timeout_rejects_and_reaps_silent_child() {
     use crate::extensions::host::v2::transport::NativeHostRuntime;
 
     let dir = TempDir::new().expect("temp dir");
-    let pid_tmp = dir.path().join("silent.pid.tmp");
-    let pid_file = dir.path().join("silent.pid");
-    let script = format!(
-        "#!/bin/sh\nprintf '%d' $$ > '{}' && mv '{}' '{}'\nsleep 30\n",
-        pid_tmp.display(),
-        pid_tmp.display(),
-        pid_file.display(),
-    );
-    let silent = write_executable(dir.path(), "bin/silent-v2", &script);
+    let silent = write_executable(dir.path(), "bin/silent-v2", "#!/bin/sh\nexec sleep 30\n");
     let cwd = dir.path().to_string_lossy().into_owned();
     let lifecycle = RuntimeLifecycle::new();
 
@@ -604,14 +596,11 @@ async fn inactive_v2_handshake_timeout_rejects_and_reaps_silent_child() {
         .await
         .expect("runtime cleans up timed-out silent child");
 
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .expect("pid file")
-        .trim()
-        .parse()
-        .expect("pid");
+    let pids = lifecycle.admitted_pids();
+    assert_eq!(pids.len(), 1, "timed-out child must have been admitted");
     let report = lifecycle.cleanup_report().expect("cleanup report");
     assert_eq!(report.reaped, 1, "{report:?}");
     assert_eq!(report.reap_failed, 0);
     assert_eq!(report.reaping_incomplete, 0);
-    assert_pid_reaped(pid);
+    assert_pid_reaped(pids[0]);
 }

@@ -256,13 +256,27 @@ pub(crate) struct Closed {
 pub(crate) struct ProcessHandle {
     control: Control,
     state: watch::Receiver<io::ProcessState>,
+    #[cfg(test)]
+    pid: Option<u32>,
 }
 
 impl ProcessHandle {
     pub(crate) fn supervise(child: tokio::process::Child, grace: Duration) -> Self {
+        #[cfg(test)]
+        let pid = child.id();
         let control = control(grace);
         let state = io::supervise(child, control.closing.subscribe());
-        Self { control, state }
+        Self {
+            control,
+            state,
+            #[cfg(test)]
+            pid,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     pub(crate) fn shutdown(&self) {

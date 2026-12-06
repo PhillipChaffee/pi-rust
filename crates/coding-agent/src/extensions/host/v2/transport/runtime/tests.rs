@@ -253,6 +253,7 @@ async fn local_host_surfaces_incomplete_cleanup_instead_of_success() {
                     let observed = ProcessHandle {
                         control: parts.process.control.clone(),
                         state: receive,
+                        pid: None,
                     };
                     Ok((parts, observed))
                 })
@@ -1063,6 +1064,52 @@ impl LocalApplication for StringPanickingApp {
     }
 }
 
+struct ShellSleepPeer {
+    root: TempDir,
+    entry: PathBuf,
+}
+
+impl ShellSleepPeer {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().expect("shell peer root");
+        let entry = root.path().join("sleep-peer");
+        std::fs::write(&entry, "#!/bin/sh\nexec sleep 30\n").expect("write shell peer");
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        Self { root, entry }
+    }
+
+    fn path_string(&self) -> String {
+        self.entry.to_string_lossy().into_owned()
+    }
+
+    fn cwd(&self) -> &str {
+        self.root.path().to_str().expect("cwd")
+    }
+}
+
+async fn wait_for_pending_diagnostics(loader: &ExtensionLoader, expected: &[&str]) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (_, notify) = loader.pending_diagnostic_paths();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (paths, _) = loader.pending_diagnostic_paths();
+            if expected
+                .iter()
+                .all(|resolved| paths.iter().any(|queued| queued == resolved))
+            {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("pre-bind pending diagnostics queued");
+}
+
 #[tokio::test]
 async fn native_host_client_rejects_missing_binary_closed_channel_and_dropped_attach() {
     let lifecycle = RuntimeLifecycle::new();
@@ -1087,17 +1134,19 @@ async fn native_host_client_rejects_missing_binary_closed_channel_and_dropped_at
         sender: closed_sender,
         lifecycle: closed_lifecycle.clone(),
     };
-    let peer_closed = ScriptedPeer::from_frames(Vec::new(), true);
+    let peer_closed = ShellSleepPeer::new();
     let closed_err = closed_client
-        .attach(
-            &peer_closed.path_string(),
-            peer_closed.root.path().to_str().expect("cwd"),
-        )
+        .attach(&peer_closed.path_string(), peer_closed.cwd())
         .await
         .err()
         .expect("closed attach channel rejected");
     assert_eq!(closed_err, "Native host attach admission is closed or full");
-    let pid_closed = peer_closed.pid().await;
+    let closed_pids = closed_lifecycle.admitted_pids();
+    assert_eq!(
+        closed_pids.len(),
+        1,
+        "closed channel must still track spawned child"
+    );
     closed_lifecycle.ensure_started().expect("start cleanup");
     closed_lifecycle.begin_forced(RuntimeStopReason::Requested);
     closed_lifecycle
@@ -1105,53 +1154,61 @@ async fn native_host_client_rejects_missing_binary_closed_channel_and_dropped_at
         .await
         .ensure_reaped()
         .expect("reaped rejected peer");
-    assert_cleanup_reaped(&closed_lifecycle, 1, &[pid_closed]);
+    assert_cleanup_reaped(&closed_lifecycle, 1, &closed_pids);
     assert!(
         escaped_client
-            .attach(
-                &peer_closed.path_string(),
-                peer_closed.root.path().to_str().expect("cwd"),
-            )
+            .attach(&peer_closed.path_string(), peer_closed.cwd())
             .await
             .err()
             .expect("stopping lifecycle rejects attach")
             .contains("stopping")
     );
+    assert!(
+        lifecycle.admitted_pids().is_empty(),
+        "stopping lifecycle must reject before spawning"
+    );
 
     // Dropped attach reply shuts down the freshly connected endpoint; queued attach drains on exit.
-    let peer_drop = ScriptedPeer::from_frames(Vec::new(), true);
-    let peer_queued = ScriptedPeer::from_frames(Vec::new(), true);
+    let peer_drop = ShellSleepPeer::new();
+    let peer_queued = ShellSleepPeer::new();
     let drop_lifecycle = RuntimeLifecycle::new();
+    let drop_observer = drop_lifecycle.clone();
     let drop_ref = &peer_drop;
     let queued_ref = &peer_queued;
     NativeHostRuntime::new(drop_lifecycle.clone())
         .run(|client| async move {
             {
                 let path = drop_ref.path_string();
-                let cwd = drop_ref.root.path().to_str().expect("cwd").to_owned();
+                let cwd = drop_ref.cwd().to_owned();
                 let cancelled_attach = client.attach(&path, &cwd);
                 tokio::pin!(cancelled_attach);
                 assert!(futures_util::poll!(&mut cancelled_attach).is_pending());
             }
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
-            }
-            let _ = drop_ref.pid().await;
+            let drop_pids = drop_observer.admitted_pids();
+            assert_eq!(drop_pids.len(), 1, "dropped attach must admit one process");
+            wait_for_pid_exit(drop_pids[0]).await;
+            assert_eq!(
+                client.sender.capacity(),
+                client.sender.max_capacity(),
+                "dropped attach must be consumed from incoming before queueing the next"
+            );
             {
                 let queued_path = queued_ref.path_string();
-                let queued_cwd = queued_ref.root.path().to_str().expect("cwd").to_owned();
+                let queued_cwd = queued_ref.cwd().to_owned();
                 let pending_attach = client.attach(&queued_path, &queued_cwd);
                 tokio::pin!(pending_attach);
                 assert!(futures_util::poll!(&mut pending_attach).is_pending());
+                assert_eq!(
+                    client.sender.capacity(),
+                    client.sender.max_capacity() - 1,
+                    "queued attach must stay buffered in incoming until runtime exit drains it"
+                );
             }
         })
         .await
         .expect("dropped and queued attaches clean up cleanly");
-    assert_cleanup_reaped(
-        &drop_lifecycle,
-        2,
-        &[peer_drop.pid().await, peer_queued.pid().await],
-    );
+    let pids = drop_lifecycle.admitted_pids();
+    assert_cleanup_reaped(&drop_lifecycle, 2, &pids);
 }
 
 #[tokio::test]
@@ -1165,16 +1222,23 @@ async fn native_host_runtime_combines_cleanup_failure_and_owned_string_task_pani
     let combined_err = NativeHostRuntime::new(combined_lifecycle.clone())
         .run_with_application(
             |client| async move {
-                inject_lifecycle
-                    .admit_process(|| {
-                        let handle = ProcessHandle {
-                            control: super::super::control(Duration::from_millis(20)),
-                            state: failed_rx,
-                        };
-                        Ok(((), handle))
-                    })
-                    .expect("admit failed-wait handle");
+                let admit_reap_failed = || {
+                    inject_lifecycle
+                        .admit_process(|| {
+                            let handle = ProcessHandle {
+                                control: super::super::control(Duration::from_millis(20)),
+                                state: failed_rx.clone(),
+                                pid: None,
+                            };
+                            Ok(((), handle))
+                        })
+                        .expect("admit failed-wait handle");
+                };
+                // Pruned and tallied on the next admit_process call, then a second
+                // failed handle remains pending until shutdown coordinator collection.
+                admit_reap_failed();
                 let ticket = attach_and_dispatch(&client, panic_ref, "boom").await;
+                admit_reap_failed();
                 let _ = ticket.result().await;
             },
             || (StringPanickingApp, Arc::new(())),
@@ -1183,12 +1247,13 @@ async fn native_host_runtime_combines_cleanup_failure_and_owned_string_task_pani
         .expect_err("both cleanup and task failure must surface");
     drop(failed_tx);
     assert!(
-        combined_err.contains("child waits failed") && combined_err.contains("owned panic 225"),
+        combined_err.contains("2 child waits failed") && combined_err.contains("owned panic 225"),
         "{combined_err}"
     );
     let report = combined_lifecycle.cleanup_report().expect("report");
     assert_eq!(report.reaped, 1);
-    assert_eq!(report.reap_failed, 1);
+    assert_eq!(report.reap_failed, 2);
+    assert_eq!(report.reaping_incomplete, 0);
     assert_pid_reaped(panic_peer.pid().await);
 }
 
@@ -1250,17 +1315,17 @@ async fn loader_rejects_unsupported_v2_binding_and_retain_drops_removed_pending_
                 .load(&[removed_path.clone(), kept_path.clone()], cwd_ref, None)
                 .await;
             assert_eq!(loaded_pair.extensions.len(), 2);
+            let removed_resolved = loaded_pair.extensions[0].resolved_path.clone();
+            let kept_resolved = loaded_pair.extensions[1].resolved_path.clone();
             let removed_pid = removed_ref.pid().await;
             let kept_pid = kept_ref.pid().await;
             removed_ref.trigger("crash");
             kept_ref.trigger("crash");
             wait_for_pid_exit(removed_pid).await;
             wait_for_pid_exit(kept_pid).await;
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            wait_for_pending_diagnostics(&loader, &[&removed_resolved, &kept_resolved]).await;
             loader.retain(&[kept_path], cwd_ref).await;
+            assert_eq!(loader.pending_diagnostic_paths().0, vec![kept_resolved]);
 
             let context = test_handler_context(cwd_ref).await;
             let sink = Arc::clone(&sink_captured);

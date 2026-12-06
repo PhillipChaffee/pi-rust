@@ -1807,44 +1807,54 @@ async fn state_machine_continuation_eof_interrupts_pending_callback() {
             })
         }),
     };
-    let result = drive_closable_peer(
-        &interrupt_app,
-        TransportPolicy::default(),
-        async |peer| {
-            let open = peer.as_mut().expect("open");
-            started_call(open).await;
-            let _ = invoke_switch_continuation(open).await;
-            drop(peer.take());
-        },
-        async |endpoint| {
-            let err = ready_command(endpoint, "cont_eof")
-                .await
-                .result()
-                .await
-                .expect_err("eof call failure");
-            assert!(matches!(err, TransportError::Io(_)), "{err:?}");
-        },
-    )
-    .await;
-    assert!(matches!(result, Err(TransportError::Io(_))));
+    let (Connection { endpoint, driver }, peer) =
+        connect(&interrupt_app, TransportPolicy::default());
+    let mut peer = Some(peer);
+    let (driver_result, ((), ticket_result)) = tokio::join!(driver.run(), async {
+        tokio::join!(
+            async {
+                let open = peer.as_mut().expect("open");
+                started_call(open).await;
+                let _ = invoke_switch_continuation(open).await;
+                drop(peer.take());
+            },
+            async { ready_command(&endpoint, "cont_eof").await.result().await }
+        )
+    });
+    assert!(
+        matches!(driver_result, Err(TransportError::Io(ref msg)) if msg.contains("EOF")),
+        "{driver_result:?}"
+    );
+    assert!(
+        matches!(ticket_result, Err(TransportError::Io(ref msg)) if msg.contains("EOF")),
+        "{ticket_result:?}"
+    );
     assert!(entered.get());
 }
 
-fn insert_lifecycle_request(driver: &mut Driver<'_>, call_id: u64) -> RequestKey {
-    let key = owner(call_id, 1);
-    let (abort, _reg) = AbortHandle::new_pair();
-    driver.state.requests.insert(
-        key,
-        state::PendingRequest {
-            access: access(call_id, 1),
-            kind: state::RequestKind::Lifecycle,
-            setup: None,
-            continuation: None,
-            generation: Some(generation(1)),
-            abort,
+fn accept_incoming_frame(driver: &mut Driver<'_>, frame: Frame) {
+    let charged = driver.state.budget.charged(frame).expect("charge frame");
+    driver.incoming(charged).expect("accept incoming frame");
+}
+
+fn handshake_driver_to_ready(driver: &mut Driver<'_>) {
+    accept_incoming_frame(
+        driver,
+        Frame::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            name: "direct".into(),
+            version: "1".into(),
         },
     );
-    key
+    accept_incoming_frame(driver, Frame::Ready);
+}
+
+async fn apply_lifecycle_request(driver: &mut Driver<'_>, owner: RequestKey) -> Generation {
+    let (tx, rx) = oneshot::channel();
+    driver
+        .intent(Intent::Applied { owner, reply: tx })
+        .expect("apply lifecycle");
+    rx.await.expect("apply reply").expect("applied generation")
 }
 
 async fn admit_driver_dispatch(
@@ -1862,34 +1872,36 @@ async fn admit_driver_dispatch(
     rx.await.expect("dispatch reply")
 }
 
-fn advance_validator_to_ready(driver: &mut Driver<'_>) {
+async fn assert_closed_dispatch_retains_cause(
+    driver: &mut Driver<'_>,
+    endpoint: &Endpoint,
+    root_owner: RequestKey,
+) {
     driver
-        .state
-        .validator
-        .accept(
-            Direction::ChildToHost,
-            &Frame::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                name: "direct".into(),
-                version: "1".into(),
+        .terminal
+        .record_cause(&TransportError::Protocol("stopped".into()));
+    endpoint.shutdown();
+    for (target, operation) in [
+        (
+            None,
+            Dispatch::Command {
+                name: "after_close".into(),
+                args: String::new(),
             },
-        )
-        .expect("hello");
-    driver
-        .state
-        .validator
-        .accept(
-            Direction::HostToChild,
-            &Frame::Welcome {
-                protocol_version: PROTOCOL_VERSION,
+        ),
+        (
+            Some(root_owner),
+            Dispatch::Event {
+                channel: "session_start".into(),
+                payload: Value::Null,
             },
-        )
-        .expect("welcome");
-    driver
-        .state
-        .validator
-        .accept(Direction::ChildToHost, &Frame::Ready)
-        .expect("ready");
+        ),
+    ] {
+        assert_eq!(
+            admit_driver_dispatch(driver, operation, target).await.err(),
+            Some(TransportError::Protocol("stopped".into()))
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1908,7 +1920,7 @@ async fn state_machine_enforces_cancellation_capacity_and_closed_admission() {
         },
         _peer,
     ) = connect(&application, policy);
-    advance_validator_to_ready(&mut driver);
+    handshake_driver_to_ready(&mut driver);
 
     let _ticket1 = admit_driver_dispatch(
         &mut driver,
@@ -1920,7 +1932,15 @@ async fn state_machine_enforces_cancellation_capacity_and_closed_admission() {
     )
     .await
     .expect("admit root");
-    let root_owner = insert_lifecycle_request(&mut driver, 1);
+    accept_incoming_frame(
+        &mut driver,
+        Frame::LifecycleCall {
+            access: access(1, 1),
+            request: request(1),
+            action: LifecycleAction::WaitForIdle,
+        },
+    );
+    let root_owner = owner(1, 1);
     let _ticket2 = admit_driver_dispatch(
         &mut driver,
         Dispatch::Event {
@@ -1931,7 +1951,17 @@ async fn state_machine_enforces_cancellation_capacity_and_closed_admission() {
     )
     .await
     .expect("admit child");
-    let child_owner = insert_lifecycle_request(&mut driver, 2);
+    accept_incoming_frame(
+        &mut driver,
+        Frame::ServiceCall {
+            access: access(2, 1),
+            request: request(2),
+            service: Service::Context,
+            method: "cwd".into(),
+            params: None,
+        },
+    );
+    let child_owner = owner(2, 2);
 
     assert_eq!(
         admit_driver_dispatch(
@@ -1962,33 +1992,7 @@ async fn state_machine_enforces_cancellation_capacity_and_closed_admission() {
         .cancelled
         .store(false, Ordering::SeqCst);
 
-    driver
-        .terminal
-        .record_cause(&TransportError::Protocol("stopped".into()));
-    endpoint.shutdown();
-    for (target, operation) in [
-        (
-            None,
-            Dispatch::Command {
-                name: "after_close".into(),
-                args: String::new(),
-            },
-        ),
-        (
-            Some(root_owner),
-            Dispatch::Event {
-                channel: "session_start".into(),
-                payload: Value::Null,
-            },
-        ),
-    ] {
-        assert_eq!(
-            admit_driver_dispatch(&mut driver, operation, target)
-                .await
-                .err(),
-            Some(TransportError::Protocol("stopped".into()))
-        );
-    }
+    assert_closed_dispatch_retains_cause(&mut driver, &endpoint, root_owner).await;
 }
 
 async fn expect_intent_err<T>(
@@ -2002,9 +2006,10 @@ async fn expect_intent_err<T>(
     assert_eq!(rx.await.expect("intent reply").err(), Some(expected_reply));
 }
 
-async fn setup_driver_with_root_request(
+async fn setup_driver_with_lifecycle_request(
     application: &dyn LocalApplication,
     frame_bytes: usize,
+    action: LifecycleAction,
 ) -> (Driver<'_>, RequestKey, DispatchTicket, DuplexStream) {
     let policy = TransportPolicy {
         roots: 8,
@@ -2013,7 +2018,7 @@ async fn setup_driver_with_root_request(
         ..TransportPolicy::default()
     };
     let (Connection { mut driver, .. }, peer) = connect(application, policy);
-    advance_validator_to_ready(&mut driver);
+    handshake_driver_to_ready(&mut driver);
     let ticket = admit_driver_dispatch(
         &mut driver,
         Dispatch::Command {
@@ -2024,13 +2029,21 @@ async fn setup_driver_with_root_request(
     )
     .await
     .expect("admit root");
-    let root_owner = insert_lifecycle_request(&mut driver, 1);
-    (driver, root_owner, ticket, peer)
+    accept_incoming_frame(
+        &mut driver,
+        Frame::LifecycleCall {
+            access: access(1, 1),
+            request: request(1),
+            action,
+        },
+    );
+    (driver, owner(1, 1), ticket, peer)
 }
 
 async fn expect_setup_interrupted(
     driver: &mut Driver<'_>,
     owner: RequestKey,
+    gen_epoch: Generation,
     mgr: ManagerTransfer,
 ) {
     let (tx, rx) = oneshot::channel();
@@ -2038,7 +2051,7 @@ async fn expect_setup_interrupted(
         driver,
         Intent::Setup {
             owner,
-            generation: generation(1),
+            generation: gen_epoch,
             manager: mgr,
             reply: tx,
         },
@@ -2052,6 +2065,7 @@ async fn expect_setup_interrupted(
 async fn expect_continuation_interrupted(
     driver: &mut Driver<'_>,
     owner: RequestKey,
+    gen_epoch: Generation,
     ctx: ContextSnapshot,
 ) {
     let (tx, rx) = oneshot::channel();
@@ -2059,7 +2073,7 @@ async fn expect_continuation_interrupted(
         driver,
         Intent::Continuation {
             owner,
-            generation: generation(1),
+            generation: gen_epoch,
             context: Box::new(ctx),
             reply: tx,
         },
@@ -2073,8 +2087,17 @@ async fn expect_continuation_interrupted(
 #[tokio::test(flavor = "current_thread")]
 async fn state_machine_enforces_budget_limits_across_intents() {
     let application = quiet();
-    let (mut driver, root_owner, _ticket, _peer) =
-        setup_driver_with_root_request(&application, 128).await;
+    let (mut driver, root_owner, _ticket, _peer) = setup_driver_with_lifecycle_request(
+        &application,
+        128,
+        LifecycleAction::NewSession {
+            parent_session: None,
+            setup: None,
+            with_session: None,
+        },
+    )
+    .await;
+    let gen2 = apply_lifecycle_request(&mut driver, root_owner).await;
 
     let permits = u32::try_from(driver.state.budget.0.available_permits()).expect("permits");
     let drained = driver
@@ -2093,39 +2116,53 @@ async fn state_machine_enforces_budget_limits_across_intents() {
         TransportError::Capacity,
     )
     .await;
-    expect_setup_interrupted(&mut driver, root_owner, manager()).await;
-    expect_continuation_interrupted(&mut driver, root_owner, snapshot("/cwd")).await;
+    expect_setup_interrupted(&mut driver, root_owner, gen2, manager()).await;
+    expect_continuation_interrupted(&mut driver, root_owner, gen2, snapshot("/cwd")).await;
     drop(drained);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn state_machine_enforces_frame_limits_across_intents() {
-    let application = quiet();
-    let (mut driver, root_owner, _ticket, _peer) =
-        setup_driver_with_root_request(&application, 128).await;
-
-    let req = driver.state.requests.get_mut(&root_owner).expect("req");
-    req.setup = Some(RegistrationId::new(1).expect("reg"));
-    req.continuation = Some(RegistrationId::new(2).expect("reg"));
-    let large_cwd = format!("/{}", "a".repeat(200));
-    let large_manager = ManagerTransfer::take(
-        SessionManager::in_memory(Some(&large_cwd), None, None).expect("mgr"),
+fn assert_validator_accepts_host(driver: &Driver<'_>, frame: &Frame, label: &str) {
+    assert!(
+        driver
+            .state
+            .validator
+            .clone()
+            .accept(Direction::HostToChild, frame)
+            .is_ok(),
+        "{label} fixture must satisfy validator before frame-limit check"
     );
-    expect_setup_interrupted(&mut driver, root_owner, large_manager).await;
-    expect_continuation_interrupted(&mut driver, root_owner, snapshot(&"x".repeat(200))).await;
+}
 
+async fn assert_frame_limits_for_applied_and_dispatch(application: &dyn LocalApplication) {
+    let (mut driver, applied_owner, _applied_ticket, _applied_peer) =
+        setup_driver_with_lifecycle_request(application, 128, LifecycleAction::WaitForIdle).await;
+    let oversized_dispatch = Dispatch::Command {
+        name: "oversize".into(),
+        args: "y".repeat(64),
+    };
+    assert_validator_accepts_host(
+        &driver,
+        &Frame::GenerationAdvanced {
+            previous: generation(1),
+            current: generation(2),
+        },
+        "applied",
+    );
+    assert_validator_accepts_host(
+        &driver,
+        &Frame::Dispatch {
+            call: call(2),
+            generation: generation(1),
+            operation: oversized_dispatch.clone(),
+        },
+        "dispatch",
+    );
     driver.state.policy.frame_bytes = 4;
-    driver
-        .state
-        .requests
-        .get_mut(&root_owner)
-        .expect("req")
-        .generation = None;
     let (applied_big_tx, applied_big_rx) = oneshot::channel();
     expect_intent_err(
         &mut driver,
         Intent::Applied {
-            owner: root_owner,
+            owner: applied_owner,
             reply: applied_big_tx,
         },
         applied_big_rx,
@@ -2133,19 +2170,92 @@ async fn state_machine_enforces_frame_limits_across_intents() {
         TransportError::Capacity,
     )
     .await;
-    assert_eq!(
-        admit_driver_dispatch(
-            &mut driver,
-            Dispatch::Command {
-                name: "oversize".into(),
-                args: "y".repeat(64),
+    let (dispatch_big_tx, dispatch_big_rx) = oneshot::channel();
+    expect_intent_err(
+        &mut driver,
+        Intent::Dispatch {
+            operation: oversized_dispatch,
+            target: None,
+            capability: None,
+            reply: dispatch_big_tx,
+        },
+        dispatch_big_rx,
+        TransportError::Capacity,
+        TransportError::Capacity,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn state_machine_enforces_frame_limits_across_intents() {
+    let application = quiet();
+    let reg = RegistrationId::new(1).expect("reg");
+    let invocation = InvocationId::new(1).expect("inv");
+
+    let (mut setup_driver, setup_owner, _setup_ticket, _setup_peer) =
+        setup_driver_with_lifecycle_request(
+            &application,
+            128,
+            LifecycleAction::NewSession {
+                parent_session: None,
+                setup: Some(reg),
+                with_session: None,
             },
-            None,
         )
-        .await
-        .err(),
-        Some(TransportError::Capacity)
+        .await;
+    let setup_gen = apply_lifecycle_request(&mut setup_driver, setup_owner).await;
+    assert_validator_accepts_host(
+        &setup_driver,
+        &Frame::SetupInvoke {
+            address: CallbackAddress {
+                owner: setup_owner,
+                registration: reg,
+                invocation,
+                generation: setup_gen,
+            },
+            manager: manager(),
+        },
+        "setup",
     );
+    let large_cwd = format!("/{}", "a".repeat(200));
+    let large_manager = ManagerTransfer::take(
+        SessionManager::in_memory(Some(&large_cwd), None, None).expect("mgr"),
+    );
+    expect_setup_interrupted(&mut setup_driver, setup_owner, setup_gen, large_manager).await;
+
+    let (mut cont_driver, cont_owner, _cont_ticket, _cont_peer) =
+        setup_driver_with_lifecycle_request(
+            &application,
+            128,
+            LifecycleAction::SwitchSession {
+                session_path: "/next".into(),
+                with_session: Some(reg),
+            },
+        )
+        .await;
+    let cont_gen = apply_lifecycle_request(&mut cont_driver, cont_owner).await;
+    assert_validator_accepts_host(
+        &cont_driver,
+        &Frame::WithSessionInvoke {
+            address: CallbackAddress {
+                owner: cont_owner,
+                registration: reg,
+                invocation,
+                generation: cont_gen,
+            },
+            context: Box::new(snapshot("/next")),
+        },
+        "continuation",
+    );
+    expect_continuation_interrupted(
+        &mut cont_driver,
+        cont_owner,
+        cont_gen,
+        snapshot(&"x".repeat(200)),
+    )
+    .await;
+
+    assert_frame_limits_for_applied_and_dispatch(&application).await;
 }
 
 async fn offline_model_runtime() -> crate::model_runtime::ModelRuntime {
@@ -2218,7 +2328,7 @@ async fn transport_policy_stdio_and_process_exit_edges() {
         let mut command = tokio::process::Command::new("/bin/sh");
         command
             .arg("-c")
-            .arg("sleep 30")
+            .arg("exec sleep 30")
             .stdin(if missing_stdin {
                 std::process::Stdio::null()
             } else {
@@ -2246,7 +2356,7 @@ async fn transport_policy_stdio_and_process_exit_edges() {
 #[tokio::test(flavor = "current_thread")]
 async fn process_watch_surfaces_reap_failure_and_unexpected_exit() {
     let application = quiet();
-    for (state, expected) in [
+    for (state, expected_cause) in [
         (io::ProcessState::ReapFailed, "child reaper wait failed"),
         (io::ProcessState::Reaped, "child exited unexpectedly"),
     ] {
@@ -2254,10 +2364,11 @@ async fn process_watch_surfaces_reap_failure_and_unexpected_exit() {
         let handle = ProcessHandle {
             control: control(Duration::from_millis(50)),
             state: rx.clone(),
+            pid: None,
         };
         let (host, _peer) = tokio::io::duplex(1024);
         let (read_half, write_half) = tokio::io::split(host);
-        let Connection { driver, .. } = Connection::connect(
+        let Connection { endpoint, driver } = Connection::connect(
             Box::new(read_half),
             Box::new(write_half),
             TransportPolicy {
@@ -2274,15 +2385,21 @@ async fn process_watch_surfaces_reap_failure_and_unexpected_exit() {
         assert!(futures_util::poll!(&mut run).is_pending());
         tx.send(state).expect("publish process state");
         let err = run.await.expect_err("process exit error");
-        assert!(
-            matches!(err, TransportError::Io(ref msg) if msg == expected),
-            "{err:?}"
-        );
+        let cause = TransportError::Io(expected_cause.to_owned());
         if matches!(state, io::ProcessState::ReapFailed) {
             assert_eq!(
-                handle.finished().await.err(),
-                Some(TransportError::Io("child wait failed".to_owned()))
+                err,
+                TransportError::ReapingIncomplete(Box::new(cause.clone()))
             );
+            assert_eq!(endpoint.ready().await, Err(cause));
+            assert_eq!(
+                handle.finished().await,
+                Err(TransportError::Io("child wait failed".to_owned()))
+            );
+        } else {
+            assert_eq!(err, cause.clone());
+            assert_eq!(endpoint.ready().await, Err(cause));
+            assert_eq!(handle.finished().await, Ok(Closed { reaped: true }));
         }
     }
 }
@@ -2392,42 +2509,35 @@ async fn terminal_state_reporter_flush_and_completion_kind_mismatch_edges() {
             Box::pin(async { ApplicationCompletion::Message(CallbackOutcome::Ok) })
         }),
     };
-    let mismatch = drive_peer(
-        &mismatch_app,
-        TransportPolicy::default(),
-        async |peer| {
-            started_call(peer).await;
-            send(
-                peer,
-                Frame::ServiceCall {
-                    access: access(1, 1),
-                    request: request(1),
-                    service: Service::Context,
-                    method: "cwd".into(),
-                    params: None,
-                },
-            )
-            .await;
-            std::future::pending::<()>().await;
-        },
-        async |endpoint| {
-            let err = ready_command(endpoint, "mismatch")
-                .await
-                .result()
-                .await
-                .expect_err("mismatch call failure");
-            assert!(
-                matches!(err, TransportError::Protocol(ref msg) if msg.contains("mismatch")),
-                "{err:?}"
-            );
-            std::future::pending::<()>().await;
-        },
-    )
-    .await;
-    assert!(matches!(
-        mismatch,
-        Err(TransportError::Protocol(ref msg)) if msg.contains("mismatch")
-    ));
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&mismatch_app, TransportPolicy::default());
+    let (driver_result, ((), ticket_result)) = tokio::join!(driver.run(), async {
+        tokio::join!(
+            async {
+                started_call(&mut peer).await;
+                send(
+                    &mut peer,
+                    Frame::ServiceCall {
+                        access: access(1, 1),
+                        request: request(1),
+                        service: Service::Context,
+                        method: "cwd".into(),
+                        params: None,
+                    },
+                )
+                .await;
+            },
+            async { ready_command(&endpoint, "mismatch").await.result().await }
+        )
+    });
+    assert!(
+        matches!(driver_result, Err(TransportError::Protocol(ref msg)) if msg.contains("mismatch")),
+        "{driver_result:?}"
+    );
+    assert!(
+        matches!(ticket_result, Err(TransportError::Protocol(ref msg)) if msg.contains("mismatch")),
+        "{ticket_result:?}"
+    );
 }
 
 struct StubOkUi;

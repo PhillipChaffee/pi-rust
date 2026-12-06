@@ -142,6 +142,8 @@ struct LifecycleState {
     cancellations: Mutex<Vec<Registration>>,
     finished: Arc<CleanupCompletionCell>,
     processes: Mutex<ProcessRegistry>,
+    #[cfg(test)]
+    admitted_pids: Mutex<Vec<i32>>,
 }
 
 #[derive(Default)]
@@ -174,6 +176,8 @@ impl RuntimeLifecycle {
                 cancellations: Mutex::new(Vec::new()),
                 finished: Arc::new(CleanupCompletionCell::default()),
                 processes: Mutex::new(ProcessRegistry::default()),
+                #[cfg(test)]
+                admitted_pids: Mutex::new(Vec::new()),
             }),
             _owner: Arc::new(LifecycleOwner(terminal)),
         }
@@ -408,9 +412,26 @@ impl RuntimeLifecycle {
             }
             false
         });
+        #[cfg(test)]
+        if let Some(pid) = process.pid().and_then(|pid| i32::try_from(pid).ok()) {
+            self.inner
+                .admitted_pids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pid);
+        }
         pending.push(process);
         drop(registry);
         Ok(value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admitted_pids(&self) -> Vec<i32> {
+        self.inner
+            .admitted_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn begin_forced(&self, reason: RuntimeStopReason) {

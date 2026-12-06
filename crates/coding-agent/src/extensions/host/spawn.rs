@@ -376,6 +376,8 @@ pub struct ExtensionLoader {
     lifecycle: Option<RuntimeLifecycle>,
     context: SharedContext,
     listener: Arc<Mutex<RelaySlot>>,
+    #[cfg(test)]
+    pending_notify: Arc<tokio::sync::Notify>,
     cache: Mutex<Cache>,
     handshake_timeout: Duration,
     shutdown_grace: Duration,
@@ -491,6 +493,8 @@ impl ExtensionLoader {
             lifecycle: None,
             context: SharedContext::default(),
             listener: Arc::new(Mutex::new(RelaySlot::default())),
+            #[cfg(test)]
+            pending_notify: Arc::new(tokio::sync::Notify::new()),
             cache: Mutex::new(Cache::default()),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             shutdown_grace: SHUTDOWN_GRACE,
@@ -677,8 +681,20 @@ impl ExtensionLoader {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_diagnostic_paths(&self) -> (Vec<String>, Arc<tokio::sync::Notify>) {
+        let paths = lock(&self.listener)
+            .pending
+            .iter()
+            .map(|(resolved, _)| resolved.clone())
+            .collect();
+        (paths, Arc::clone(&self.pending_notify))
+    }
+
     fn transport_reporter(&self, resolved: String) -> super::v2::transport::TransportErrorSink {
         let slot = Arc::clone(&self.listener);
+        #[cfg(test)]
+        let pending_notify = Arc::clone(&self.pending_notify);
         Arc::new(move |error: ExtensionError| {
             let listener = {
                 let mut guard = lock(&slot);
@@ -686,6 +702,8 @@ impl ExtensionLoader {
                 if existing.is_none() {
                     guard.pending.push((resolved.clone(), error));
                     drop(guard);
+                    #[cfg(test)]
+                    pending_notify.notify_waiters();
                     return;
                 }
                 drop(guard);
