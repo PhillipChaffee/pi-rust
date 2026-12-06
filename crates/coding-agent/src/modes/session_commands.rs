@@ -585,8 +585,9 @@ async fn settle_replacement<S: SettingsStorageKind, T>(
     state_tx: &watch::Sender<RuntimeSessionState<S>>,
     rebind_error: &Mutex<Option<String>>,
     result: Result<(T, bool), AgentSessionRuntimeError>,
-    interrupted: Option<RuntimeStopReason>,
+    stop: &OwnerStop,
 ) -> Result<(T, Option<ReplacedSessionContext>), AgentSessionRuntimeError> {
+    let interrupted = stop.reason;
     let Some(runtime) = runtime_slot.as_mut() else {
         let _ = state_tx.send(RuntimeSessionState::Closed);
         return Err(AgentSessionRuntimeError::Message(
@@ -614,7 +615,7 @@ async fn settle_replacement<S: SettingsStorageKind, T>(
             .stop_reason()
             .or(interrupted)
             .unwrap_or(RuntimeStopReason::ManagerOwnershipInterrupted);
-        shutdown_runtime(runtime, reason, interrupted.is_some()).await;
+        shutdown_runtime(runtime, reason, &stop.terminal).await;
         return match result {
             Err(error) => Err(error),
             Ok(_) => Err(rebind_error
@@ -629,7 +630,7 @@ async fn settle_replacement<S: SettingsStorageKind, T>(
         Ok((outcome, false)) => {
             if let Some(error) = rebind_error {
                 state_tx.send_replace(RuntimeSessionState::Closed);
-                shutdown_runtime(runtime, RuntimeStopReason::Requested, false).await;
+                shutdown_runtime(runtime, RuntimeStopReason::Requested, &stop.terminal).await;
                 return Err(AgentSessionRuntimeError::Message(error));
             }
             let ctx = runtime.session().create_replaced_session_context();
@@ -718,7 +719,7 @@ async fn run_owner_loop<S: SettingsStorageKind>(
     .await;
     state_tx.send_replace(RuntimeSessionState::Closed);
     if let Some(runtime) = runtime_slot.as_mut() {
-        shutdown_runtime(runtime, RuntimeStopReason::Requested, stop.reason.is_some()).await;
+        shutdown_runtime(runtime, RuntimeStopReason::Requested, &stop.terminal).await;
     }
     drop(runtime_slot);
     let _ = state_tx.send(RuntimeSessionState::Closed);
@@ -728,17 +729,8 @@ async fn run_owner_loop<S: SettingsStorageKind>(
 async fn shutdown_runtime<S: SettingsStorageKind>(
     runtime: &mut AgentSessionRuntime<S>,
     reason: RuntimeStopReason,
-    interrupted_work: bool,
+    terminal: &tokio::sync::Notify,
 ) {
-    // A cancelled v1 call leaves its single-flight link unable to receive quit callbacks.
-    if interrupted_work
-        && !runtime.session().lifecycle.is_stopping()
-        && let Some(loader) = runtime.session().with_resource_loader(
-            crate::resource_loader::DefaultResourceLoader::default_native_extension_loader,
-        )
-    {
-        loader.invalidate().await;
-    }
     if !runtime.session().lifecycle.is_stopping()
         && !runtime.session().is_disposed()
         && runtime.session().session_manager.with(|_| ()).is_ok()
@@ -747,6 +739,7 @@ async fn shutdown_runtime<S: SettingsStorageKind>(
         tokio::select! {
             () = runtime.dispose() => {}
             _ = wait_for_stopping(&mut notices) => {}
+            () = terminal.notified() => {}
         }
     }
     runtime.force_shutdown(reason).await;
@@ -888,8 +881,7 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                         Err(interruption_error(runtime_slot.as_ref(), reason))
                     });
                 let settled =
-                    settle_replacement(runtime_slot, state_tx, rebind_error, result, stop.reason)
-                        .await;
+                    settle_replacement(runtime_slot, state_tx, rebind_error, result, stop).await;
                 let _ = reply.send(settled);
             }
             ControllerCommand::Fork {
@@ -935,8 +927,7 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                         Err(interruption_error(runtime_slot.as_ref(), reason))
                     });
                 let settled =
-                    settle_replacement(runtime_slot, state_tx, rebind_error, result, stop.reason)
-                        .await;
+                    settle_replacement(runtime_slot, state_tx, rebind_error, result, stop).await;
                 let _ = reply.send(settled);
             }
             ControllerCommand::SwitchSession {
@@ -982,8 +973,7 @@ async fn drive_owner_loop<S: SettingsStorageKind>(
                         Err(interruption_error(runtime_slot.as_ref(), reason))
                     });
                 let settled =
-                    settle_replacement(runtime_slot, state_tx, rebind_error, result, stop.reason)
-                        .await;
+                    settle_replacement(runtime_slot, state_tx, rebind_error, result, stop).await;
                 let _ = reply.send(settled);
             }
             ControllerCommand::NavigateTree {

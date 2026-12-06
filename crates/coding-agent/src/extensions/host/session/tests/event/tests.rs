@@ -7,6 +7,97 @@ use crate::extensions::reasons::SessionShutdownReason;
 use crate::extensions::results::{HandlerResult, SessionBeforeResult};
 
 #[tokio::test]
+async fn cancelled_wire_transaction_poison_is_local_and_does_not_report_from_drop() {
+    let (session, mut child, errors) = ready_session_with(
+        vec![Frame::RegisterEvent {
+            channel: "session_before_switch".to_owned(),
+        }],
+        ContextActions::default(),
+        None,
+    )
+    .await;
+    let callback = handler(&session, "session_before_switch");
+    let next = {
+        let context = test_context(ContextActions::default()).await;
+        let event = ExtensionEvent::SessionBeforeSwitch {
+            reason: SessionShutdownReason::New,
+            target_session_file: None,
+        };
+        let mut active = callback(event.clone(), context.clone());
+        tokio::select! {
+            frame = child.read_frame() => {
+                assert!(matches!(frame.expect("call"), Some(Frame::CallEvent { .. })));
+            }
+            result = &mut active => panic!("wire transaction must stay pending: {result:?}"),
+        }
+        let mut waiting = callback(event.clone(), context.clone());
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(waiting);
+        assert!(
+            !session.is_dead(),
+            "waiting for admission is not a transaction"
+        );
+        drop(active);
+        assert!(session.is_dead());
+        assert!(errors.lock().expect("errors").is_empty());
+        callback(event, context)
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+        .await
+        .expect("poisoned link rejects the next callback");
+    assert!(matches!(result, HandlerResult::None));
+}
+
+#[tokio::test]
+async fn completed_call_error_keeps_single_flight_link_usable() {
+    let (session, mut child, _errors) = ready_session_with(
+        vec![Frame::RegisterEvent {
+            channel: "session_before_switch".to_owned(),
+        }],
+        ContextActions::default(),
+        None,
+    )
+    .await;
+    let callback = handler(&session, "session_before_switch");
+    let context = test_context(ContextActions::default()).await;
+    for fail in [true, false] {
+        let mut work = callback(
+            ExtensionEvent::SessionBeforeSwitch {
+                reason: SessionShutdownReason::New,
+                target_session_file: None,
+            },
+            context.clone(),
+        );
+        let call = tokio::select! {
+            frame = child.read_frame() => {
+                let Some(Frame::CallEvent { call, .. }) = frame.expect("call") else {
+                    panic!("expected event");
+                };
+                call
+            }
+            result = &mut work => panic!("callback must await result: {result:?}"),
+        };
+        let answer = if fail {
+            Frame::CallError {
+                call,
+                code: "ordinary_error".to_owned(),
+                message: "callback failed".to_owned(),
+                stack: None,
+            }
+        } else {
+            Frame::CallResult {
+                call,
+                result: serde_json::Value::Null,
+            }
+        };
+        child.write_frame(&answer).await.expect("aligned response");
+        let _ = work.await;
+        assert!(!session.is_dead(), "completed transactions remain aligned");
+    }
+    drop(context);
+}
+
+#[tokio::test]
 async fn handshake_refuses_a_wrong_protocol_version() {
     let (task, mut child, _errors) = open_session(ContextActions::default(), None).await;
     child
