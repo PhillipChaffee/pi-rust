@@ -5,7 +5,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use super::super::wire::{Delta, Entry, FacetId, Plan, Segment};
 use super::*;
 use crate::experimental::plugin::{
-    Callback, Data, FacetDefinition, PathSegment, PluginEntry, Presence, Producer, ServiceBuilder,
+    Arguments, Callback, Data, FacetDefinition, Method, NativePayload, PathSegment, PluginEntry,
+    Presence, Producer, Service, ServiceBuilder, Setup, Singleton,
 };
 
 mod failure;
@@ -184,6 +185,38 @@ fn definition(facet: FacetDefinition) -> Result<PluginDefinition> {
         .entry(PluginEntry::Session, vec![facet])
 }
 
+fn connected_fixture(definition: PluginDefinition) -> (impl Future<Output = Result<()>>, Peer) {
+    let (child_io, host_io) = tokio::io::duplex(8192);
+    let (input, output) = tokio::io::split(child_io);
+    (
+        serve_over(definition, input, output),
+        Peer {
+            io: host_io,
+            next: 0,
+        },
+    )
+}
+
+fn singleton_method<A: Arguments, R: NativePayload>(
+    identity: &str,
+    member: &str,
+) -> Result<(Service<Singleton>, Method<A, R>)> {
+    let mut service = ServiceBuilder::singleton(identity)?;
+    let method = service.method::<A, R>(member)?;
+    Ok((service.finish()?, method))
+}
+
+fn provide_method<A: Arguments, R: NativePayload>(
+    setup: &mut Setup<'_>,
+    service: &Service<Singleton>,
+    method: &Method<A, R>,
+    body: impl Fn(Invocation, A) -> LocalFuture<Result<R>> + 'static,
+) -> Result<()> {
+    let mut implementation = service.implementation();
+    implementation.method(method, body)?;
+    setup.provide(service, implementation)
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -194,16 +227,13 @@ async fn encoded_nested_reentry_and_original_publication_barrier() -> Result<()>
     let nested = host.method::<(Data<String>,), Data<String>>("nested")?;
     let outer = host.method::<(Callback<(Data<String>,), Data<String>>,), Data<bool>>("outer")?;
     let host = host.finish()?;
-    let mut child = ServiceBuilder::singleton("fixture.child")?;
-    let run = child.method::<(), Presence<Data<Value>>>("run")?;
-    let child = child.finish()?;
+    let (child, run) = singleton_method::<(), Presence<Data<Value>>>("fixture.child", "run")?;
     let facet = FacetDefinition::new("fixture.child.facet", move |setup| {
         let source = setup.local_state(json!({"count": 0}))?;
         let requirement = setup.use_service(&host)?;
-        let mut implementation = child.implementation();
         let outer = outer.clone();
         let nested = nested.clone();
-        implementation.method(&run, move |context, ()| {
+        provide_method(setup, &child, &run, move |context, ()| {
             let source = source.clone();
             let requirement = requirement.clone();
             let outer = outer.clone();
@@ -225,17 +255,10 @@ async fn encoded_nested_reentry_and_original_publication_barrier() -> Result<()>
                     .await?;
                 Ok(Presence::Present(Data(Value::Null)))
             })
-        })?;
-        setup.provide(&child, implementation)
+        })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;
@@ -399,9 +422,8 @@ async fn encoded_nested_reentry_and_original_publication_barrier() -> Result<()>
 async fn encoded_nine_operations_and_once_only_cleanup_on_eof() -> Result<()> {
     let order = Rc::new(RefCell::new(Vec::new()));
     let captured = order.clone();
-    let mut singleton = ServiceBuilder::singleton("fixture.singleton")?;
-    let echo = singleton.method::<(Data<String>,), Data<String>>("echo")?;
-    let singleton = singleton.finish()?;
+    let (singleton, echo) =
+        singleton_method::<(Data<String>,), Data<String>>("fixture.singleton", "echo")?;
     let keyed = ServiceBuilder::keyed("fixture.keyed")?.finish()?;
     let facet = FacetDefinition::new("fixture.all", move |setup| {
         let mut implementation = singleton.implementation();
@@ -437,14 +459,8 @@ async fn encoded_nine_operations_and_once_only_cleanup_on_eof() -> Result<()> {
             })
         })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         assert!(matches!(

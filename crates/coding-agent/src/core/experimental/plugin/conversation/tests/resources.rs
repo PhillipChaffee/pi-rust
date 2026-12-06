@@ -28,14 +28,8 @@ async fn encoded_observation_grants_reentry_and_retirement_fences_its_callback()
             })
         })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("missing plan"))?;
         let owner = Owner::Facet { facet: plan.facet };
@@ -232,15 +226,12 @@ async fn encoded_snapshot_installation_precedes_updates_without_waiting_for_next
     let state = host.state::<Value>("state")?;
     let installed = host.method::<(), Data<bool>>("installed")?;
     let host = host.finish()?;
-    let mut child = ServiceBuilder::singleton("fixture.state-child")?;
-    let run = child.method::<(), Data<Vec<Value>>>("run")?;
-    let child = child.finish()?;
+    let (child, run) = singleton_method::<(), Data<Vec<Value>>>("fixture.state-child", "run")?;
     let facet = FacetDefinition::new("fixture.state-child.facet", move |setup| {
         let requirement = setup.use_service(&host)?;
-        let mut implementation = child.implementation();
         let state = state.clone();
         let installed = installed.clone();
-        implementation.method(&run, move |context, ()| {
+        provide_method(setup, &child, &run, move |context, ()| {
             let requirement = requirement.clone();
             let state = state.clone();
             let installed = installed.clone();
@@ -260,17 +251,10 @@ async fn encoded_snapshot_installation_precedes_updates_without_waiting_for_next
                 subscription.close().await?;
                 Ok(Data(vec![initial, update]))
             })
-        })?;
-        setup.provide(&child, implementation)
+        })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;
@@ -450,14 +434,8 @@ async fn encoded_runtime_resources_wait_for_acks_and_close_exact_instances() -> 
         })?;
         setup.provide(&child, implementation)
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;
@@ -632,17 +610,14 @@ fn buffered_subscription_definition() -> Result<PluginDefinition> {
     let state = host.state::<Value>("state")?;
     let hold = host.method::<(), Data<bool>>("hold")?;
     let host = host.finish()?;
-    let mut child = ServiceBuilder::singleton("fixture.buffer-child")?;
-    let run = child.method::<(), Data<bool>>("run")?;
-    let child = child.finish()?;
+    let (child, run) = singleton_method::<(), Data<bool>>("fixture.buffer-child", "run")?;
     definition(FacetDefinition::new(
         "fixture.buffer-child.facet",
         move |setup| {
             let requirement = setup.use_service(&host)?;
-            let mut implementation = child.implementation();
             let state = state.clone();
             let hold = hold.clone();
-            implementation.method(&run, move |context, ()| {
+            provide_method(setup, &child, &run, move |context, ()| {
                 let requirement = requirement.clone();
                 let state = state.clone();
                 let hold = hold.clone();
@@ -651,8 +626,7 @@ fn buffered_subscription_definition() -> Result<PluginDefinition> {
                     let _subscription = service.subscribe(&state).await?;
                     service.call(&hold, (), &context).await
                 })
-            })?;
-            setup.provide(&child, implementation)
+            })
         },
     ))
 }
@@ -685,14 +659,8 @@ async fn encoded_state_rejects_before_snapshot_duplicate_gap_and_buffer_overflow
     reason = "one encoded subscription fixture exercises each strict ingress boundary without bypassing transport"
 )]
 async fn state_boundary(boundary: StateBoundary) -> Result<()> {
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(buffered_subscription_definition()?, input, output);
+    let (child, mut peer) = connected_fixture(buffered_subscription_definition()?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;
@@ -835,9 +803,7 @@ async fn unacknowledged_resource(own: bool) -> Result<()> {
     let mut keyed = ServiceBuilder::keyed("fixture.pending-keyed")?;
     let invoke = keyed.method::<(), Data<bool>>("invoke")?;
     let keyed = keyed.finish()?;
-    let mut service = ServiceBuilder::singleton("fixture.pending-resources")?;
-    let run = service.method::<(), Data<bool>>("run")?;
-    let service = service.finish()?;
+    let (service, run) = singleton_method::<(), Data<bool>>("fixture.pending-resources", "run")?;
     let facet = FacetDefinition::new("fixture.pending-resources.facet", move |setup| {
         let spawner = setup.provide_many(&keyed)?;
         if !own {
@@ -887,14 +853,8 @@ async fn unacknowledged_resource(own: bool) -> Result<()> {
         })?;
         setup.provide(&service, implementation)
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;
@@ -950,14 +910,11 @@ async fn encoded_source_unavailable_orders_delivery_before_explicit_rebinding() 
     let mut host = ServiceBuilder::singleton("fixture.rebinding-state")?;
     let state = host.state::<Value>("state")?;
     let host = host.finish()?;
-    let mut child = ServiceBuilder::singleton("fixture.state-reader")?;
-    let run = child.method::<(), Data<Vec<Value>>>("run")?;
-    let child = child.finish()?;
+    let (child, run) = singleton_method::<(), Data<Vec<Value>>>("fixture.state-reader", "run")?;
     let facet = FacetDefinition::new("fixture.state-reader.facet", move |setup| {
         let requirement = setup.use_service(&host)?;
-        let mut implementation = child.implementation();
         let state = state.clone();
-        implementation.method(&run, move |context, ()| {
+        provide_method(setup, &child, &run, move |context, ()| {
             let requirement = requirement.clone();
             let state = state.clone();
             Box::pin(async move {
@@ -979,17 +936,10 @@ async fn encoded_source_unavailable_orders_delivery_before_explicit_rebinding() 
                 new.close().await?;
                 Ok(Data(vec![initial, update, replacement]))
             })
-        })?;
-        setup.provide(&child, implementation)
+        })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;
@@ -1156,9 +1106,7 @@ async fn encoded_keyed_method_writes_a_captured_facet_producer_without_rebinding
     let mut keyed = ServiceBuilder::keyed("fixture.shared-writer")?;
     let update = keyed.method::<(), Data<bool>>("update")?;
     let keyed = keyed.finish()?;
-    let mut child = ServiceBuilder::singleton("fixture.shared-parent")?;
-    let run = child.method::<(), Data<bool>>("run")?;
-    let child = child.finish()?;
+    let (child, run) = singleton_method::<(), Data<bool>>("fixture.shared-parent", "run")?;
     let facet = FacetDefinition::new("fixture.shared-parent.facet", move |setup| {
         let source = setup.local_state(json!({"count":0}))?;
         let spawner = setup.provide_many(&keyed)?;
@@ -1199,14 +1147,8 @@ async fn encoded_keyed_method_writes_a_captured_facet_producer_without_rebinding
         })?;
         setup.provide(&child, implementation)
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;

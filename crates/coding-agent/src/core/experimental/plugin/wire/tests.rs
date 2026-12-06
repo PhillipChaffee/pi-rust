@@ -70,6 +70,15 @@ fn compatibility() -> Compatibility {
         bridge: "one".into(),
     }
 }
+
+fn empty_call(target: Target) -> Operation {
+    Operation::Call {
+        target,
+        args: Payload::Tuple(Vec::new()),
+        offers: Vec::new(),
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the fixture enumerates every closed operation rather than sampling families"
@@ -83,29 +92,17 @@ fn operations() -> Vec<Operation> {
         Operation::Activate,
         Operation::Deactivate,
         Operation::Retire,
-        Operation::Call {
-            target: Target::Service {
-                slot: SlotId(1),
-                member: "call".into(),
-            },
-            args: Payload::Tuple(Vec::new()),
-            offers: Vec::new(),
-        },
-        Operation::Call {
-            target: Target::Instance {
-                instance: InstanceId(1),
-                member: "call".into(),
-            },
-            args: Payload::Tuple(Vec::new()),
-            offers: Vec::new(),
-        },
-        Operation::Call {
-            target: Target::Object {
-                object: ObjectId(1),
-            },
-            args: Payload::Tuple(Vec::new()),
-            offers: Vec::new(),
-        },
+        empty_call(Target::Service {
+            slot: SlotId(1),
+            member: "call".into(),
+        }),
+        empty_call(Target::Instance {
+            instance: InstanceId(1),
+            member: "call".into(),
+        }),
+        empty_call(Target::Object {
+            object: ObjectId(1),
+        }),
         Operation::Invoke {
             capability: capability(Issuer::Child),
             args: Payload::Tuple(vec![Payload::Data(json!(null))]),

@@ -25,14 +25,8 @@ async fn eof_attempts_unstarted_cleanup_after_a_stalled_cleanup_without_replay()
             })
         })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         peer.prepare().await?;
         Ok::<_, PluginError>(())
     };
@@ -81,9 +75,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWriter<W> {
 async fn encoded_reply_stalled_in_writer_fails_generation_and_cleans_once() -> Result<()> {
     let count = Rc::new(std::cell::Cell::new(0));
     let cleaned = count.clone();
-    let mut service = ServiceBuilder::singleton("fixture.stalled-writer")?;
-    let run = service.method::<(), Data<bool>>("run")?;
-    let service = service.finish()?;
+    let (service, run) = singleton_method::<(), Data<bool>>("fixture.stalled-writer", "run")?;
     let facet = FacetDefinition::new("fixture.stalled-writer.facet", move |setup| {
         let cleaned = cleaned.clone();
         setup.own(move || {
@@ -151,14 +143,8 @@ async fn encoded_reply_stalled_in_writer_fails_generation_and_cleans_once() -> R
 async fn encoded_empty_entry_disposes_without_inventing_a_facet_grant() -> Result<()> {
     let definition = PluginDefinition::new("fixture.native", "release-1", "bridge-1")?
         .entry(PluginEntry::Session, Vec::new())?;
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition, input, output);
+    let (child, mut peer) = connected_fixture(definition);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         assert!(peer.prepare().await?.is_empty());
         peer.next += 1;
         let request = Request {
@@ -192,14 +178,11 @@ async fn encoded_empty_entry_disposes_without_inventing_a_facet_grant() -> Resul
 async fn eof_after_host_acceptance_before_publication_ack_never_replays_effects() -> Result<()> {
     let calls = Rc::new(std::cell::Cell::new(0));
     let executions = calls.clone();
-    let mut service = ServiceBuilder::singleton("fixture.uncertain")?;
-    let run = service.method::<(), Data<bool>>("run")?;
-    let service = service.finish()?;
+    let (service, run) = singleton_method::<(), Data<bool>>("fixture.uncertain", "run")?;
     let facet = FacetDefinition::new("fixture.uncertain.facet", move |setup| {
         let source = setup.local_state(json!({"effect":0}))?;
-        let mut implementation = service.implementation();
         let executions = executions.clone();
-        implementation.method(&run, move |context, ()| {
+        provide_method(setup, &service, &run, move |context, ()| {
             executions.set(executions.get() + 1);
             let source = source.clone();
             Box::pin(async move {
@@ -210,17 +193,10 @@ async fn eof_after_host_acceptance_before_publication_ack_never_replays_effects(
                     .await?;
                 Ok(Data(true))
             })
-        })?;
-        setup.provide(&service, implementation)
+        })
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let plans = peer.prepare().await?;
         let plan = plans.first().ok_or_else(|| protocol("no plan"))?;
         let owner = peer.activate(plan).await?;

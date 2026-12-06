@@ -77,18 +77,12 @@ async fn refusal(bad: Bad) -> Result<()> {
         })?;
         setup.provide(&service, implementation)
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
     let definition = PluginDefinition::new("fixture.native", "release-1", "bridge-1")?.entry(
         PluginEntry::Session,
         vec![facet, FacetDefinition::new("fixture.other", |_| Ok(()))],
     )?;
-    let child = serve_over(definition, input, output);
+    let (child, mut peer) = connected_fixture(definition);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let Message::Hello { compatibility, .. } = peer.read().await? else {
             return Err(protocol("no hello"));
         };
@@ -276,14 +270,8 @@ async fn encoded_setup_failure_publishes_no_partial_plan_and_runs_tail_cleanup()
         }
         Err(invalid("deliberate setup failure"))
     });
-    let (child_io, host_io) = tokio::io::duplex(8192);
-    let (input, output) = tokio::io::split(child_io);
-    let child = serve_over(definition(facet)?, input, output);
+    let (child, mut peer) = connected_fixture(definition(facet)?);
     let peer = async move {
-        let mut peer = Peer {
-            io: host_io,
-            next: 0,
-        };
         let Message::Hello { compatibility, .. } = peer.read().await? else {
             return Err(protocol("no hello"));
         };
