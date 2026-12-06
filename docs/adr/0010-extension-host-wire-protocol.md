@@ -66,7 +66,7 @@ There is no v2 server, process pump, or runtime binding.
 dispatch and bounded child retirement.
 [#225](https://github.com/PhillipChaffee/pi-rust/issues/225) owns runtime binding,
 real-child parity tests, and activation.
-The separate inline setup-failure correction remains
+The inline setup-failure contract is recorded in
 [#226](https://github.com/PhillipChaffee/pi-rust/issues/226).
 
 ### Encoding and identities
