@@ -352,7 +352,7 @@ async fn print_mode_exercises_all_six_actions_setup_persistence_nested_continuat
 }
 
 #[tokio::test]
-async fn setup_and_teardown_failures_propagate_as_errors_and_never_publish_disposed_sessions() {
+async fn setup_failure_keeps_replacement_ready_while_factory_failure_closes_runtime() {
     let fixture = Fixture::new();
 
     let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
@@ -370,9 +370,16 @@ async fn setup_and_teardown_failures_propagate_as_errors_and_never_publish_dispo
     assert!(err.contains("setup exploded"), "{err}");
     assert!(matches!(
         handle.state_snapshot(),
-        RuntimeSessionState::Closed
+        RuntimeSessionState::Ready(_)
     ));
-    assert!(handle.current_session().await.is_err());
+    assert!(
+        !handle
+            .current_session()
+            .await
+            .expect("replacement remains current")
+            .is_disposed()
+    );
+    handle.dispose().await;
 
     let fail_next = Arc::new(AtomicBool::new(false));
     let fail_flag = Arc::clone(&fail_next);
@@ -961,8 +968,7 @@ async fn session_config_and_services_debug_and_default_shapes() {
 }
 
 #[tokio::test]
-async fn new_session_setup_failure_disposes_uninstalled_replacement_and_retains_disposed_old_session()
- {
+async fn new_session_setup_failure_keeps_installed_replacement_and_skips_success_callbacks() {
     let fixture = Fixture::new();
     let registry = registry_with_faux().await;
     let base_factory = runtime_factory(RuntimeFactoryOptions {
@@ -1019,7 +1025,7 @@ async fn new_session_setup_failure_disposes_uninstalled_replacement_and_retains_
         .new_session(NewSessionRequest {
             parent_session: None,
             setup: Some(Box::new(|_manager| {
-                Box::pin(async { Err("setup failed before install".to_owned()) })
+                Box::pin(async { Err("setup failed".to_owned()) })
             })),
             with_session: Some(Box::new(move |_| {
                 with_session_flag.store(true, Ordering::SeqCst);
@@ -1028,23 +1034,21 @@ async fn new_session_setup_failure_disposes_uninstalled_replacement_and_retains_
         })
         .await
         .expect_err("setup error must fail new_session");
-    assert!(
-        err.to_string().contains("setup failed before install"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("setup failed"), "{err}");
 
     let sessions = created_sessions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     assert_eq!(sessions.len(), 2);
-    let uninstalled_replacement = &sessions[1];
-    assert!(Arc::ptr_eq(runtime.session(), &initial_session));
-    assert!(!Arc::ptr_eq(runtime.session(), uninstalled_replacement));
+    let replacement = &sessions[1];
+    assert!(!Arc::ptr_eq(runtime.session(), &initial_session));
+    assert!(Arc::ptr_eq(runtime.session(), replacement));
     assert!(initial_session.is_disposed());
-    assert!(uninstalled_replacement.is_disposed());
+    assert!(!replacement.is_disposed());
     assert!(!rebind_called.load(Ordering::SeqCst));
     assert!(!with_session_called.load(Ordering::SeqCst));
+    runtime.dispose().await;
 }
 
 #[tokio::test]
