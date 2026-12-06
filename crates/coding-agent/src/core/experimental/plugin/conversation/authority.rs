@@ -1,5 +1,3 @@
-//! Correlation retains only expected outcomes and identity metadata, never application payloads.
-
 use super::{
     Capability, InstanceId, LeaseId, Operation, Outcome, SlotId, SourceId, SubscriptionId, Target,
 };

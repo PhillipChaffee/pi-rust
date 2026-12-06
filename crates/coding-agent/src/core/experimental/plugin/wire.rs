@@ -1,5 +1,3 @@
-//! Closed native-plugin v1 vocabulary. Identifiers are never public SDK data.
-
 use pi_protocol::{CborOptions, CborValue, DEFAULT_MAX_FRAME_LENGTH, decode_cbor, encode_cbor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -618,7 +616,7 @@ fn to_cbor(value: &Value) -> Result<CborValue> {
 mod tests;
 
 #[cfg(test)]
-pub(super) fn test_value(text: &str) -> Result<Vec<u8>> {
+pub(super) fn frame_unchecked_schema_json(text: &str) -> Result<Vec<u8>> {
     let value: Value = serde_json::from_str(text).map_err(codec)?;
     let payload = encode_cbor(&to_cbor(&value)?, &CborOptions::default()).map_err(codec)?;
     pi_protocol::encode_frame(&payload).map_err(codec)

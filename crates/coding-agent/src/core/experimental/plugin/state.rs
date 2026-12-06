@@ -1,5 +1,3 @@
-//! Producer mutation records intent, validates a shadow, then flushes the real tracker.
-
 use std::{cell::RefCell, fmt, marker::PhantomData, rc::Rc};
 
 use pi_chord::{

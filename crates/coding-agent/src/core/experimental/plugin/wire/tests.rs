@@ -1,5 +1,3 @@
-//! Every closed frame family passes through bounded CBOR and real framing.
-
 use super::*;
 use pi_protocol::{FrameDecoder, FrameDecoderOptions};
 use serde_json::json;

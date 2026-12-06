@@ -1,5 +1,3 @@
-//! Terminal transport and cooperative cleanup deadlines never replay work.
-
 use super::*;
 use std::{
     pin::Pin,

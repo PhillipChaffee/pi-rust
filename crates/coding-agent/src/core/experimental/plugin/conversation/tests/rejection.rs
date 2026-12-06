@@ -1,5 +1,3 @@
-//! Refusals are injected as bytes and cannot execute a child method.
-
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -108,9 +106,7 @@ async fn refusal(bad: Bad) -> Result<()> {
                 json["version"] = json!(2);
             }
             let text = serde_json::to_string(&json).map_err(super::super::super::codec)?;
-            // The strict schema encoder deliberately cannot encode a wrong version.
-            // Encode only this hostile fixture using the real CBOR substrate.
-            let value = wire::test_value(&text)?;
+            let value = wire::frame_unchecked_schema_json(&text)?;
             peer.io
                 .write_all(&value)
                 .await

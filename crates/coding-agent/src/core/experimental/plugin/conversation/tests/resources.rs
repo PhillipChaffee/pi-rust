@@ -1,5 +1,3 @@
-//! Runtime resources and initial state barriers use the encoded peer, not direct actor injection.
-
 use super::*;
 use crate::experimental::plugin::Delivery;
 

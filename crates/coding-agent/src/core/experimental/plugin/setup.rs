@@ -1,5 +1,3 @@
-//! Synchronous ordered recording retains closures independently of wire projections.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,

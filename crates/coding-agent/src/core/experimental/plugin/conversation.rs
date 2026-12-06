@@ -1,5 +1,3 @@
-//! One owner drives I/O and non-Send user futures without awaiting user code in dispatch.
-
 use futures_util::{FutureExt, StreamExt, future::Shared, stream::FuturesUnordered};
 use pi_protocol::{FrameDecoder, FrameDecoderOptions};
 use std::{

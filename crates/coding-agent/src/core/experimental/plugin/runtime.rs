@@ -1,5 +1,3 @@
-//! Opaque typed handles submit complete operations to the conversation owner.
-
 use std::{cell::Cell, fmt, future::Future, marker::PhantomData, pin::Pin, rc::Rc};
 
 use serde::{Serialize, de::DeserializeOwned};

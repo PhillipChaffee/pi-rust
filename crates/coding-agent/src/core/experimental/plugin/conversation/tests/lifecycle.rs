@@ -1,5 +1,3 @@
-//! Callback lifetime, sequence acceptance, cancellation, and exact local routing.
-
 use super::*;
 use crate::experimental::plugin::{LocalValue, State};
 

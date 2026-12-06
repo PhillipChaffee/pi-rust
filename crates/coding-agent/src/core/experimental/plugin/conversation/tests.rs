@@ -1,5 +1,3 @@
-//! Encoded peers exercise the same duplex path as stdio serving.
-
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -327,7 +325,6 @@ async fn encoded_nested_reentry_and_original_publication_barrier() -> Result<()>
                 value: json!(1)
             }]
         );
-        // A second callback proves reader progress while the original method is behind its barrier.
         let second = peer
             .request_with_parent(
                 owner,

@@ -1,5 +1,3 @@
-//! Typed contracts and the sealed data/capability payload algebra.
-
 use std::{any::Any, collections::BTreeMap, fmt, marker::PhantomData, rc::Rc};
 
 use serde::{Serialize, de::DeserializeOwned};
