@@ -259,10 +259,9 @@ pub(super) struct Recorded {
 
 impl Recorded {
     pub(super) fn fresh(&mut self) -> Result<u64> {
-        self.next = self.next.checked_add(1).ok_or(PluginError::Limit)?;
-        if self.next > (wire::LIMIT * 16) as u64 {
-            return Err(PluginError::Limit);
-        }
+        let next = self.next.checked_add(1).ok_or(PluginError::Limit)?;
+        ObjectId::try_from(next).map_err(|_| PluginError::Limit)?;
+        self.next = next;
         Ok(self.next)
     }
 

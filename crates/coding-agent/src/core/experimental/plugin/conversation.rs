@@ -37,7 +37,9 @@ const MAX_CLEANUP_ERRORS: usize = 16;
 const MAX_CLEANUP_DIAGNOSTIC: usize = 1024;
 
 mod authority;
+mod history;
 use authority::RequestMeta;
+use history::History;
 
 #[cfg(test)]
 mod tests;
@@ -79,11 +81,9 @@ enum LeaseState {
 #[derive(Clone)]
 struct Incoming {
     owner: Owner,
-    cancellation: CancellationId,
     result: Option<Layout>,
     operation: RequestMeta,
     cancelled: bool,
-    settled: bool,
 }
 #[derive(Clone)]
 struct PendingMeta {
@@ -104,6 +104,14 @@ struct Instance {
     lease: LeaseId,
     live: bool,
 }
+#[derive(Clone)]
+struct ReleasedLeases {
+    issuer: Issuer,
+    owner: Owner,
+    args: Layout,
+    result: Layout,
+    identities: History<2>,
+}
 #[derive(Clone, Default)]
 struct Authority {
     generation: Option<Generation>,
@@ -114,28 +122,84 @@ struct Authority {
     spawners: BTreeSet<(Owner, SlotId)>,
     pending: BTreeMap<Request, PendingMeta>,
     incoming: BTreeMap<Request, Incoming>,
+    host_calls: BTreeMap<Owner, History<2>>,
     leases: BTreeMap<(Issuer, LeaseId), Lease>,
+    released_leases: Vec<ReleasedLeases>,
     instances: BTreeMap<InstanceId, Instance>,
     observed_contracts: BTreeMap<InstanceId, wire::Contract>,
     sources: BTreeMap<SourceId, (Owner, u64, bool)>,
     next: u64,
     host_high_water: u64,
-    host_cancellations: BTreeSet<CancellationId>,
+    host_cancellations: History<1>,
     disposal: Option<(Request, bool)>,
     observations_seen: BTreeSet<SubscriptionId>,
     cancelling_terminals: BTreeSet<Request>,
-    settled_outgoing: BTreeSet<Request>,
+    child_requests: History<1>,
     pending_objects: BTreeSet<ObjectId>,
     resources: BTreeSet<ObjectId>,
     remote_sources: BTreeMap<SourceId, Option<InstanceId>>,
 }
 impl Authority {
     fn fresh(&mut self) -> Result<u64> {
-        self.next = self.next.checked_add(1).ok_or(PluginError::Limit)?;
-        if self.next > (wire::LIMIT * 16) as u64 {
-            return Err(PluginError::Limit);
-        }
+        let next = self.next.checked_add(1).ok_or(PluginError::Limit)?;
+        RequestId::try_from(next).map_err(|_| PluginError::Limit)?;
+        self.next = next;
         Ok(self.next)
+    }
+
+    fn known_request(&self, request: Request) -> bool {
+        match request.issuer {
+            Issuer::Host => self
+                .host_calls
+                .values()
+                .any(|calls| calls.contains_at(0, request.id.0)),
+            Issuer::Child => self.child_requests.contains([request.id.0]),
+        }
+    }
+
+    fn released(&self, owner: Owner, capability: &Capability) -> bool {
+        self.released_leases.iter().any(|leases| {
+            leases.issuer == capability.issuer
+                && leases.owner == owner
+                && leases
+                    .identities
+                    .contains([capability.callback.0, capability.lease.0])
+        })
+    }
+
+    fn reclaim_leases(&mut self) {
+        let released = self
+            .leases
+            .iter()
+            .filter_map(|(key, lease)| (lease.state == LeaseState::Released).then_some(*key))
+            .collect::<Vec<_>>();
+        for key in released {
+            if let Some(lease) = self.leases.remove(&key) {
+                let index = self
+                    .released_leases
+                    .iter()
+                    .position(|history| {
+                        history.issuer == lease.capability.issuer
+                            && history.owner == lease.owner
+                            && history.args == lease.args
+                            && history.result == lease.result
+                    })
+                    .unwrap_or_else(|| {
+                        self.released_leases.push(ReleasedLeases {
+                            issuer: lease.capability.issuer,
+                            owner: lease.owner,
+                            args: lease.args,
+                            result: lease.result,
+                            identities: History::default(),
+                        });
+                        self.released_leases.len() - 1
+                    });
+                let history = &mut self.released_leases[index];
+                history
+                    .identities
+                    .insert([lease.capability.callback.0, lease.capability.lease.0]);
+            }
+        }
     }
     fn live(&self, owner: Owner) -> Result<()> {
         if matches!(
@@ -222,7 +286,7 @@ impl Authority {
         for call in self
             .incoming
             .values_mut()
-            .filter(|call| call.owner == owner && !call.settled)
+            .filter(|call| call.owner == owner)
         {
             call.cancelled = true;
         }
@@ -453,7 +517,14 @@ impl Conversation {
         offers: &[Offer],
         issuer: Issuer,
     ) -> Result<()> {
-        if offers.len() > wire::LIMIT || authority.leases.len() + offers.len() > wire::LIMIT {
+        let active = authority
+            .leases
+            .values()
+            .filter(|lease| {
+                lease.state != LeaseState::Released && authority.live(lease.owner).is_ok()
+            })
+            .count();
+        if offers.len() > wire::LIMIT || active + offers.len() > wire::LIMIT {
             return Err(PluginError::Limit);
         }
         for offer in offers {
@@ -467,10 +538,23 @@ impl Conversation {
                     && (lease.owner != owner
                         || lease.args != offer.args
                         || lease.result != offer.result)
+            }) || authority.released_leases.iter().any(|leases| {
+                leases.issuer == issuer
+                    && leases
+                        .identities
+                        .contains_at(0, offer.capability.callback.0)
+                    && (leases.owner != owner
+                        || leases.args != offer.args
+                        || leases.result != offer.result)
             }) {
                 return Err(protocol("callback identity changed owner or signature"));
             }
-            if authority.leases.contains_key(&key) {
+            if authority.leases.contains_key(&key)
+                || authority.released_leases.iter().any(|leases| {
+                    leases.issuer == issuer
+                        && leases.identities.contains_at(1, offer.capability.lease.0)
+                })
+            {
                 return Err(protocol("duplicate callback lease"));
             }
             authority.leases.insert(
@@ -645,7 +729,7 @@ impl Conversation {
         if candidate.incoming.len() >= wire::LIMIT {
             return Err(PluginError::Limit);
         }
-        if !candidate.host_cancellations.insert(cancellation) {
+        if !candidate.host_cancellations.insert([cancellation.0]) {
             return Err(protocol("reused host cancellation identity"));
         }
         let life = candidate
@@ -739,16 +823,17 @@ impl Conversation {
                 result = Some(lease.result);
             }
             Operation::Release { capability } => {
-                let lease = candidate
-                    .leases
-                    .get_mut(&(capability.issuer, capability.lease))
-                    .filter(|lease| {
-                        lease.owner == owner
-                            && lease.capability == *capability
-                            && capability.issuer == Issuer::Child
-                    })
-                    .ok_or_else(|| protocol("foreign callback release"))?;
-                lease.state = LeaseState::Released;
+                if capability.issuer != Issuer::Child {
+                    return Err(protocol("foreign callback release"));
+                }
+                if !candidate.released(owner, capability) {
+                    let lease = candidate
+                        .leases
+                        .get_mut(&(capability.issuer, capability.lease))
+                        .filter(|lease| lease.owner == owner && lease.capability == *capability)
+                        .ok_or_else(|| protocol("foreign callback release"))?;
+                    lease.state = LeaseState::Released;
+                }
             }
             Operation::DisposeResource { object } => {
                 if !candidate.resources.contains(object)
@@ -828,15 +913,18 @@ impl Conversation {
             _ => return Err(protocol("operation has wrong native direction or target")),
         }
         candidate.host_high_water = request.id.0;
+        candidate
+            .host_calls
+            .entry(owner)
+            .or_default()
+            .insert([request.id.0, cancellation.0]);
         candidate.incoming.insert(
             request,
             Incoming {
                 owner,
-                cancellation,
                 result,
                 operation: RequestMeta::from(operation),
                 cancelled: false,
-                settled: false,
             },
         );
         Ok(())
@@ -915,9 +1003,7 @@ impl Conversation {
     ) -> Result<()> {
         self.authority.generation(generation)?;
         if let Some(parent) = parent
-            && !self.authority.pending.contains_key(&parent)
-            && !self.authority.incoming.contains_key(&parent)
-            && !self.authority.settled_outgoing.contains(&parent)
+            && !self.authority.known_request(parent)
         {
             return Err(protocol("unknown causal parent"));
         }
@@ -933,21 +1019,16 @@ impl Conversation {
                 },
             )?;
             self.authority.host_high_water = request.id.0;
-            self.authority.host_cancellations.insert(cancellation);
-            self.authority.incoming.insert(
-                request,
-                Incoming {
-                    owner,
-                    cancellation,
-                    result: None,
-                    operation: RequestMeta::from(&operation),
-                    cancelled: false,
-                    settled: true,
-                },
-            );
+            self.authority.host_cancellations.insert([cancellation.0]);
+            self.authority
+                .host_calls
+                .entry(owner)
+                .or_default()
+                .insert([request.id.0, cancellation.0]);
             return Ok(());
         }
         self.authority = candidate;
+        self.authority.reclaim_leases();
         self.reap_callbacks();
         let runtime = self.runtime(owner);
         let token = if matches!(operation, Operation::Deactivate | Operation::Retire) {
@@ -1284,9 +1365,6 @@ impl Conversation {
             }
             return Err(protocol("unknown user completion"));
         };
-        if incoming.settled {
-            return Err(protocol("duplicate user completion"));
-        }
         let mut candidate = self.authority.clone();
         let mut bodies = Vec::new();
         let mut outcome = if incoming.cancelled {
@@ -1335,11 +1413,7 @@ impl Conversation {
             }
             _ => {}
         }
-        candidate
-            .incoming
-            .get_mut(&request)
-            .ok_or_else(|| protocol("missing completion record"))?
-            .settled = true;
+        candidate.incoming.remove(&request);
         self.reply(request, outcome)?;
         self.authority = candidate;
         self.callbacks.extend(bodies);
@@ -1614,6 +1688,13 @@ impl Conversation {
             Action::Wire(operation) => {
                 match &operation {
                     Operation::Release { capability } => {
+                        if capability.issuer != Issuer::Host {
+                            return Err(protocol("unknown imported lease"));
+                        }
+                        if candidate.released(command.owner, capability) {
+                            let _ = command.reply.send(Ok(Answer::Wire(Outcome::Released)));
+                            return Ok(());
+                        }
                         let lease = candidate
                             .leases
                             .get_mut(&(capability.issuer, capability.lease))
@@ -1891,6 +1972,7 @@ impl Conversation {
                 cancel_sent: false,
             },
         );
+        candidate.child_requests.insert([request.id.0]);
         self.authority = candidate;
         self.callbacks.extend(bodies);
         self.waiting.insert(
@@ -2226,7 +2308,7 @@ impl Conversation {
             self.replicas.remove(subscription);
         }
         candidate.pending.remove(&request);
-        candidate.settled_outgoing.insert(request);
+        candidate.reclaim_leases();
         if pending.cancel_sent && !pending.cancel_acknowledged {
             if candidate.cancelling_terminals.len() >= wire::LIMIT {
                 return Err(PluginError::Limit);
@@ -2442,14 +2524,17 @@ impl Conversation {
         cancellation: CancellationId,
     ) -> Result<()> {
         self.authority.generation(generation)?;
-        let incoming = self
-            .authority
-            .incoming
-            .get_mut(&request)
-            .filter(|call| call.owner == owner && call.cancellation == cancellation)
-            .ok_or_else(|| protocol("unknown or foreign cancellation"))?;
-        let settled = incoming.settled;
-        if !settled {
+        if request.issuer != Issuer::Host
+            || !self
+                .authority
+                .host_calls
+                .get(&owner)
+                .is_some_and(|calls| calls.contains([request.id.0, cancellation.0]))
+        {
+            return Err(protocol("unknown or foreign cancellation"));
+        }
+        let settled = !self.authority.incoming.contains_key(&request);
+        if let Some(incoming) = self.authority.incoming.get_mut(&request) {
             incoming.cancelled = true;
             if let Some(token) = self.tokens.get(&request) {
                 token.cancel();
