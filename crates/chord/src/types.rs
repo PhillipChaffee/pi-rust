@@ -8,6 +8,7 @@
 //! `JsonRepresentation`) restate here as trait bounds over owned wire-safe
 //! data.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -761,14 +762,32 @@ impl fmt::Debug for RemoteServiceSourceOpenOptions {
 /// provisions through the environment.
 ///
 /// The setup is synchronous by construction — the closure receives
-/// `&mut FacetEnvironment` and returns nothing, which restates upstream's
+/// `&mut FacetEnvironment` and returns a result, which restates upstream's
 /// "setup must be synchronous" contract.
 pub struct FacetDef {
     /// The facet ID, unique within one generation.
     pub id: String,
-    /// The setup body, shared so loaders can hand the same facet out
-    /// repeatedly.
-    pub setup: Rc<dyn Fn(&mut crate::facets::host::FacetEnvironment)>,
+    /// The synchronous preparation body. Ordinary setups can be reused;
+    /// checked plans own one generation and reject a second replay.
+    pub setup: FacetSetup,
+}
+
+/// Synchronous preparation; asynchronous work belongs to activation or the loader.
+#[derive(Clone)]
+pub struct FacetSetup(pub(crate) Rc<FacetSetupKind>);
+
+impl fmt::Debug for FacetSetup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FacetSetup").finish_non_exhaustive()
+    }
+}
+
+type FacetSetupCallback =
+    dyn Fn(&mut crate::facets::host::FacetEnvironment) -> Result<(), crate::errors::ChordError>;
+
+pub(crate) enum FacetSetupKind {
+    Callback(Box<FacetSetupCallback>),
+    Planned(RefCell<Option<crate::facets::preparation::CheckedPlan>>),
 }
 
 impl fmt::Debug for FacetDef {

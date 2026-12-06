@@ -187,6 +187,7 @@ impl RemoteServiceProvider {
         let implementation = Rc::new(implementation);
         let shape = implementation.member_shape();
         assert_singleton_shape(&registration.borrow(), &shape)?;
+        snapshot_members(&implementation)?;
         let instance = create_instance(&registration, implementation, None);
         {
             let mut registration = registration.borrow_mut();
@@ -238,6 +239,7 @@ impl RemoteServiceProvider {
         self.assert_allowed(&service.id)?;
         let registration = self.registration(&service.id, ServiceMode::Singleton)?;
         validate_remote_implementation(&registration.borrow().service_id, implementation)?;
+        snapshot_members(implementation)?;
         assert_singleton_shape(&registration.borrow(), &implementation.member_shape())
     }
 
@@ -260,6 +262,10 @@ impl RemoteServiceProvider {
         let implementation = Rc::new(implementation);
         let shape = implementation.member_shape();
         assert_singleton_shape(&registration.borrow(), &shape)?;
+        let replacement_snapshot = crate::types::ServiceInstanceSnapshot {
+            instance: None,
+            members: snapshot_members(&implementation)?,
+        };
         let replacement = create_instance(&registration, implementation, None);
         {
             let mut registration = registration.borrow_mut();
@@ -269,13 +275,13 @@ impl RemoteServiceProvider {
                     remove();
                 }
             }
-            registration.singleton = Some(replacement.clone());
+            registration.singleton = Some(replacement);
             registration.singleton_shape = Some(shape);
         }
         emit(
             &registration,
             &ServiceProviderUpdate::Replaced {
-                snapshot: snapshot_instance(&replacement),
+                snapshot: replacement_snapshot,
             },
             None,
         )
@@ -347,6 +353,8 @@ impl RemoteServiceProvider {
                 ),
             ));
         }
+        validate_remote_implementation(&service.id, &implementation)?;
+        let member_snapshot = snapshot_members(&implementation)?;
         let generation = registration
             .borrow()
             .generations
@@ -362,8 +370,11 @@ impl RemoteServiceProvider {
             key: key.to_string(),
             generation,
         };
-        validate_remote_implementation(&service.id, &implementation)?;
         let implementation = Rc::new(implementation);
+        let instance_snapshot = crate::types::ServiceInstanceSnapshot {
+            instance: Some(address.clone()),
+            members: member_snapshot,
+        };
         let instance = create_instance(&registration, implementation, Some(address));
         registration
             .borrow_mut()
@@ -372,7 +383,7 @@ impl RemoteServiceProvider {
         emit(
             &registration,
             &ServiceProviderUpdate::Spawned {
-                instance: snapshot_instance(&instance),
+                instance: instance_snapshot,
             },
             None,
         )?;
@@ -456,6 +467,7 @@ impl RemoteServiceProvider {
             ));
         }
         publish_pending(&registration)?;
+        let snapshot = snapshot(&registration.borrow())?;
         let subscriber = Rc::new(Subscriber {
             listener,
             buffer: RefCell::new(Vec::new()),
@@ -467,7 +479,6 @@ impl RemoteServiceProvider {
             .borrow_mut()
             .subscribers
             .push(subscriber.clone());
-        let snapshot = snapshot(&registration.borrow());
         let activate_subscriber = subscriber.clone();
         let activate: Box<dyn Fn() -> Result<(), ChordError>> = Box::new(move || {
             if activate_subscriber.closed.get() || activate_subscriber.active.get() {
@@ -780,12 +791,15 @@ fn publish_pending(registration: &Rc<RefCell<Registration>>) -> Result<(), Chord
 
 /// Builds the snapshot a subscription starts from, keyed instances sorted
 /// by key.
-fn snapshot(registration: &Registration) -> crate::types::ServiceSubscriptionSnapshot {
+fn snapshot(
+    registration: &Registration,
+) -> Result<crate::types::ServiceSubscriptionSnapshot, ChordError> {
     let instances = match registration.mode {
         ServiceMode::Singleton => registration
             .singleton
             .as_ref()
-            .map(|singleton| vec![snapshot_instance(singleton)])
+            .map(|singleton| snapshot_instance(singleton).map(|snapshot| vec![snapshot]))
+            .transpose()?
             .unwrap_or_default(),
         ServiceMode::Keyed => {
             let mut instances: Vec<Rc<ProviderInstance>> = registration
@@ -803,37 +817,52 @@ fn snapshot(registration: &Registration) -> crate::types::ServiceSubscriptionSna
             instances
                 .iter()
                 .map(|instance| snapshot_instance(instance))
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?
         }
     };
-    crate::types::ServiceSubscriptionSnapshot {
+    Ok(crate::types::ServiceSubscriptionSnapshot {
         service_id: registration.service_id.clone(),
         mode: registration.mode,
         instances,
-    }
+    })
 }
 
 /// Builds one instance's member snapshot, upstream's `snapshotInstance`.
-fn snapshot_instance(instance: &ProviderInstance) -> crate::types::ServiceInstanceSnapshot {
-    let members = instance
-        .implementation
-        .members()
-        .map(|(name, member)| match member {
-            ServiceMember::Method(_) => {
-                crate::types::ServiceMemberSnapshot::Method { name: name.clone() }
-            }
-            ServiceMember::State(state) => crate::types::ServiceMemberSnapshot::State {
-                name: name.clone(),
-                sequence: state.sequence(),
-                ops: vec![Op::Replace(state.value())],
-            },
-            ServiceMember::Value(_) => unreachable!(),
-        })
-        .collect();
-    crate::types::ServiceInstanceSnapshot {
+fn snapshot_instance(
+    instance: &ProviderInstance,
+) -> Result<crate::types::ServiceInstanceSnapshot, ChordError> {
+    Ok(crate::types::ServiceInstanceSnapshot {
         instance: instance.address.clone(),
-        members,
-    }
+        members: snapshot_members(&instance.implementation)?,
+    })
+}
+
+fn snapshot_members(
+    implementation: &ServiceImplementation,
+) -> Result<Vec<crate::types::ServiceMemberSnapshot>, ChordError> {
+    implementation
+        .members()
+        .map(|(name, member)| {
+            Ok(match member {
+                ServiceMember::Method(_) => {
+                    crate::types::ServiceMemberSnapshot::Method { name: name.clone() }
+                }
+                ServiceMember::State(state) => {
+                    let snapshot = state.snapshot()?;
+                    crate::types::ServiceMemberSnapshot::State {
+                        name: name.clone(),
+                        sequence: snapshot.sequence,
+                        ops: snapshot.ops,
+                    }
+                }
+                ServiceMember::Value(_) | ServiceMember::DomainValue(_, _) => {
+                    return Err(ChordError::Message(
+                        "Local value is not remotely exposable".into(),
+                    ));
+                }
+            })
+        })
+        .collect()
 }
 
 /// Fans one update out to a registration's subscribers: buffering inactive
@@ -911,14 +940,7 @@ fn create_instance(
     let members: Vec<(String, ServiceMember)> = instance
         .implementation
         .members()
-        .map(|(name, member)| {
-            let member = match member {
-                ServiceMember::Method(method) => ServiceMember::Method(method.clone()),
-                ServiceMember::State(state) => ServiceMember::State(state.clone()),
-                ServiceMember::Value(value) => ServiceMember::Value(value.clone()),
-            };
-            (name.clone(), member)
-        })
+        .map(|(name, member)| (name.clone(), member.clone()))
         .collect();
     for (name, member) in members {
         let ServiceMember::State(state) = member else {

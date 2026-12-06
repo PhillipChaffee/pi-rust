@@ -9,6 +9,7 @@
 //! a `WeakMap` so the provider can discover them on a member object; the
 //! handle type itself carries those roles here, so the registry disappears.
 
+use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
@@ -16,6 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 use crate::context::{Context, background_context};
 use crate::delta::{Op, Tracker, apply_immutable, is_base};
 use crate::errors::ChordError;
+use crate::facets::preparation::FacetScope;
 use crate::handle::{ErrorReporter, no_error_reporter};
 use crate::types::{JsonValue, ReplicatedStateDelivery, ReplicatedStateDeliveryKind, Unsubscribe};
 
@@ -352,22 +354,12 @@ impl ReplicatedStateReplica {
     /// replica before the error surfaces.
     pub fn update(&self, sequence: u64, ops: &[Op], context: &Context) -> Result<(), ChordError> {
         let mut inner = lock_state(&self.0, "replica lock");
-        let (Some(applied_sequence), Some(applied_value)) = (inner.sequence, inner.value.clone())
-        else {
-            return Err(ChordError::Message(
-                "Replicated state received an update before hydration".to_string(),
-            ));
-        };
-        if sequence != applied_sequence + 1 {
-            inner.value = None;
-            inner.sequence = None;
-            return Err(ChordError::Message(
-                "Replicated state update sequence has a gap".to_string(),
-            ));
-        }
-        let value = apply_immutable(Some(applied_value), ops)?;
-        inner.sequence = Some(sequence);
-        inner.value = Some(value);
+        let ReplicaInner {
+            value,
+            sequence: applied_sequence,
+            ..
+        } = &mut *inner;
+        apply_revision(value, applied_sequence, sequence, ops)?;
         let delivery = ReplicatedStateDelivery {
             kind: ReplicatedStateDeliveryKind::Update,
             sequence,
@@ -384,6 +376,317 @@ impl ReplicatedStateReplica {
         inner.value = None;
         inner.sequence = None;
     }
+}
+
+/// A complete producer snapshot. Subscription bases keep the producer sequence.
+#[derive(Clone, Debug)]
+pub struct StateSnapshot {
+    /// Producer-owned revision, including a nonzero initial revision.
+    pub sequence: u64,
+    /// Complete base operation batch.
+    pub ops: Vec<Op>,
+}
+
+/// One original producer publication, forwarded without renumbering or rewriting.
+#[derive(Clone, Debug)]
+pub struct StatePublication {
+    /// Producer-owned next revision.
+    pub sequence: u64,
+    /// Original incremental batch.
+    pub ops: Vec<Op>,
+}
+
+struct IncomingInner {
+    scope: FacetScope,
+    owner: Option<Rc<()>>,
+    retired: bool,
+    delivering: bool,
+    value: Option<JsonValue>,
+    sequence: Option<u64>,
+    snapshot_ops: Vec<Op>,
+    listeners: ListenerList<ValueListener>,
+    sources: ListenerList<SourceListener>,
+    reporter: ErrorReporter,
+}
+
+/// A sealed provider source: either a local writer or incoming read-only state.
+#[derive(Clone)]
+pub struct PublishedState(PublicationSource);
+
+#[derive(Clone)]
+enum PublicationSource {
+    Local(MutableReplicatedState),
+    Incoming(Rc<RefCell<IncomingInner>>),
+}
+
+impl std::fmt::Debug for PublishedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishedState")
+            .field("value", &self.value())
+            .finish()
+    }
+}
+
+impl From<MutableReplicatedState> for PublishedState {
+    fn from(state: MutableReplicatedState) -> Self {
+        Self(PublicationSource::Local(state))
+    }
+}
+
+/// The bridge's sole ingress capability. Consumers receive only `source()`.
+pub struct IncomingState(Rc<RefCell<IncomingInner>>);
+
+impl std::fmt::Debug for IncomingState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncomingState")
+            .field("source", &self.source())
+            .finish()
+    }
+}
+
+impl IncomingState {
+    pub(crate) fn new(
+        scope: FacetScope,
+        initial: StateSnapshot,
+        reporter: ErrorReporter,
+    ) -> Result<Self, ChordError> {
+        if !is_base(&initial.ops) {
+            return Err(ChordError::Message(
+                "Incoming state snapshot is not a base operation batch".into(),
+            ));
+        }
+        let value = apply_immutable(None, &initial.ops)?;
+        Ok(Self(Rc::new(RefCell::new(IncomingInner {
+            scope,
+            owner: None,
+            retired: false,
+            delivering: false,
+            value: Some(value),
+            sequence: Some(initial.sequence),
+            snapshot_ops: initial.ops,
+            listeners: ListenerList::new(),
+            sources: ListenerList::new(),
+            reporter,
+        }))))
+    }
+
+    /// Retains this exact producer source, never a replacement's member slot.
+    #[must_use]
+    pub fn source(&self) -> PublishedState {
+        PublishedState(PublicationSource::Incoming(self.0.clone()))
+    }
+
+    /// Applies the next batch before forwarding it to provider and value listeners.
+    /// Delivery failures do not undo an accepted producer revision.
+    ///
+    /// # Errors
+    /// Rejects retirement, gaps, malformed operations, or reentrant publication.
+    pub fn accept(&self, batch: &StatePublication, context: &Context) -> Result<(), ChordError> {
+        let source = &self.0;
+        let (value, sources, listeners, reporter) = {
+            let mut inner = source.borrow_mut();
+            inner.scope.assert_live()?;
+            if inner.retired || inner.delivering {
+                return Err(ChordError::Message(
+                    "Incoming state is retired or delivering a publication".into(),
+                ));
+            }
+            let IncomingInner {
+                value, sequence, ..
+            } = &mut *inner;
+            let value = apply_revision(value, sequence, batch.sequence, &batch.ops)?;
+            inner.snapshot_ops = vec![Op::Replace(value.clone())];
+            inner.delivering = true;
+            (
+                value,
+                inner
+                    .sources
+                    .entries
+                    .iter()
+                    .map(|(_, listener)| listener.clone())
+                    .collect::<Vec<_>>(),
+                inner
+                    .listeners
+                    .entries
+                    .iter()
+                    .map(|(_, listener)| listener.clone())
+                    .collect::<Vec<_>>(),
+                inner.reporter.clone(),
+            )
+        };
+        let result = (|| {
+            for listener in sources {
+                if source.borrow().retired || source.borrow().scope.assert_live().is_err() {
+                    break;
+                }
+                listener(&batch.ops, batch.sequence, context)?;
+            }
+            let delivery = ReplicatedStateDelivery {
+                kind: ReplicatedStateDeliveryKind::Update,
+                sequence: batch.sequence,
+            };
+            for listener in listeners {
+                if source.borrow().retired || source.borrow().scope.assert_live().is_err() {
+                    break;
+                }
+                if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    listener(&value, context, &delivery);
+                })) {
+                    reporter(&ChordError::Message(panic_message(&*panic)));
+                }
+            }
+            Ok(())
+        })();
+        source.borrow_mut().delivering = false;
+        result
+    }
+}
+
+impl PublishedState {
+    /// Last accepted value; retirement preserves retained source reads.
+    #[must_use]
+    pub fn value(&self) -> Option<JsonValue> {
+        match &self.0 {
+            PublicationSource::Local(state) => Some(state.value()),
+            PublicationSource::Incoming(state) => state.borrow().value.clone(),
+        }
+    }
+
+    /// Subscribes without granting producer mutation authority.
+    ///
+    /// # Errors
+    /// Propagates a local pending-publication failure or an unavailable source.
+    pub fn subscribe(&self, listener: ValueListener) -> Result<Unsubscribe, ChordError> {
+        match &self.0 {
+            PublicationSource::Local(state) => state.subscribe(listener),
+            PublicationSource::Incoming(state) => {
+                let snapshot = self.snapshot()?;
+                let value = self
+                    .value()
+                    .ok_or_else(|| ChordError::Message("Incoming state is unavailable".into()))?;
+                let id = state.borrow_mut().listeners.add(listener.clone());
+                listener(
+                    &value,
+                    &service_delivery_context(),
+                    &ReplicatedStateDelivery {
+                        kind: ReplicatedStateDeliveryKind::Hydrate,
+                        sequence: snapshot.sequence,
+                    },
+                );
+                let state = state.clone();
+                Ok(Box::new(move || state.borrow_mut().listeners.remove(id)))
+            }
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<StateSnapshot, ChordError> {
+        match &self.0 {
+            PublicationSource::Local(state) => Ok(StateSnapshot {
+                sequence: state.sequence(),
+                ops: vec![Op::Replace(state.value())],
+            }),
+            PublicationSource::Incoming(state) => {
+                let inner = state.borrow();
+                inner.scope.assert_live()?;
+                if inner.retired {
+                    return Err(ChordError::Message("Incoming state is retired".into()));
+                }
+                let (Some(sequence), Some(_)) = (inner.sequence, inner.value.as_ref()) else {
+                    return Err(ChordError::Message("Incoming state is unavailable".into()));
+                };
+                Ok(StateSnapshot {
+                    sequence,
+                    ops: inner.snapshot_ops.clone(),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn publish(&self, context: &Context) -> Result<(), ChordError> {
+        match &self.0 {
+            PublicationSource::Local(state) => state.publish(context),
+            PublicationSource::Incoming(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn source_subscribe(&self, listener: SourceListener) -> Unsubscribe {
+        match &self.0 {
+            PublicationSource::Local(state) => state.source_subscribe(listener),
+            PublicationSource::Incoming(state) => {
+                let id = state.borrow_mut().sources.add(listener);
+                let state = state.clone();
+                Box::new(move || state.borrow_mut().sources.remove(id))
+            }
+        }
+    }
+
+    pub(crate) fn check_scope(&self, scope: &FacetScope) -> Result<(), ChordError> {
+        if let PublicationSource::Incoming(state) = &self.0 {
+            let inner = state.borrow();
+            inner.scope.assert_live()?;
+            if inner.retired || !inner.scope.same(scope) {
+                return Err(ChordError::Message(
+                    "Incoming state belongs to a different or retired facet scope".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn claim(&self, scope: &FacetScope, owner: &Rc<()>) -> Result<(), ChordError> {
+        self.check_owner(scope, owner)?;
+        if let PublicationSource::Incoming(state) = &self.0 {
+            let mut inner = state.borrow_mut();
+            inner.owner = Some(owner.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_owner(&self, scope: &FacetScope, owner: &Rc<()>) -> Result<(), ChordError> {
+        self.check_scope(scope)?;
+        if let PublicationSource::Incoming(state) = &self.0
+            && state
+                .borrow()
+                .owner
+                .as_ref()
+                .is_some_and(|existing| !Rc::ptr_eq(existing, owner))
+        {
+            return Err(ChordError::Message(
+                "Incoming state already belongs to an independently retiring owner".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire(&self) {
+        if let PublicationSource::Incoming(state) = &self.0 {
+            state.borrow_mut().retired = true;
+        }
+    }
+}
+
+fn apply_revision(
+    value: &mut Option<JsonValue>,
+    sequence: &mut Option<u64>,
+    next: u64,
+    ops: &[Op],
+) -> Result<JsonValue, ChordError> {
+    let (Some(applied_sequence), Some(applied_value)) = (*sequence, value.clone()) else {
+        return Err(ChordError::Message(
+            "Replicated state received an update before hydration".into(),
+        ));
+    };
+    if applied_sequence.checked_add(1) != Some(next) {
+        *value = None;
+        *sequence = None;
+        return Err(ChordError::Message(
+            "Replicated state update sequence has a gap".into(),
+        ));
+    }
+    let applied = apply_immutable(Some(applied_value), ops)?;
+    *value = Some(applied.clone());
+    *sequence = Some(next);
+    Ok(applied)
 }
 
 fn deliver_all(inner: &ReplicaInner, context: &Context, delivery: &ReplicatedStateDelivery) {

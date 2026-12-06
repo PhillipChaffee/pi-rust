@@ -13,7 +13,7 @@
 //! `await replacementStarted` window. The compile-time-only contract case (JSON
 //! checks never throw at runtime) restates as a behavior check on the
 //! member registry, and "asynchronous setup" is unrepresentable — the
-//! setup closure returns nothing, so the case pins the sync-by-type
+//! setup closure returns a result, not a future, so the case pins the sync-by-type
 //! contract in this comment instead of a runtime throw.
 
 #![allow(
@@ -150,7 +150,10 @@ fn deactivate_hook(
 fn facet(id: &str, setup: impl Fn(&mut FacetEnvironment) + 'static) -> FacetDef {
     FacetDef {
         id: id.to_string(),
-        setup: Rc::new(setup),
+        setup: pi_chord::types::FacetSetup::new(move |env| {
+            setup(env);
+            Ok(())
+        }),
     }
 }
 
@@ -2759,6 +2762,7 @@ fn facet_hosts_gate_phase_and_release_external_sources() {
             service_sources: Vec::new(),
             on_error: pi_chord::handle::no_error_reporter(),
         })
+        .await
         .unwrap_or_else(|e| panic!("kernel: {e}"));
         assert!(format!("{kernel:?}").contains("FacetKernel"));
         let error = kernel

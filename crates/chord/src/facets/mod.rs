@@ -3,6 +3,7 @@
 //! from upstream `src/facets/`.
 
 pub mod host;
+pub mod preparation;
 
 pub use host::{
     FacetEnvironment, FacetKernel, FacetKernelOptions, GenerationPhase, KeyedSource,

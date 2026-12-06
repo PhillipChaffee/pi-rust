@@ -20,8 +20,9 @@ use std::rc::Rc;
 
 use crate::context::Context;
 use crate::errors::ChordError;
+use crate::facets::preparation::{ExecutionDomain, FacetScope};
 use crate::future::{LocalBoxFuture, boxed};
-use crate::services::state::MutableReplicatedState;
+use crate::services::state::PublishedState;
 use crate::types::{JsonValue, ServiceMemberKind, Unsubscribe};
 
 /// The gate every handle access passes before touching a service target.
@@ -84,10 +85,12 @@ pub enum ServiceMember {
     /// An invocable method.
     Method(RemoteMethod),
     /// Replicated state the provider publishes and consumers subscribe to.
-    State(MutableReplicatedState),
+    State(PublishedState),
     /// Arbitrary owned data, process-local only: remote implementations
     /// reject it because no wire form carries it.
     Value(Rc<dyn Any>),
+    /// An actual local object usable only by a matching execution-domain grant.
+    DomainValue(ExecutionDomain, Rc<dyn Any>),
 }
 
 impl std::fmt::Debug for ServiceMember {
@@ -96,6 +99,7 @@ impl std::fmt::Debug for ServiceMember {
             Self::Method(_) => f.write_str("Method(_)"),
             Self::State(state) => write!(f, "State({state:?})"),
             Self::Value(_) => f.write_str("Value(_)"),
+            Self::DomainValue(_, _) => f.write_str("DomainValue(_)"),
         }
     }
 }
@@ -108,6 +112,7 @@ impl std::fmt::Debug for ServiceMember {
 #[derive(Clone, Debug, Default)]
 pub struct ServiceImplementation {
     members: std::collections::BTreeMap<String, ServiceMember>,
+    duplicate_member: bool,
 }
 
 impl ServiceImplementation {
@@ -119,23 +124,117 @@ impl ServiceImplementation {
 
     /// Adds a method member, replacing any previous one under `name`.
     pub fn method(&mut self, name: impl Into<String>, method: RemoteMethod) -> &mut Self {
-        self.members
-            .insert(name.into(), ServiceMember::Method(method));
+        self.insert(name.into(), ServiceMember::Method(method));
         self
     }
 
     /// Adds a replicated-state member.
-    pub fn state(&mut self, name: impl Into<String>, state: MutableReplicatedState) -> &mut Self {
-        self.members
-            .insert(name.into(), ServiceMember::State(state));
+    pub fn state(
+        &mut self,
+        name: impl Into<String>,
+        state: impl Into<PublishedState>,
+    ) -> &mut Self {
+        self.insert(name.into(), ServiceMember::State(state.into()));
         self
     }
 
     /// Adds an owned data member; only process-local implementations accept
     /// these, and remote validation rejects them as not exposable.
     pub fn value(&mut self, name: impl Into<String>, data: Rc<dyn Any>) -> &mut Self {
-        self.members.insert(name.into(), ServiceMember::Value(data));
+        self.insert(name.into(), ServiceMember::Value(data));
         self
+    }
+
+    /// Keeps an actual domain-local object out of ordinary host value access.
+    pub fn domain_value(
+        &mut self,
+        name: impl Into<String>,
+        domain: ExecutionDomain,
+        data: Rc<dyn Any>,
+    ) -> &mut Self {
+        self.insert(name.into(), ServiceMember::DomainValue(domain, data));
+        self
+    }
+
+    fn insert(&mut self, name: String, member: ServiceMember) {
+        self.duplicate_member |= self.members.insert(name, member).is_some();
+    }
+
+    pub(crate) fn check_preparation(&self, scope: &FacetScope) -> Result<(), ChordError> {
+        if self.is_empty() || self.duplicate_member {
+            return Err(ChordError::Message(
+                "Prepared implementation has empty or duplicate members".into(),
+            ));
+        }
+        for (name, member) in self.members() {
+            if name.trim().is_empty() {
+                return Err(ChordError::Message(
+                    "Prepared member identity must not be empty".into(),
+                ));
+            }
+            match member {
+                ServiceMember::State(state) => {
+                    state.check_scope(scope)?;
+                    state.snapshot()?;
+                }
+                ServiceMember::DomainValue(domain, _) if !domain.same(&scope.domain()) => {
+                    return Err(ChordError::Message(
+                        "Local value belongs to a different execution domain".into(),
+                    ));
+                }
+                ServiceMember::Value(_) if !scope.domain().same(&ExecutionDomain::host()) => {
+                    return Err(ChordError::Message(
+                        "Native local values require an explicit execution-domain grant".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_values(&self) -> bool {
+        self.members().any(|(_, member)| {
+            matches!(
+                member,
+                ServiceMember::Value(_) | ServiceMember::DomainValue(_, _)
+            )
+        })
+    }
+
+    pub(crate) fn validate_publications(&self) -> Result<(), ChordError> {
+        for (_, member) in self.members() {
+            if let ServiceMember::State(state) = member {
+                state.snapshot()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn claim_states(
+        &self,
+        scope: &FacetScope,
+        owner: &Rc<()>,
+    ) -> Result<(), ChordError> {
+        for (_, member) in self.members() {
+            if let ServiceMember::State(state) = member {
+                state.check_owner(scope, owner)?;
+            }
+        }
+        for (_, member) in self.members() {
+            if let ServiceMember::State(state) = member {
+                state.claim(scope, owner)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire_states(&self) {
+        for (_, member) in self.members() {
+            if let ServiceMember::State(state) = member {
+                state.retire();
+            }
+        }
     }
 
     /// The members in registration (sorted-name) order.
@@ -164,7 +263,9 @@ impl ServiceImplementation {
             .map(|(name, member)| {
                 let kind = match member {
                     ServiceMember::Method(_) => ServiceMemberKind::Method,
-                    ServiceMember::State(_) | ServiceMember::Value(_) => ServiceMemberKind::State,
+                    ServiceMember::State(_)
+                    | ServiceMember::Value(_)
+                    | ServiceMember::DomainValue(_, _) => ServiceMemberKind::State,
                 };
                 (name.clone(), kind)
             })
@@ -188,7 +289,10 @@ pub fn validate_remote_implementation(
         )));
     }
     for (name, member) in &implementation.members {
-        if matches!(member, ServiceMember::Value(_)) {
+        if matches!(
+            member,
+            ServiceMember::Value(_) | ServiceMember::DomainValue(_, _)
+        ) {
             return Err(ChordError::Message(format!(
                 "Remote service member {service_id}.{name} is not remotely exposable"
             )));
@@ -420,6 +524,29 @@ impl ServiceView {
             ServiceTarget::View(view) => view.with_value(member, read),
         }
     }
+
+    pub(crate) fn with_domain_value<R>(
+        &self,
+        domain: &ExecutionDomain,
+        member: &str,
+        read: impl FnOnce(&dyn Any) -> R,
+    ) -> Result<R, ChordError> {
+        (self.assert_access)()?;
+        match self.target()? {
+            ServiceTarget::Local(implementation) => match implementation.member(member) {
+                Some(ServiceMember::DomainValue(owner, value)) if owner.same(domain) => {
+                    Ok(read(value.as_ref()))
+                }
+                _ => Err(ChordError::Message(
+                    "Unsupported local-value execution-domain edge".into(),
+                )),
+            },
+            ServiceTarget::View(view) => view.with_domain_value(domain, member, read),
+            ServiceTarget::Facade(_) => Err(ChordError::Message(
+                "Remote service members are not local values".into(),
+            )),
+        }
+    }
 }
 
 /// One replicated-state member as a consumer sees it.
@@ -439,7 +566,7 @@ impl std::fmt::Debug for StateMemberView {
 }
 
 enum StateMemberInner {
-    Source(MutableReplicatedState),
+    Source(PublishedState),
     Replica(Rc<crate::consumer::MemberSlot>),
 }
 
@@ -456,7 +583,7 @@ impl StateMemberView {
     pub fn value(&self) -> Result<Option<JsonValue>, ChordError> {
         self.check()?;
         match &self.inner {
-            StateMemberInner::Source(state) => Ok(Some(state.value())),
+            StateMemberInner::Source(state) => Ok(state.value()),
             StateMemberInner::Replica(slot) => slot.state_value(),
         }
     }
@@ -541,7 +668,9 @@ mod view_target_tests {
         assert!(outer_view.same_handle(&outer_view));
         let member = format!(
             "{:?}",
-            ServiceMember::State(MutableReplicatedState::new(JsonValue::Null))
+            ServiceMember::State(
+                crate::services::state::MutableReplicatedState::new(JsonValue::Null).into()
+            )
         );
         assert!(member.starts_with("State("));
         let bound_slot = ServiceSlot::new("test.bound");

@@ -1,5 +1,6 @@
 use super::*;
 use crate::context::background_context;
+use crate::services::state::MutableReplicatedState;
 
 fn implementation_with_state_and_value() -> Rc<ServiceImplementation> {
     let state = MutableReplicatedState::new(JsonValue::Null);
@@ -20,10 +21,12 @@ fn spells_member_kinds_and_slot_surfaces() {
         format!("{:?}", implementation.member("read")),
         "Some(Method(_))"
     );
-    assert!(
-        format!("{:?}", implementation.member("state"))
-            .starts_with("Some(State(MutableReplicatedState")
-    );
+    let member = implementation.member("state");
+    assert!(format!("{member:?}").starts_with("Some(State("));
+    let Some(ServiceMember::State(state)) = member else {
+        unreachable!("the state member exposes a published source")
+    };
+    assert_eq!(state.value(), Some(JsonValue::Null));
     assert_eq!(
         format!("{:?}", implementation.member("value")),
         "Some(Value(_))"

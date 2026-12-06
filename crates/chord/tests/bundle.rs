@@ -92,7 +92,10 @@ fn temp_dir() -> tempfile::TempDir {
 fn facet(id: &str, setup: impl Fn(&mut FacetEnvironment) + 'static) -> FacetDef {
     FacetDef {
         id: id.to_string(),
-        setup: Rc::new(setup),
+        setup: pi_chord::types::FacetSetup::new(move |env| {
+            setup(env);
+            Ok(())
+        }),
     }
 }
 
@@ -324,7 +327,7 @@ impl FacetModuleHost for ProgramModuleHost {
                 .map(str::to_string);
             facets.push(FacetDef {
                 id: object.0.to_string(),
-                setup: Rc::new({
+                setup: pi_chord::types::FacetSetup::new({
                     let generation_service = self.generation_service.clone();
                     move |env: &mut FacetEnvironment| {
                         if let Some(generation) = &generation {
@@ -338,9 +341,9 @@ impl FacetModuleHost for ProgramModuleHost {
                                     }
                                 }),
                             );
-                            env.provide(&generation_service, implementation)
-                                .expect("provide lands");
+                            env.provide(&generation_service, implementation)?;
                         }
+                        Ok(())
                     }
                 }),
             });
@@ -492,10 +495,11 @@ fn builds_independent_content_addressed_entries_and_loads_fresh_reloadable_gener
             .unwrap_or_else(|error| panic!("load A copy: {error}"));
         // Each load runs the module again, upstream's `loadedACopy.facets[0]
         // !== loadedA.facets[0]` identity check.
-        assert!(!Rc::ptr_eq(
-            &loaded_a.facets[0].setup,
-            &loaded_a_copy.facets[0].setup
-        ));
+        assert!(
+            !loaded_a.facets[0]
+                .setup
+                .ptr_eq(&loaded_a_copy.facets[0].setup)
+        );
         let LoadedFacets {
             facets: a_facets,
             dispose: a_dispose,
