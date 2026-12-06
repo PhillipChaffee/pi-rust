@@ -10,6 +10,7 @@ use crate::experimental::plugin::{
 
 mod failure;
 mod lifecycle;
+mod regressions;
 mod rejection;
 mod resources;
 
