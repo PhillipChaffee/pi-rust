@@ -176,13 +176,18 @@ where
                         }
                         Frame::CallUpdate { call: owner, update } if owner == call => {
                             match sink.update {
-                                Some(update_sink) => update_sink(update)?,
+                                Some(update_sink) => {
+                                    update_sink(update).map_err(|error| self.fail(event, error))?;
+                                }
                                 None => return Err(self.protocol_failure(event, "a tool update")),
                             }
                         }
                         Frame::StreamEvent { call: owner, event: stream_event } if owner == call => {
                             match sink.stream {
-                                Some(stream_sink) => stream_sink(stream_event)?,
+                                Some(stream_sink) => {
+                                    stream_sink(stream_event)
+                                        .map_err(|error| self.fail(event, error))?;
+                                }
                                 None => return Err(self.protocol_failure(event, "a stream event")),
                             }
                         }

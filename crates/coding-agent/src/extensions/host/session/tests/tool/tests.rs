@@ -116,7 +116,22 @@ async fn malformed_tool_updates_and_results_fail_the_call() {
         .expect("join")
         .expect_err("the update is malformed");
     assert!(error.to_string().contains("tool result"));
+    assert!(
+        session.is_dead(),
+        "a mid-call malformed update leaves the transaction unfinished and fails closed"
+    );
+    let after_update = Arc::clone(&definition.execute);
+    let dead_error = after_update("call_3_after", &json!({}), None, None, None)
+        .await
+        .expect_err("the poisoned session refuses further tool calls without writing");
+    assert!(dead_error.to_string().contains("tool result"));
+    assert_eq!(errors.lock().expect("errors").len(), 1);
+    drop(session);
+    drop(child);
 
+    let (session, mut child, errors) =
+        ready_session_with(vec![demo_tool()], ContextActions::default(), None).await;
+    let definition = support::demo_definition(&session);
     let execute = Arc::clone(&definition.execute);
     let task = tokio::spawn(async move { execute("call_4", &json!({}), None, None, None).await });
     let Some(Frame::CallTool { call, .. }) = child.read_frame().await.expect("call") else {
@@ -134,7 +149,30 @@ async fn malformed_tool_updates_and_results_fail_the_call() {
         .expect("join")
         .expect_err("the result is malformed");
     assert!(error.to_string().contains("tool result"));
-    assert!(errors.lock().expect("errors").len() >= 2);
+    assert!(
+        !session.is_dead(),
+        "a terminal call_result keeps the single-flight wire aligned"
+    );
+    assert_eq!(errors.lock().expect("errors").len(), 1);
+
+    let execute = Arc::clone(&definition.execute);
+    let task =
+        tokio::spawn(async move { execute("call_4_next", &json!({}), None, None, None).await });
+    let Some(Frame::CallTool { call, .. }) = child.read_frame().await.expect("call") else {
+        panic!("the host sends a follow-up call tool on the aligned session");
+    };
+    child
+        .write_frame(&Frame::CallResult {
+            call,
+            result: serde_json::to_value(tool_result(json!({"aligned": true}))).expect("result"),
+        })
+        .await
+        .expect("result");
+    let result = task
+        .await
+        .expect("join")
+        .expect("the aligned session stays usable");
+    assert_eq!(result.details, json!({"aligned": true}));
 }
 
 #[tokio::test]
