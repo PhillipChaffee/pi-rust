@@ -22,6 +22,7 @@ pub mod cli;
 pub mod compaction;
 pub mod config;
 pub mod core;
+pub use core::experimental;
 pub mod defaults;
 pub mod diagnostics;
 pub mod export_html;

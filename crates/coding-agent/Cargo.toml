@@ -16,6 +16,8 @@ pi-agent-core = { path = "../agent" }
 # The extension host's wire substrate (ADR 0010): pi-protocol's
 # length-prefixed CBOR framing and codec.
 pi-protocol = { path = "../protocol" }
+# Native child state preserves chord's tracked operation batches.
+pi-chord = { path = "../chord" }
 # The base64 payloads the image and clipboard belts trade, upstream's
 # Buffer.prototype.toString("base64").
 base64 = "0.22"
@@ -53,6 +55,7 @@ tokio = { version = "1.47", default-features = false, features = [
   "macros",
   "process",
   "io-util",
+  "io-std",
   "signal",
 ] }
 # The CancellationToken the abort belt carries, the same token pi-ai's
