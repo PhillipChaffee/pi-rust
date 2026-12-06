@@ -145,6 +145,9 @@ fn nested_import_definition(executions: Rc<std::cell::Cell<u32>>) -> Result<Plug
                     };
                     let clone = callback.clone();
                     let Data(answer) = callback.call((), &context).await?;
+                    let (first, second) = tokio::join!(callback.release(), clone.release());
+                    first?;
+                    second?;
                     callback.release().await?;
                     clone.release().await?;
                     Ok(Data(flag && answer))

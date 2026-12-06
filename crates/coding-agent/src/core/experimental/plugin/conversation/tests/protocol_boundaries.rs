@@ -15,6 +15,10 @@ enum InvalidRequest {
     DuplicateObservation,
     UnknownObservedClose,
     UnknownObservationClose,
+    UnknownUse,
+    UnknownChildInvoke,
+    UnknownChildRelease,
+    UnknownObservedSubscription,
 }
 
 fn boundary_definition() -> Result<PluginDefinition> {
@@ -53,6 +57,10 @@ async fn encoded_invalid_lifecycle_requests_fail_closed_at_the_boundary() -> Res
         InvalidRequest::DuplicateObservation,
         InvalidRequest::UnknownObservedClose,
         InvalidRequest::UnknownObservationClose,
+        InvalidRequest::UnknownUse,
+        InvalidRequest::UnknownChildInvoke,
+        InvalidRequest::UnknownChildRelease,
+        InvalidRequest::UnknownObservedSubscription,
     ] {
         reject_lifecycle(invalid).await?;
     }
@@ -84,6 +92,7 @@ async fn reject_lifecycle(invalid: InvalidRequest) -> Result<()> {
                 | InvalidRequest::DeactivateBeforeBind
                 | InvalidRequest::DuplicateUse
                 | InvalidRequest::WrongSlotMode
+                | InvalidRequest::UnknownUse
                 | InvalidRequest::ObservationBeforeBind
         ) {
             peer.activate(&plan).await?;
@@ -157,6 +166,30 @@ async fn reject_lifecycle(invalid: InvalidRequest) -> Result<()> {
                 },
             },
             InvalidRequest::UnknownObservationClose => Operation::ObservationClose { subscription },
+            InvalidRequest::UnknownUse => Operation::Bind {
+                uses: vec![SlotId(999)],
+                spawners: Vec::new(),
+            },
+            InvalidRequest::UnknownChildInvoke => Operation::Invoke {
+                capability: Capability {
+                    issuer: Issuer::Child,
+                    callback: CallbackId(999),
+                    lease: LeaseId(999),
+                },
+                args: Payload::Tuple(Vec::new()),
+                offers: Vec::new(),
+            },
+            InvalidRequest::UnknownChildRelease => Operation::Release {
+                capability: Capability {
+                    issuer: Issuer::Child,
+                    callback: CallbackId(999),
+                    lease: LeaseId(999),
+                },
+            },
+            InvalidRequest::UnknownObservedSubscription => Operation::Observed {
+                subscription,
+                event: ObservationEvent::Unavailable,
+            },
         };
         peer.next += 1;
         peer.send(Message::Request {
@@ -185,6 +218,79 @@ async fn reject_lifecycle(invalid: InvalidRequest) -> Result<()> {
     assert!(
         matches!(child, Err(PluginError::Protocol(_))),
         "{invalid:?}: {child:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn encoded_unsolicited_replies_and_unavailable_sources_fail_closed() -> Result<()> {
+    for unavailable in [false, true] {
+        let (child, mut peer) = connected_fixture(boundary_definition()?);
+        let peer = async move {
+            let plan = peer.prepare_one().await?;
+            let owner = peer.activate(&plan).await?;
+            let message = if unavailable {
+                Message::StateUnavailable {
+                    generation: Generation(1),
+                    owner,
+                    subscription: SubscriptionId(999),
+                    origin: StateOrigin {
+                        source: SourceId(999),
+                        instance: None,
+                    },
+                }
+            } else {
+                Message::Reply {
+                    generation: Generation(1),
+                    request: Request {
+                        issuer: Issuer::Child,
+                        id: RequestId(999),
+                    },
+                    outcome: Outcome::Activated,
+                }
+            };
+            peer.send(message).await?;
+            peer.expect_eof().await
+        };
+        let (child, peer) = tokio::join!(child, peer);
+        peer?;
+        let expected = if unavailable {
+            "unknown, cross-owner, or stale unavailable source"
+        } else {
+            "unknown or duplicate reply"
+        };
+        assert_eq!(child, Err(PluginError::Protocol(expected.into())));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn encoded_selection_refuses_an_unadvertised_entry() -> Result<()> {
+    let (child, mut peer) = connected_fixture(boundary_definition()?);
+    let peer = async move {
+        let Message::Hello {
+            compatibility,
+            entries,
+            ..
+        } = peer.read().await?
+        else {
+            return Err(protocol("missing hello"));
+        };
+        assert_eq!(entries, vec![Entry::Session]);
+        peer.send(Message::Select {
+            version: 1,
+            compatibility,
+            generation: Generation(1),
+            entry: Entry::Presentation,
+        })
+        .await?;
+        peer.expect_eof().await
+    };
+    let (child, peer) = tokio::join!(child, peer);
+    peer?;
+    assert_eq!(
+        child,
+        Err(PluginError::Protocol("selected entry is absent".into()))
     );
     Ok(())
 }

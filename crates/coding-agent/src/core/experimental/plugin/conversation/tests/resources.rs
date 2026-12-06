@@ -544,6 +544,7 @@ enum StateBoundary {
     Duplicate,
     Gap,
     Overflow,
+    UnavailableOverflow,
     WrongProducer,
 }
 
@@ -554,6 +555,7 @@ async fn encoded_state_rejects_before_snapshot_duplicate_gap_and_buffer_overflow
         StateBoundary::Duplicate,
         StateBoundary::Gap,
         StateBoundary::Overflow,
+        StateBoundary::UnavailableOverflow,
         StateBoundary::WrongProducer,
     ] {
         state_boundary(boundary).await?;
@@ -624,10 +626,10 @@ async fn state_boundary(boundary: StateBoundary) -> Result<()> {
                 }
             ));
         }
-        let count = if matches!(boundary, StateBoundary::Overflow) {
-            wire::LIMIT
-        } else {
-            1
+        let count = match boundary {
+            StateBoundary::Overflow => wire::LIMIT,
+            StateBoundary::UnavailableOverflow => wire::LIMIT - 1,
+            _ => 1,
         };
         for offset in 1..=count {
             let sequence = match boundary {
@@ -635,6 +637,7 @@ async fn state_boundary(boundary: StateBoundary) -> Result<()> {
                 StateBoundary::Gap => 12,
                 StateBoundary::BeforeSnapshot
                 | StateBoundary::Overflow
+                | StateBoundary::UnavailableOverflow
                 | StateBoundary::WrongProducer => 10 + offset as u64,
             };
             peer.send(Message::Delta {
@@ -658,7 +661,9 @@ async fn state_boundary(boundary: StateBoundary) -> Result<()> {
                 },
             })
             .await?;
-            if matches!(boundary, StateBoundary::Overflow) && offset < count {
+            if matches!(boundary, StateBoundary::UnavailableOverflow)
+                || (matches!(boundary, StateBoundary::Overflow) && offset < count)
+            {
                 assert_eq!(
                     peer.read().await?,
                     Message::DeltaAck {
@@ -669,6 +674,18 @@ async fn state_boundary(boundary: StateBoundary) -> Result<()> {
                     }
                 );
             }
+        }
+        if matches!(boundary, StateBoundary::UnavailableOverflow) {
+            peer.send(Message::StateUnavailable {
+                generation: Generation(1),
+                owner,
+                subscription,
+                origin: StateOrigin {
+                    source: SourceId(777),
+                    instance: None,
+                },
+            })
+            .await?;
         }
         let mut byte = [0];
         assert_eq!(
@@ -682,7 +699,10 @@ async fn state_boundary(boundary: StateBoundary) -> Result<()> {
     };
     let (child, peer) = tokio::join!(child, peer);
     peer?;
-    if matches!(boundary, StateBoundary::Overflow) {
+    if matches!(
+        boundary,
+        StateBoundary::Overflow | StateBoundary::UnavailableOverflow
+    ) {
         assert_eq!(child, Err(PluginError::Limit));
     } else {
         assert!(matches!(child, Err(PluginError::Protocol(_))));
