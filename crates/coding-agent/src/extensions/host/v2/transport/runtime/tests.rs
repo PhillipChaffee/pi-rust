@@ -4,19 +4,33 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::rc::Rc;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::super::{
-    Access, ApplicationCompletion, ApplicationRequest, CallId, CallbackOutcome, Dispatch, Frame,
-    Generation, LocalFuture, ProcessHandle, RemoteError, RequestKey, RetireReason, ScopeId,
-    Service, encode_frame, io::ProcessState,
+    Access, ApplicationCompletion, ApplicationRequest, CallId, CallbackOutcome, DeclarationKind,
+    Dispatch, Frame, Generation, LocalFuture, ProcessHandle, RemoteError, RequestKey, RetireReason,
+    ScopeId, Service, encode_frame, io::ProcessState,
 };
 use super::*;
+use crate::extensions::host::spawn::{ExtensionLoader, NativeExtensionBackend};
 use crate::extensions::host::v2::RequestId;
+use crate::extensions::reasons::ExtensionMode;
+use crate::extensions::runner::{
+    CommandContextActions, ExtensionCommandContext, ExtensionErrorListener,
+};
+use crate::extensions::runtime::{ContextActions, ExtensionError, HandlerContext};
+use crate::model_registry::ModelRegistry;
+use crate::model_runtime::{CreateModelRuntimeOptions, ModelRuntime};
+use crate::session_manager::SessionManager;
+use pi_ai::auth::credential_store::InMemoryCredentialStore;
 
 struct Peer {
     root: TempDir,
@@ -332,4 +346,844 @@ async fn local_host_surfaces_incomplete_cleanup_instead_of_success() {
     .await
     .expect("independent real child exit");
     Peer::assert_reaped(pid);
+}
+
+const SCRIPTED_PEER_BODY: &str = r#"#!/usr/bin/env python3
+import sys
+sys.dont_write_bytecode = True
+import json, os, struct, time
+from pathlib import Path
+
+root = Path(__file__).parent
+tmp = root / "pid.tmp"
+tmp.write_text(str(os.getpid()))
+tmp.replace(root / "pid")
+plan = json.loads((root / "plan.json").read_text())
+
+def read_exact(size):
+    result = bytearray()
+    while len(result) < size:
+        chunk = sys.stdin.buffer.read(size - len(result))
+        if not chunk:
+            raise EOFError("host closed an incomplete fixture frame")
+        result.extend(chunk)
+    return bytes(result)
+
+for step in plan:
+    if "send" in step:
+        try:
+            sys.stdout.buffer.write((root / step["send"]).read_bytes())
+            sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            sys.exit(0)
+    elif "send_repeat" in step:
+        data = (root / step["send_repeat"]["file"]).read_bytes()
+        try:
+            for _ in range(int(step["send_repeat"]["count"])):
+                sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            sys.exit(0)
+    elif "expect" in step:
+        prefix = read_exact(4)
+        size = struct.unpack(">I", prefix)[0]
+        actual = prefix + read_exact(size)
+        assert actual == (root / step["expect"]).read_bytes(), step["expect"]
+    elif "expect_any" in step:
+        prefix = read_exact(4)
+        size = struct.unpack(">I", prefix)[0]
+        _ = read_exact(size)
+    elif "wait" in step:
+        target = root / step["wait"]
+        while not target.exists():
+            time.sleep(0.005)
+    elif "mark" in step:
+        (root / step["mark"]).write_text("reached")
+    elif "exit" in step:
+        sys.exit(int(step["exit"]))
+    elif "hang" in step:
+        while True:
+            time.sleep(1)
+    elif "eof" in step:
+        assert not sys.stdin.buffer.read(1), "expected the host to close stdin"
+    else:
+        raise AssertionError(step)
+"#;
+
+struct ScriptedPeer {
+    root: TempDir,
+    entry: PathBuf,
+    steps: Vec<Value>,
+}
+
+impl ScriptedPeer {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().expect("scripted peer root");
+        let entry = root.path().join("peer");
+        std::fs::write(&entry, SCRIPTED_PEER_BODY).expect("write scripted peer");
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        Self {
+            root,
+            entry,
+            steps: Vec::new(),
+        }
+    }
+
+    fn write_frame(&self, frame: &Frame) -> String {
+        let name = format!("{}.bin", self.steps.len());
+        std::fs::write(
+            self.root.path().join(&name),
+            encode_frame(frame).expect("encode frame"),
+        )
+        .expect("write frame");
+        name
+    }
+
+    fn write_raw(&self, bytes: &[u8]) -> String {
+        let name = format!("{}.bin", self.steps.len());
+        std::fs::write(self.root.path().join(&name), bytes).expect("write raw");
+        name
+    }
+
+    fn send(&mut self, frame: &Frame) {
+        let name = self.write_frame(frame);
+        self.steps.push(json!({"send": name}));
+    }
+
+    fn send_repeat(&mut self, frame: &Frame, count: usize) {
+        let name = self.write_frame(frame);
+        self.steps
+            .push(json!({"send_repeat": {"file": name, "count": count}}));
+    }
+
+    fn send_raw(&mut self, bytes: &[u8]) {
+        let name = self.write_raw(bytes);
+        self.steps.push(json!({"send": name}));
+    }
+
+    fn expect(&mut self, frame: &Frame) {
+        let name = self.write_frame(frame);
+        self.steps.push(json!({"expect": name}));
+    }
+
+    fn expect_any(&mut self) {
+        self.steps.push(json!({"expect_any": true}));
+    }
+
+    fn handshake(&mut self, name: &str) {
+        self.send(&Frame::Hello {
+            protocol_version: 2,
+            name: name.to_owned(),
+            version: "1".to_owned(),
+        });
+        self.expect(&Frame::Welcome {
+            protocol_version: 2,
+        });
+    }
+
+    fn wait_file(&mut self, name: &str) {
+        self.steps.push(json!({"wait": name}));
+    }
+
+    fn mark(&mut self, name: &str) {
+        self.steps.push(json!({"mark": name}));
+    }
+
+    fn exit(&mut self, code: i32) {
+        self.steps.push(json!({"exit": code}));
+    }
+
+    fn hang(&mut self) {
+        self.steps.push(json!({"hang": true}));
+    }
+
+    fn expect_shutdown_and_finish(&mut self) {
+        self.expect(&Frame::Shutdown);
+        self.steps.push(json!({"eof": true}));
+        self.mark("finished");
+    }
+
+    fn seal(&self) {
+        std::fs::write(
+            self.root.path().join("plan.json"),
+            serde_json::to_vec(&self.steps).expect("encode plan"),
+        )
+        .expect("write plan");
+    }
+
+    fn path_string(&self) -> String {
+        self.entry.to_string_lossy().into_owned()
+    }
+
+    fn trigger(&self, name: &str) {
+        std::fs::write(self.root.path().join(name), b"go").expect("trigger");
+    }
+
+    async fn pid(&self) -> i32 {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(self.root.path().join("pid"))
+                    && let Ok(pid) = text.parse()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("scripted peer pid")
+    }
+
+    async fn wait_mark(&self, name: &str) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !self.root.path().join(name).is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("scripted peer mark");
+    }
+}
+
+async fn test_handler_context(cwd: &str) -> HandlerContext {
+    let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+        credentials: Some(Arc::new(InMemoryCredentialStore::default())),
+        models_path: Some(None),
+        allow_model_network: false,
+        refresh_on_create: Some(false),
+        ..CreateModelRuntimeOptions::default()
+    })
+    .await
+    .expect("offline model runtime");
+    HandlerContext::new(
+        cwd.to_owned(),
+        ExtensionMode::Print,
+        None,
+        SessionManager::in_memory(Some(cwd), None, None).expect("manager"),
+        ModelRegistry::new(runtime),
+        Arc::new(|| Ok(())),
+        Arc::new(ContextActions::default()),
+    )
+}
+
+async fn wait_for_exit(pid: i32) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("child process exit");
+}
+
+#[tokio::test]
+async fn loader_bootstrap_diagnostics_preserve_version_protocol_io_and_capacity_causes() {
+    let workdir = TempDir::new().expect("workdir");
+    let cwd = workdir.path().to_string_lossy().into_owned();
+
+    let mut wrong_version = ScriptedPeer::new();
+    wrong_version.send(&Frame::Hello {
+        protocol_version: 1,
+        name: "wrong-version".to_owned(),
+        version: "1".to_owned(),
+    });
+    wrong_version.hang();
+    wrong_version.seal();
+
+    let mut malformed = ScriptedPeer::new();
+    malformed.send_raw(&[0, 0, 0, 1, 0xff]);
+    malformed.hang();
+    malformed.seal();
+
+    let mut bootstrap_eof = ScriptedPeer::new();
+    bootstrap_eof.handshake("eof-before-ready");
+    bootstrap_eof.exit(0);
+    bootstrap_eof.seal();
+
+    let mut capacity = ScriptedPeer::new();
+    capacity.handshake("too-many-declarations");
+    capacity.send_repeat(
+        &Frame::Declaration {
+            kind: DeclarationKind::Event,
+            value: json!("session_start"),
+        },
+        1025,
+    );
+    capacity.hang();
+    capacity.seal();
+
+    let paths = vec![
+        wrong_version.path_string(),
+        malformed.path_string(),
+        bootstrap_eof.path_string(),
+        capacity.path_string(),
+    ];
+    let relay_errors: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
+    let captured_relay = relay_errors.clone();
+    let lifecycle = RuntimeLifecycle::new();
+    let mut pids = Vec::new();
+    NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| async {
+            let loader = ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
+            loader.bind(
+                test_handler_context(&cwd).await,
+                Some(Arc::new(move |error: &ExtensionError| {
+                    captured_relay
+                        .lock()
+                        .expect("relay errors")
+                        .push(error.clone());
+                })),
+            );
+            let result = loader.load(&paths, &cwd, None).await;
+            assert!(result.extensions.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.errors.len(), 4, "{:?}", result.errors);
+            assert!(
+                result.errors[0].error.contains("native handshake failed")
+                    && result.errors[0]
+                        .error
+                        .contains("wrong handshake phase or version"),
+                "{:?}",
+                result.errors[0]
+            );
+            assert!(
+                result.errors[1].error.contains("native handshake failed")
+                    && result.errors[1].error.contains("protocol error"),
+                "{:?}",
+                result.errors[1]
+            );
+            assert!(
+                result.errors[2].error.contains("native handshake failed")
+                    && result.errors[2].error.contains("io error"),
+                "{:?}",
+                result.errors[2]
+            );
+            assert!(
+                result.errors[3].error.contains("native handshake failed")
+                    && result.errors[3].error.contains("capacity"),
+                "{:?}",
+                result.errors[3]
+            );
+            pids.push(wrong_version.pid().await);
+            pids.push(malformed.pid().await);
+            pids.push(bootstrap_eof.pid().await);
+            pids.push(capacity.pid().await);
+        })
+        .await
+        .expect("bootstrap load failures must not fail the host");
+    assert!(
+        relay_errors.lock().expect("relay errors").is_empty(),
+        "bootstrap failures must report via load errors without stray transport diagnostics"
+    );
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 4, "{report:?}");
+    assert_eq!(report.reap_failed, 0);
+    assert_eq!(report.reaping_incomplete, 0);
+    for pid in pids {
+        Peer::assert_reaped(pid);
+    }
+}
+
+fn build_idle_failure_peers() -> (ScriptedPeer, ScriptedPeer, ScriptedPeer, ScriptedPeer) {
+    let mut early_exit = ScriptedPeer::new();
+    early_exit.handshake("early-exit");
+    early_exit.send(&Frame::Ready);
+    early_exit.wait_file("go");
+    early_exit.exit(0);
+    early_exit.seal();
+
+    let mut malformed = ScriptedPeer::new();
+    malformed.handshake("idle-malformed");
+    malformed.send(&Frame::Ready);
+    malformed.wait_file("go");
+    malformed.send_raw(&[0, 0, 0, 1, 0xff]);
+    malformed.hang();
+    malformed.seal();
+
+    let mut idle_exit = ScriptedPeer::new();
+    idle_exit.handshake("idle-exit");
+    idle_exit.send(&Frame::Ready);
+    idle_exit.wait_file("go");
+    idle_exit.exit(0);
+    idle_exit.seal();
+
+    let mut healthy = ScriptedPeer::new();
+    healthy.handshake("healthy-sibling");
+    healthy.send(&Frame::Declaration {
+        kind: DeclarationKind::Command,
+        value: json!({"name": "ping"}),
+    });
+    healthy.send(&Frame::Ready);
+    healthy.expect_any();
+    let call_one = CallId::new(1).expect("call");
+    healthy.send(&Frame::DispatchComplete {
+        call: call_one,
+        result: json!("pong"),
+        outcome: CallbackOutcome::Ok,
+    });
+    healthy.expect(&Frame::ScopeRetired {
+        scope: ScopeId::Dispatch(call_one),
+        reason: RetireReason::Completed,
+    });
+    healthy.expect_shutdown_and_finish();
+    healthy.seal();
+
+    (early_exit, malformed, idle_exit, healthy)
+}
+
+fn assert_idle_diagnostics(
+    errors: &[ExtensionError],
+    early_path: &str,
+    malformed_path: &str,
+    idle_exit_path: &str,
+    healthy_path: &str,
+) {
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    let for_path = |path: &str| -> Vec<&ExtensionError> {
+        errors
+            .iter()
+            .filter(|entry| entry.extension_path == path)
+            .collect()
+    };
+    let early_entries = for_path(early_path);
+    assert_eq!(early_entries.len(), 1, "{errors:?}");
+    assert_eq!(early_entries[0].event, "transport");
+    assert!(
+        early_entries[0].error.contains("io error"),
+        "{early_entries:?}"
+    );
+    let malformed_entries = for_path(malformed_path);
+    assert_eq!(malformed_entries.len(), 1, "{errors:?}");
+    assert_eq!(malformed_entries[0].event, "transport");
+    assert!(
+        malformed_entries[0].error.contains("protocol error"),
+        "{malformed_entries:?}"
+    );
+    let idle_exit_entries = for_path(idle_exit_path);
+    assert_eq!(idle_exit_entries.len(), 1, "{errors:?}");
+    assert_eq!(idle_exit_entries[0].event, "transport");
+    assert!(
+        idle_exit_entries[0].error.contains("io error"),
+        "{idle_exit_entries:?}"
+    );
+    assert!(for_path(healthy_path).is_empty(), "{errors:?}");
+}
+
+async fn invoke_first_command(
+    extension: &Arc<crate::extensions::runtime::Extension>,
+    context: HandlerContext,
+) {
+    let command = extension
+        .commands
+        .lock()
+        .expect("commands")
+        .first()
+        .expect("registered command")
+        .clone();
+    let command_context = ExtensionCommandContext::new(context, CommandContextActions::no_ops());
+    (command.handler)(String::new(), command_context).await;
+}
+
+fn build_reentrant_listener(
+    loader: Arc<ExtensionLoader>,
+    context: HandlerContext,
+    captured: Arc<Mutex<Vec<ExtensionError>>>,
+    notify: Arc<Notify>,
+    reentrant_bind_done: Arc<AtomicBool>,
+) -> ExtensionErrorListener {
+    let record_only: ExtensionErrorListener = {
+        let captured = captured.clone();
+        let notify = notify.clone();
+        Arc::new(move |error: &ExtensionError| {
+            captured.lock().expect("captured").push(error.clone());
+            notify.notify_waiters();
+        })
+    };
+    Arc::new(move |error: &ExtensionError| {
+        captured.lock().expect("captured").push(error.clone());
+        if !reentrant_bind_done.swap(true, Ordering::SeqCst) {
+            loader.bind(context.clone(), Some(record_only.clone()));
+        }
+        notify.notify_waiters();
+    })
+}
+
+#[tokio::test]
+async fn idle_post_ready_malformed_frame_and_exit_emit_one_diagnostic_unlocked() {
+    let workdir = TempDir::new().expect("workdir");
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let (early_exit, malformed, idle_exit, healthy) = build_idle_failure_peers();
+    let early_path = early_exit.path_string();
+    let malformed_path = malformed.path_string();
+    let idle_exit_path = idle_exit.path_string();
+    let healthy_path = healthy.path_string();
+
+    let captured: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
+    let notify = Arc::new(Notify::new());
+    let reentrant_bind_done = Arc::new(AtomicBool::new(false));
+    let lifecycle = RuntimeLifecycle::new();
+    let mut pids = Vec::new();
+    NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| async {
+            let loader = Arc::new(ExtensionLoader::with_backend(
+                NativeExtensionBackend::InactiveV2(client),
+            ));
+            let first = loader
+                .load(std::slice::from_ref(&early_path), &cwd, None)
+                .await;
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+            let early_pid = early_exit.pid().await;
+            pids.push(early_pid);
+            early_exit.trigger("go");
+            wait_for_exit(early_pid).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            let context = test_handler_context(&cwd).await;
+            let reentrant_listener = build_reentrant_listener(
+                loader.clone(),
+                context.clone(),
+                captured.clone(),
+                notify.clone(),
+                reentrant_bind_done.clone(),
+            );
+            loader.bind(context.clone(), Some(reentrant_listener));
+
+            let batch = loader
+                .load(
+                    &[
+                        early_path.clone(),
+                        malformed_path.clone(),
+                        idle_exit_path.clone(),
+                        healthy_path.clone(),
+                    ],
+                    &cwd,
+                    None,
+                )
+                .await;
+            assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+            assert_eq!(batch.extensions.len(), 4);
+            pids.push(malformed.pid().await);
+            pids.push(idle_exit.pid().await);
+            pids.push(healthy.pid().await);
+
+            malformed.trigger("go");
+            idle_exit.trigger("go");
+
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let notified = notify.notified();
+                    if captured.lock().expect("captured").len() >= 3 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("all three idle failures must emit diagnostics");
+
+            let healthy_ext = batch.extensions[3].record.clone().expect("healthy record");
+            invoke_first_command(&healthy_ext, context).await;
+
+            loader.invalidate().await;
+            healthy.wait_mark("finished").await;
+        })
+        .await
+        .expect("idle extension failures must not make the host fatal");
+
+    assert!(
+        reentrant_bind_done.load(Ordering::SeqCst),
+        "reentrant loader.bind inside listener must complete without lock deadlock"
+    );
+    let errors = captured.lock().expect("captured");
+    assert_idle_diagnostics(
+        &errors,
+        &early_path,
+        &malformed_path,
+        &idle_exit_path,
+        &healthy_path,
+    );
+    drop(errors);
+
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 4, "{report:?}");
+    assert_eq!(report.reap_failed, 0);
+    assert_eq!(report.reaping_incomplete, 0);
+    for pid in pids {
+        Peer::assert_reaped(pid);
+    }
+}
+
+#[tokio::test]
+async fn pending_command_failure_reports_actual_transport_cause_once() {
+    let workdir = TempDir::new().expect("workdir");
+    let cwd = workdir.path().to_string_lossy().into_owned();
+
+    let mut peer = ScriptedPeer::new();
+    peer.handshake("pending-boom");
+    peer.send(&Frame::Declaration {
+        kind: DeclarationKind::Command,
+        value: json!({"name": "boom"}),
+    });
+    peer.send(&Frame::Ready);
+    peer.expect_any();
+    peer.send_raw(&[0, 0, 0, 1, 0xff]);
+    peer.hang();
+    peer.seal();
+
+    let path = peer.path_string();
+    let captured: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
+    let lifecycle = RuntimeLifecycle::new();
+    let mut pid = 0;
+    NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| async {
+            let loader = ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
+            let context = test_handler_context(&cwd).await;
+            let sink = captured.clone();
+            loader.bind(
+                context.clone(),
+                Some(Arc::new(move |error: &ExtensionError| {
+                    sink.lock().expect("captured").push(error.clone());
+                })),
+            );
+            let result = loader.load(std::slice::from_ref(&path), &cwd, None).await;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            pid = peer.pid().await;
+            let extension = result.extensions[0].record.clone().expect("record");
+            invoke_first_command(&extension, context).await;
+            wait_for_exit(pid).await;
+        })
+        .await
+        .expect("pending command transport failure must not fail host");
+
+    let errors = captured.lock().expect("captured");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].extension_path, path);
+    assert_eq!(errors[0].event, "command");
+    assert!(errors[0].error.contains("protocol error"), "{errors:?}");
+    drop(errors);
+
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 1, "{report:?}");
+    assert_eq!(report.reap_failed, 0);
+    assert_eq!(report.reaping_incomplete, 0);
+    Peer::assert_reaped(pid);
+}
+
+#[tokio::test]
+async fn normal_retirement_and_owner_shutdown_remain_quiet() {
+    let workdir = TempDir::new().expect("workdir");
+    let cwd = workdir.path().to_string_lossy().into_owned();
+
+    let make_healthy = |name: &str| {
+        let mut peer = ScriptedPeer::new();
+        peer.handshake(name);
+        peer.send(&Frame::Ready);
+        peer.expect_shutdown_and_finish();
+        peer.seal();
+        peer
+    };
+    let retained_out = make_healthy("retained-out");
+    let invalidated = make_healthy("invalidated");
+    let owner_shutdown = make_healthy("owner-shutdown");
+
+    let captured: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
+    let lifecycle = RuntimeLifecycle::new();
+    let mut pids = Vec::new();
+    NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| async {
+            let loader = ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
+            let sink = captured.clone();
+            loader.bind(
+                test_handler_context(&cwd).await,
+                Some(Arc::new(move |error: &ExtensionError| {
+                    sink.lock().expect("captured").push(error.clone());
+                })),
+            );
+            let first = loader
+                .load(
+                    &[retained_out.path_string(), invalidated.path_string()],
+                    &cwd,
+                    None,
+                )
+                .await;
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+            pids.push(retained_out.pid().await);
+            pids.push(invalidated.pid().await);
+
+            loader
+                .retain(std::slice::from_ref(&invalidated.path_string()), &cwd)
+                .await;
+            retained_out.wait_mark("finished").await;
+
+            loader.invalidate().await;
+            invalidated.wait_mark("finished").await;
+
+            let second = loader
+                .load(
+                    std::slice::from_ref(&owner_shutdown.path_string()),
+                    &cwd,
+                    None,
+                )
+                .await;
+            assert!(second.errors.is_empty(), "{:?}", second.errors);
+            pids.push(owner_shutdown.pid().await);
+        })
+        .await
+        .expect("orderly retirement and owner shutdown");
+
+    assert!(
+        captured.lock().expect("captured").is_empty(),
+        "expected retirement and shutdown must remain quiet"
+    );
+    owner_shutdown.wait_mark("finished").await;
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 3, "{report:?}");
+    assert_eq!(report.reap_failed, 0);
+    assert_eq!(report.reaping_incomplete, 0);
+    for pid in pids {
+        Peer::assert_reaped(pid);
+    }
+}
+
+#[tokio::test]
+async fn unexpected_local_task_panic_is_not_swallowed_and_still_reaps_child() {
+    struct PanickingApplication;
+    impl LocalApplication for PanickingApplication {
+        #[expect(
+            clippy::panic,
+            reason = "explicitly tests local task panic propagation"
+        )]
+        fn begin(&self, _request: ApplicationRequest) -> LocalFuture<'_, ApplicationCompletion> {
+            panic!("fixture application panic")
+        }
+    }
+
+    let call = CallId::new(1).expect("call");
+    let generation = Generation::new(1).expect("generation");
+    let scope = ScopeId::Dispatch(call);
+    let request = RequestId::new(1).expect("request");
+    let mut peer = ScriptedPeer::new();
+    peer.handshake("panic-peer");
+    peer.send(&Frame::Ready);
+    peer.expect_any();
+    peer.send(&Frame::ServiceCall {
+        access: Access {
+            call,
+            scope,
+            generation,
+        },
+        request,
+        service: Service::Context,
+        method: "cwd".to_owned(),
+        params: None,
+    });
+    peer.hang();
+    peer.seal();
+
+    let lifecycle = RuntimeLifecycle::new();
+    let peer_ref = &peer;
+    let result = NativeHostRuntime::new(lifecycle.clone())
+        .run_with_application(
+            |client| async move {
+                let (endpoint, _) = client
+                    .attach(
+                        peer_ref.entry.to_str().expect("path"),
+                        peer_ref.root.path().to_str().expect("cwd"),
+                    )
+                    .await
+                    .expect("attach");
+                endpoint.declarations().await.expect("handshake");
+                let ticket = endpoint
+                    .command("panic".to_owned(), String::new())
+                    .await
+                    .expect("dispatch");
+                let error = ticket
+                    .result()
+                    .await
+                    .expect_err("panicking task must wake pending dispatch with an error");
+                assert!(
+                    matches!(error, TransportError::Io(ref message) if message.contains("panicked")),
+                    "{error:?}"
+                );
+            },
+            || (PanickingApplication, Arc::new(())),
+        )
+        .await;
+    let error = result.expect_err("panicking local task must not return Ok");
+    assert!(error.contains("Native host task panicked"), "{error}");
+    assert!(error.contains("fixture application panic"), "{error}");
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 1, "{report:?}");
+    assert_eq!(report.reap_failed, 0);
+    assert_eq!(report.reaping_incomplete, 0);
+    Peer::assert_reaped(peer.pid().await);
+}
+
+#[tokio::test]
+async fn unexpected_join_cancellation_is_recorded_while_shutdown_abort_stays_quiet() {
+    LocalSet::new()
+        .run_until(async {
+            let mut tasks = JoinSet::new();
+            let mut task_terminals = HashMap::new();
+            let mut task_failure = None;
+            let errors: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
+
+            let unexpected_terminal = TerminalState::default();
+            let sink = errors.clone();
+            unexpected_terminal.bind_reporter(
+                "ext-unexpected".to_owned(),
+                Arc::new(move |error| {
+                    sink.lock().expect("errors").push(error);
+                }),
+            );
+            let handle = tasks.spawn_local(std::future::pending::<()>());
+            task_terminals.insert(handle.id(), unexpected_terminal.clone());
+            handle.abort();
+            let joined = tasks.join_next_with_id().await.expect("cancelled join");
+            record_join_outcome(joined, false, &mut task_terminals, &mut task_failure);
+            assert!(
+                task_failure
+                    .as_deref()
+                    .is_some_and(|message| message.contains("terminated unexpectedly")),
+                "{task_failure:?}"
+            );
+            assert!(matches!(
+                unexpected_terminal.cause(),
+                Some(TransportError::Io(ref message)) if message.contains("terminated unexpectedly")
+            ));
+            {
+                let captured = errors.lock().expect("errors");
+                assert_eq!(captured.len(), 1, "{captured:?}");
+                assert_eq!(captured[0].extension_path, "ext-unexpected");
+                assert_eq!(captured[0].event, "transport");
+            }
+
+            let mut shutdown_failure = None;
+            let quiet_errors: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
+            let shutdown_terminal = TerminalState::default();
+            let sink = quiet_errors.clone();
+            shutdown_terminal.bind_reporter(
+                "ext-shutdown".to_owned(),
+                Arc::new(move |error| {
+                    sink.lock().expect("errors").push(error);
+                }),
+            );
+            let handle = tasks.spawn_local(std::future::pending::<()>());
+            task_terminals.insert(handle.id(), shutdown_terminal);
+            tasks.abort_all();
+            let joined = tasks.join_next_with_id().await.expect("shutdown abort");
+            record_join_outcome(joined, true, &mut task_terminals, &mut shutdown_failure);
+            assert!(shutdown_failure.is_none(), "{shutdown_failure:?}");
+            assert!(quiet_errors.lock().expect("errors").is_empty());
+        })
+        .await;
 }

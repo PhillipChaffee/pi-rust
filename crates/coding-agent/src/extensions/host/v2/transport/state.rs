@@ -109,7 +109,7 @@ impl State {
         Ok(request)
     }
 
-    pub(super) fn interrupt(&mut self) {
+    pub(super) fn interrupt(&mut self, cause: &TransportError) -> bool {
         for (_, request) in std::mem::take(&mut self.requests) {
             request.abort.abort();
         }
@@ -124,10 +124,14 @@ impl State {
                 }
             }
         }
+        let mut delivered_to_dispatch = false;
         for (_, call) in std::mem::take(&mut self.calls) {
-            let _ = call.terminal.send(Err(TransportError::Closed));
+            if call.terminal.send(Err(cause.clone())).is_ok() {
+                delivered_to_dispatch = true;
+            }
         }
         self.declarations.clear();
+        delivered_to_dispatch
     }
 }
 
@@ -146,6 +150,48 @@ impl Driver<'_> {
         Ok(())
     }
 
+    fn admit_dispatch(
+        &mut self,
+        operation: Dispatch,
+        chain: CallId,
+        capability: Option<super::ScopeCapability>,
+    ) -> Result<DispatchTicket, TransportError> {
+        let call = CallId::new(self.state.calls_issued + 1)?;
+        let (terminal, terminal_rx) = oneshot::channel();
+        let (updates, updates_rx) = mpsc::channel(self.state.policy.updates);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let frame = Frame::Dispatch {
+            call,
+            generation: self.state.generation,
+            operation,
+        };
+        let bytes = self.writer.prepare(&frame, self.state.policy.frame_bytes)?;
+        self.state
+            .validator
+            .accept(Direction::HostToChild, &frame)?;
+        self.state.quota()?;
+        self.state.calls_issued = call.get();
+        self.state.calls.insert(
+            call,
+            PendingCall {
+                capability,
+                chain,
+                terminal,
+                updates,
+                cancelled: cancelled.clone(),
+            },
+        );
+        self.writer.enqueue(bytes);
+        Ok(DispatchTicket {
+            terminal: terminal_rx,
+            terminal_state: self.terminal.clone(),
+            updates: updates_rx,
+            cancelled,
+            wake: self.control.wake.clone(),
+            settled: false,
+        })
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one exhaustive intent table keeps host allocation and publication in the same owner"
@@ -159,7 +205,14 @@ impl Driver<'_> {
                     .iter()
                     .map(|entry| &entry.value)
                     .collect();
-                let charge = self.state.budget.value(&values)?;
+                let charge = match self.state.budget.value(&values) {
+                    Ok(charge) => charge,
+                    Err(error) => {
+                        self.record_terminal_failure(&error);
+                        let _ = reply.send(Err(error.clone()));
+                        return Err(error);
+                    }
+                };
                 let values = values.into_iter().cloned().collect();
                 let _ = reply.send(Ok(Charged {
                     value: values,
@@ -188,14 +241,24 @@ impl Driver<'_> {
                         let _ = reply.send(Err(if mode == 1 {
                             TransportError::Retiring
                         } else {
-                            TransportError::Closed
+                            self.terminal.or_closed()
                         }));
                         return Ok(());
                     }
-                    CallId::new(self.state.calls_issued + 1)?
+                    match CallId::new(self.state.calls_issued + 1) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            let error = TransportError::from(error);
+                            self.record_terminal_failure(&error);
+                            if reply.send(Err(error.clone())).is_ok() {
+                                self.terminal.mark_dispatch_notified();
+                            }
+                            return Err(error);
+                        }
+                    }
                 };
                 if mode == 2 {
-                    let _ = reply.send(Err(TransportError::Closed));
+                    let _ = reply.send(Err(self.terminal.or_closed()));
                     return Ok(());
                 }
                 let retained = self.state.validator.retained_metadata();
@@ -209,40 +272,18 @@ impl Driver<'_> {
                     let _ = reply.send(Err(TransportError::Capacity));
                     return Ok(());
                 }
-                let call = CallId::new(self.state.calls_issued + 1)?;
-                let (terminal, terminal_rx) = oneshot::channel();
-                let (updates, updates_rx) = mpsc::channel(self.state.policy.updates);
-                let cancelled = Arc::new(AtomicBool::new(false));
-                let frame = Frame::Dispatch {
-                    call,
-                    generation: self.state.generation,
-                    operation,
-                };
-                let bytes = self.writer.prepare(&frame, self.state.policy.frame_bytes)?;
-                self.state
-                    .validator
-                    .accept(Direction::HostToChild, &frame)?;
-                self.state.quota()?;
-                self.state.calls_issued = call.get();
-                self.state.calls.insert(
-                    call,
-                    PendingCall {
-                        capability,
-                        chain,
-                        terminal,
-                        updates,
-                        cancelled: cancelled.clone(),
-                    },
-                );
-                self.writer.enqueue(bytes);
-                let ticket = DispatchTicket {
-                    terminal: terminal_rx,
-                    updates: updates_rx,
-                    cancelled,
-                    wake: self.control.wake.clone(),
-                    settled: false,
-                };
-                let _ = reply.send(Ok(ticket));
+                match self.admit_dispatch(operation, chain, capability) {
+                    Ok(ticket) => {
+                        let _ = reply.send(Ok(ticket));
+                    }
+                    Err(error) => {
+                        self.record_terminal_failure(&error);
+                        if reply.send(Err(error.clone())).is_ok() {
+                            self.terminal.mark_dispatch_notified();
+                        }
+                        return Err(error);
+                    }
+                }
             }
             Intent::Applied { owner, reply } => {
                 let pending = match self.state.live_request_chain(owner) {
@@ -257,8 +298,19 @@ impl Driver<'_> {
                     return Ok(());
                 }
                 let previous = self.state.generation;
-                let current = Generation::new(previous.get() + 1)?;
-                self.send(Frame::GenerationAdvanced { previous, current })?;
+                let current = match Generation::new(previous.get() + 1)
+                    .map_err(TransportError::from)
+                    .and_then(|current| {
+                        self.send(Frame::GenerationAdvanced { previous, current })?;
+                        Ok(current)
+                    }) {
+                    Ok(current) => current,
+                    Err(error) => {
+                        self.record_terminal_failure(&error);
+                        let _ = reply.send(Err(error.clone()));
+                        return Err(error);
+                    }
+                };
                 self.state.generation = current;
                 self.state
                     .requests
@@ -286,18 +338,38 @@ impl Driver<'_> {
                     }
                 };
                 let Some(registration) = pending.setup else {
-                    let completion = self.state.budget.charged((manager, CallbackOutcome::Ok))?;
-                    let _ = reply.send(Ok(completion));
-                    return Ok(());
+                    match self.state.budget.charged((manager, CallbackOutcome::Ok)) {
+                        Ok(completion) => {
+                            let _ = reply.send(Ok(completion));
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            self.record_terminal_failure(&error);
+                            let _ = reply.send(Err(TransportError::OwnershipInterrupted));
+                            return Err(error);
+                        }
+                    }
                 };
-                let invocation = InvocationId::new(self.state.invocations_issued + 1)?;
+                let invocation = match InvocationId::new(self.state.invocations_issued + 1) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let error = TransportError::from(error);
+                        self.record_terminal_failure(&error);
+                        let _ = reply.send(Err(TransportError::OwnershipInterrupted));
+                        return Err(error);
+                    }
+                };
                 let address = CallbackAddress {
                     owner,
                     registration,
                     invocation,
                     generation,
                 };
-                self.send(Frame::SetupInvoke { address, manager })?;
+                if let Err(error) = self.send(Frame::SetupInvoke { address, manager }) {
+                    self.record_terminal_failure(&error);
+                    let _ = reply.send(Err(TransportError::OwnershipInterrupted));
+                    return Err(error);
+                }
                 self.state.invocations_issued = invocation.get();
                 self.state.callbacks.insert(
                     invocation,
@@ -327,17 +399,38 @@ impl Driver<'_> {
                     }
                 };
                 let Some(registration) = pending.continuation else {
-                    let _ = reply.send(Ok(self.state.budget.charged(CallbackOutcome::Ok)?));
-                    return Ok(());
+                    match self.state.budget.charged(CallbackOutcome::Ok) {
+                        Ok(completion) => {
+                            let _ = reply.send(Ok(completion));
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            self.record_terminal_failure(&error);
+                            let _ = reply.send(Err(TransportError::OwnershipInterrupted));
+                            return Err(error);
+                        }
+                    }
                 };
-                let invocation = InvocationId::new(self.state.invocations_issued + 1)?;
+                let invocation = match InvocationId::new(self.state.invocations_issued + 1) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let error = TransportError::from(error);
+                        self.record_terminal_failure(&error);
+                        let _ = reply.send(Err(TransportError::OwnershipInterrupted));
+                        return Err(error);
+                    }
+                };
                 let address = CallbackAddress {
                     owner,
                     registration,
                     invocation,
                     generation,
                 };
-                self.send(Frame::WithSessionInvoke { address, context })?;
+                if let Err(error) = self.send(Frame::WithSessionInvoke { address, context }) {
+                    self.record_terminal_failure(&error);
+                    let _ = reply.send(Err(TransportError::OwnershipInterrupted));
+                    return Err(error);
+                }
                 self.state.invocations_issued = invocation.get();
                 self.state.callbacks.insert(
                     invocation,

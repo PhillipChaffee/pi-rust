@@ -432,7 +432,7 @@ fn the_relay_reports_to_the_latest_bound_listener() {
     let loader = ExtensionLoader::new();
     let seen = Arc::new(Mutex::new(0));
     let counter = Arc::clone(&seen);
-    *lock(&loader.listener) = Some(Arc::new(move |_error: &ExtensionError| {
+    lock(&loader.listener).listener = Some(Arc::new(move |_error: &ExtensionError| {
         *counter.lock().expect("counter") += 1;
     }));
     let relay = loader.relay();
@@ -445,7 +445,7 @@ fn the_relay_reports_to_the_latest_bound_listener() {
     relay(&error);
     assert_eq!(*seen.lock().expect("seen"), 1);
 
-    *lock(&loader.listener) = None;
+    lock(&loader.listener).listener = None;
     relay(&error);
     assert_eq!(*seen.lock().expect("seen"), 1);
     drop(loader);

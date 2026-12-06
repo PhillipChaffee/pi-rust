@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
-    Arc,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::time::Duration;
@@ -65,10 +65,156 @@ pub(crate) enum TransportError {
     ReapingIncomplete(Box<Self>),
 }
 
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("native transport closed"),
+            Self::Retiring => f.write_str("native transport is retiring"),
+            Self::Cancelled => f.write_str("native call cancelled"),
+            Self::Capacity => f.write_str("native transport capacity exceeded"),
+            Self::OwnershipInterrupted => f.write_str("native setup ownership interrupted"),
+            Self::Protocol(message) => write!(f, "protocol error: {message}"),
+            Self::Io(message) => write!(f, "io error: {message}"),
+            Self::ReapingIncomplete(inner) => {
+                write!(f, "{inner} (child reaping incomplete)")
+            }
+        }
+    }
+}
+
 impl From<super::super::WireError> for TransportError {
     fn from(error: super::super::WireError) -> Self {
         Self::Protocol(error.to_string())
     }
+}
+
+#[derive(Clone, Debug)]
+enum ReadyState {
+    Pending,
+    Ready,
+    Failed(TransportError),
+}
+
+pub(crate) type TransportErrorSink =
+    Arc<dyn Fn(crate::extensions::runtime::ExtensionError) + Send + Sync>;
+
+#[derive(Clone)]
+struct TransportReporter {
+    extension_path: String,
+    emit: TransportErrorSink,
+}
+
+#[derive(Default)]
+struct TerminalInner {
+    cause: Option<TransportError>,
+    reporter: Option<TransportReporter>,
+    idle_failure: Option<TransportError>,
+    reported: bool,
+}
+
+const PANIC_PLACEHOLDER: &str = "native transport task panicked";
+
+/// Per-connection terminal transport cause and one-shot idle-failure relay.
+#[derive(Clone, Default)]
+pub(super) struct TerminalState(Arc<Mutex<TerminalInner>>);
+
+impl TerminalState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TerminalInner> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn record_cause(&self, error: &TransportError) {
+        let mut inner = self.lock();
+        if inner.cause.is_none() {
+            inner.cause = Some(error.clone());
+        }
+    }
+
+    pub(super) fn cause(&self) -> Option<TransportError> {
+        self.lock().cause.clone()
+    }
+
+    pub(super) fn or_closed(&self) -> TransportError {
+        self.cause().unwrap_or(TransportError::Closed)
+    }
+
+    pub(super) fn mark_dispatch_notified(&self) {
+        self.lock().reported = true;
+    }
+
+    pub(super) fn bind_reporter(&self, extension_path: String, emit: TransportErrorSink) {
+        let pending = {
+            let mut inner = self.lock();
+            let reporter = TransportReporter {
+                extension_path,
+                emit,
+            };
+            inner.reporter = Some(reporter.clone());
+            if !inner.reported
+                && let Some(error) = inner.idle_failure.take()
+            {
+                inner.reported = true;
+                Some((reporter, error))
+            } else {
+                None
+            }
+        };
+        if let Some((reporter, error)) = pending {
+            emit_transport_error(&reporter, &error);
+        }
+    }
+
+    pub(super) fn report_idle_failure(&self, error: &TransportError) {
+        self.report_failure(error, false);
+    }
+
+    pub(super) fn report_join_failure(&self, error: &TransportError) {
+        self.report_failure(error, true);
+    }
+
+    fn report_failure(&self, error: &TransportError, replace_panic_placeholder: bool) {
+        let target = {
+            let mut inner = self.lock();
+            if inner.cause.is_none()
+                || (replace_panic_placeholder
+                    && matches!(
+                        &inner.cause,
+                        Some(TransportError::Io(message)) if message == PANIC_PLACEHOLDER
+                    ))
+            {
+                inner.cause = Some(error.clone());
+            }
+            if inner.reported {
+                None
+            } else if let Some(reporter) = inner.reporter.clone() {
+                inner.reported = true;
+                Some((
+                    reporter,
+                    inner.cause.clone().unwrap_or_else(|| error.clone()),
+                ))
+            } else {
+                let retained = inner.cause.clone().unwrap_or_else(|| error.clone());
+                if replace_panic_placeholder {
+                    inner.idle_failure = Some(retained);
+                } else {
+                    inner.idle_failure.get_or_insert(retained);
+                }
+                None
+            }
+        };
+        if let Some((reporter, error)) = target {
+            emit_transport_error(&reporter, &error);
+        }
+    }
+}
+
+fn emit_transport_error(reporter: &TransportReporter, error: &TransportError) {
+    (reporter.emit)(crate::extensions::runtime::ExtensionError {
+        extension_path: reporter.extension_path.clone(),
+        event: "transport".to_owned(),
+        error: error.to_string(),
+        stack: None,
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -156,21 +302,30 @@ impl SupervisedStdio {
     fn new(mut child: tokio::process::Child, grace: Duration) -> Result<Self, TransportError> {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
-        let stderr = child.stderr.is_some();
+        let piped_stderr = child.stderr.is_some();
         let control = control(grace);
         let state = io::supervise(child, control.closing.subscribe());
         let process = ProcessHandle { control, state };
-        if let (Some(stdin), Some(stdout), false) = (stdin, stdout, stderr) {
-            Ok(Self {
+        if piped_stderr {
+            process.shutdown();
+            return Err(TransportError::Io(
+                "piped stderr is unsupported; inherit stderr to preserve diagnostics".to_owned(),
+            ));
+        }
+        match (stdin, stdout) {
+            (Some(stdin), Some(stdout)) => Ok(Self {
                 reader: Some(Box::new(stdout)),
                 writer: Some(Box::new(stdin)),
                 process,
-            })
-        } else {
-            process.shutdown();
-            Err(TransportError::Io(
-                "native child needs piped stdin/stdout and inherited stderr".to_owned(),
-            ))
+            }),
+            (None, _) => {
+                process.shutdown();
+                Err(TransportError::Io("missing piped stdin".to_owned()))
+            }
+            (_, None) => {
+                process.shutdown();
+                Err(TransportError::Io("missing piped stdout".to_owned()))
+            }
         }
     }
 }
@@ -268,16 +423,28 @@ pub(crate) struct Endpoint {
     sender: mpsc::Sender<Charged<Intent>>,
     budget: Budget,
     control: Control,
-    ready: watch::Receiver<bool>,
+    ready: watch::Receiver<ReadyState>,
+    terminal: TerminalState,
 }
 
 impl Endpoint {
+    pub(crate) fn bind_error_reporter(&self, extension_path: String, emit: TransportErrorSink) {
+        self.terminal.bind_reporter(extension_path, emit);
+    }
+
     pub(crate) async fn ready(&self) -> Result<(), TransportError> {
         let mut ready = self.ready.clone();
-        while !*ready.borrow_and_update() {
-            ready.changed().await.map_err(|_| TransportError::Closed)?;
+        loop {
+            let state = ready.borrow_and_update().clone();
+            match state {
+                ReadyState::Ready => return Ok(()),
+                ReadyState::Failed(error) => return Err(error),
+                ReadyState::Pending => {}
+            }
+            if ready.changed().await.is_err() {
+                return Err(self.terminal.or_closed());
+            }
         }
-        Ok(())
     }
 
     pub(crate) async fn declarations(
@@ -286,7 +453,7 @@ impl Endpoint {
         self.ready().await?;
         let (reply, receive) = oneshot::channel();
         self.enqueue(Intent::Declarations { reply }, self.budget.reserve(1024)?)?;
-        Ok(receive.await.map_err(|_| TransportError::Closed)??.value)
+        Ok(receive.await.map_err(|_| self.terminal.or_closed())??.value)
     }
 
     #[cfg(test)]
@@ -322,7 +489,7 @@ impl Endpoint {
     ) -> Result<DispatchTicket, TransportError> {
         let mode = self.control.admission.load(Ordering::SeqCst);
         if mode == 2 {
-            return Err(TransportError::Closed);
+            return Err(self.terminal.or_closed());
         }
         if mode == 1 && target.is_none() {
             return Err(TransportError::Retiring);
@@ -339,7 +506,7 @@ impl Endpoint {
             },
             charge,
         )?;
-        receive.await.map_err(|_| TransportError::Closed)?
+        receive.await.map_err(|_| self.terminal.or_closed())?
     }
 
     fn enqueue(&self, value: Intent, charge: OwnedSemaphorePermit) -> Result<(), TransportError> {
@@ -347,7 +514,7 @@ impl Endpoint {
             .try_send(Charged { value, charge })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => TransportError::Capacity,
-                mpsc::error::TrySendError::Closed(_) => TransportError::Closed,
+                mpsc::error::TrySendError::Closed(_) => self.terminal.or_closed(),
             })
     }
 
@@ -359,6 +526,7 @@ impl Endpoint {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct DispatchResult {
     pub(crate) value: Value,
     pub(crate) outcome: CallbackOutcome,
@@ -366,6 +534,7 @@ pub(crate) struct DispatchResult {
 
 pub(crate) struct DispatchTicket {
     terminal: oneshot::Receiver<Result<Charged<(Value, CallbackOutcome)>, TransportError>>,
+    terminal_state: TerminalState,
     #[cfg_attr(
         not(test),
         expect(
@@ -393,7 +562,7 @@ impl DispatchTicket {
     pub(crate) async fn result(mut self) -> Result<DispatchResult, TransportError> {
         let reply = (&mut self.terminal)
             .await
-            .map_err(|_| TransportError::Closed)?;
+            .map_err(|_| self.terminal_state.or_closed())?;
         self.settled = true;
         let (value, outcome) = reply?.value;
         Ok(DispatchResult { value, outcome })
@@ -474,7 +643,9 @@ impl RequestContext {
             },
             self.endpoint.budget.reserve(1024)?,
         )?;
-        let generation = receive.await.map_err(|_| TransportError::Closed)??;
+        let generation = receive
+            .await
+            .map_err(|_| self.endpoint.terminal.or_closed())??;
         Ok(AppliedRequest {
             context: self.clone(),
             generation,
@@ -632,30 +803,34 @@ impl<'a> Connection<'a> {
         policy: TransportPolicy,
         application: &'a dyn LocalApplication,
     ) -> Result<Self, TransportError> {
-        Self::supervised(
+        Self::supervised_with_terminal(
             SupervisedStdio::new(child, policy.shutdown_grace)?,
             policy,
             application,
+            TerminalState::default(),
         )
     }
 
-    fn supervised(
+    fn supervised_with_terminal(
         mut parts: SupervisedStdio,
         policy: TransportPolicy,
         application: &'a dyn LocalApplication,
+        terminal: TerminalState,
     ) -> Result<Self, TransportError> {
         let reader = parts.reader.take().ok_or(TransportError::Closed)?;
         let writer = parts.writer.take().ok_or(TransportError::Closed)?;
-        Self::connect(
+        Self::connect_with_terminal(
             reader,
             writer,
             policy,
             application,
             parts.process.control.clone(),
             Some(parts.process.state.clone()),
+            terminal,
         )
     }
 
+    #[cfg(test)]
     fn connect(
         reader: Box<dyn AsyncRead + Unpin + Send>,
         writer: Box<dyn AsyncWrite + Unpin + Send>,
@@ -663,6 +838,26 @@ impl<'a> Connection<'a> {
         application: &'a dyn LocalApplication,
         control: Control,
         process: Option<watch::Receiver<io::ProcessState>>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_with_terminal(
+            reader,
+            writer,
+            policy,
+            application,
+            control,
+            process,
+            TerminalState::default(),
+        )
+    }
+
+    fn connect_with_terminal(
+        reader: Box<dyn AsyncRead + Unpin + Send>,
+        writer: Box<dyn AsyncWrite + Unpin + Send>,
+        policy: TransportPolicy,
+        application: &'a dyn LocalApplication,
+        control: Control,
+        process: Option<watch::Receiver<io::ProcessState>>,
+        terminal: TerminalState,
     ) -> Result<Self, TransportError> {
         if policy.queued_intents == 0
             || policy.updates == 0
@@ -675,12 +870,13 @@ impl<'a> Connection<'a> {
         }
         let budget = Budget(Arc::new(Semaphore::new(policy.bytes)));
         let (sender, intents) = mpsc::channel(policy.queued_intents);
-        let (ready, ready_rx) = watch::channel(false);
+        let (ready, ready_rx) = watch::channel(ReadyState::Pending);
         let endpoint = Endpoint {
             sender,
             budget: budget.clone(),
             control: control.clone(),
             ready: ready_rx,
+            terminal: terminal.clone(),
         };
         let driver = Driver {
             application,
@@ -688,6 +884,7 @@ impl<'a> Connection<'a> {
             intents,
             ready,
             control,
+            terminal,
             process,
             reader: io::Reader::new(reader, policy.frame_bytes, budget.clone()),
             writer: io::Writer::new(writer, budget.clone()),
@@ -729,8 +926,9 @@ pub(crate) struct Driver<'a> {
     application: &'a dyn LocalApplication,
     endpoint: Endpoint,
     intents: mpsc::Receiver<Charged<Intent>>,
-    ready: watch::Sender<bool>,
+    ready: watch::Sender<ReadyState>,
     control: Control,
+    terminal: TerminalState,
     process: Option<watch::Receiver<io::ProcessState>>,
     reader: io::Reader,
     writer: io::Writer,
@@ -742,11 +940,52 @@ pub(crate) struct Driver<'a> {
 
 impl Drop for Driver<'_> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let error = TransportError::Io(PANIC_PLACEHOLDER.to_owned());
+            self.record_terminal_failure(&error);
+            if !self.state.calls.is_empty() {
+                self.terminal.mark_dispatch_notified();
+            }
+        }
         self.control.shutdown();
     }
 }
 
 impl Driver<'_> {
+    fn record_terminal_failure(&self, error: &TransportError) {
+        self.terminal.record_cause(error);
+        self.ready.send_replace(ReadyState::Failed(error.clone()));
+    }
+
+    fn close_pending_ready(&self) {
+        self.ready.send_if_modified(|state| {
+            if matches!(state, ReadyState::Pending) {
+                *state = ReadyState::Failed(self.terminal.or_closed());
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn is_expected_stop(&self) -> bool {
+        let mode = self.control.admission.load(Ordering::SeqCst);
+        mode == 2 || (mode == 1 && self.state.calls.is_empty())
+    }
+
+    fn process_exit_error(&mut self) -> TransportError {
+        match self
+            .process
+            .as_mut()
+            .map(|process| *process.borrow_and_update())
+        {
+            Some(io::ProcessState::ReapFailed) => {
+                TransportError::Io("child reaper wait failed".to_owned())
+            }
+            _ => TransportError::Io("child exited unexpectedly".to_owned()),
+        }
+    }
+
     /// The driver must be polled wherever handle work is awaited.
     #[cfg(test)]
     pub(crate) async fn drive_until<F: Future>(
@@ -762,9 +1001,15 @@ impl Driver<'_> {
                 result = &mut run => result.map(|()| None),
             }
         };
+        let failure = outcome.as_ref().err().cloned();
+        if let Some(error) = &failure {
+            self.record_terminal_failure(error);
+        } else {
+            self.close_pending_ready();
+        }
         self.control.shutdown();
         let (outcome, closed) = if matches!(outcome, Ok(None)) {
-            let finish = self.finish();
+            let finish = self.finish(failure.as_ref());
             tokio::pin!(finish);
             tokio::select! {
                 output = &mut work => (Ok(output), finish.await),
@@ -774,7 +1019,7 @@ impl Driver<'_> {
                 ),
             }
         } else {
-            let closed = self.finish().await;
+            let closed = self.finish(failure.as_ref()).await;
             (
                 outcome.and_then(|output| output.ok_or(TransportError::Closed)),
                 closed,
@@ -793,8 +1038,14 @@ impl Driver<'_> {
 
     pub(crate) async fn run(mut self) -> Result<Closed, TransportError> {
         let result = self.pump().await;
+        let failure = result.as_ref().err().cloned();
+        if let Some(error) = &failure {
+            self.record_terminal_failure(error);
+        } else {
+            self.close_pending_ready();
+        }
         self.control.shutdown();
-        let report = self.finish().await;
+        let report = self.finish(failure.as_ref()).await;
         result.map(|()| report).map_err(|error| {
             if report.reaped {
                 error
@@ -804,12 +1055,26 @@ impl Driver<'_> {
         })
     }
 
-    async fn finish(&mut self) -> Closed {
+    async fn finish(&mut self, failure: Option<&TransportError>) -> Closed {
         self.jobs.clear();
         self.signals.clear();
-        self.state.interrupt();
+        let interrupt_cause = failure.cloned().unwrap_or(TransportError::Closed);
+        let mut delivered_to_dispatch = self.state.interrupt(&interrupt_cause);
         self.intents.close();
-        while self.intents.try_recv().is_ok() {}
+        while let Ok(intent) = self.intents.try_recv() {
+            if let Intent::Dispatch { reply, .. } = intent.value
+                && !reply.is_closed()
+            {
+                delivered_to_dispatch = true;
+            }
+        }
+        if let Some(error) = failure {
+            if delivered_to_dispatch {
+                self.terminal.mark_dispatch_notified();
+            } else {
+                self.terminal.report_idle_failure(error);
+            }
+        }
         let deadline = (*self.control.closing.borrow()).unwrap_or_else(Instant::now);
         if !self.shutdown_queued {
             let _ = self.send(Frame::Shutdown);
@@ -852,10 +1117,33 @@ impl<'a> Driver<'a> {
             tokio::select! {
                 () = self.control.wake.notified() => {}
                 frame = self.reader.next() => {
-                    let frame = frame?.ok_or_else(|| TransportError::Io("child stdout EOF".into()))?;
-                    self.incoming(frame)?;
+                    match frame {
+                        Ok(Some(frame)) => self.incoming(frame)?,
+                        Ok(None) => {
+                            if self.is_expected_stop() {
+                                self.control.shutdown();
+                                return Ok(());
+                            }
+                            return Err(TransportError::Io("child stdout EOF".into()));
+                        }
+                        Err(error) => {
+                            if self.is_expected_stop() {
+                                self.control.shutdown();
+                                return Ok(());
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
-                result = self.writer.write_one_frame(), if self.writer.pending() => { result?; }
+                result = self.writer.write_one_frame(), if self.writer.pending() => {
+                    if let Err(error) = result {
+                        if self.is_expected_stop() {
+                            self.control.shutdown();
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                }
                 intent = self.intents.recv() => {
                     if let Some(intent) = intent { self.intent(intent.value)?; }
                 }
@@ -884,10 +1172,29 @@ impl<'a> Driver<'a> {
                 }
                 () = async {
                     match &mut self.process {
-                        Some(process) => { let _ = process.changed().await; }
+                        Some(process) => {
+                            if matches!(*process.borrow(), io::ProcessState::Running) {
+                                let _ = process.changed().await;
+                            }
+                        }
                         None => std::future::pending::<()>().await,
                     }
-                } => return Err(TransportError::Io("child exited or reaper failed".into())),
+                } => {
+                    if self.is_expected_stop() {
+                        self.control.shutdown();
+                        return Ok(());
+                    }
+                    let drain_deadline =
+                        Instant::now() + self.control.grace.min(Duration::from_millis(50));
+                    loop {
+                        match tokio::time::timeout_at(drain_deadline, self.reader.next()).await {
+                            Ok(Ok(Some(frame))) => self.incoming(frame)?,
+                            Ok(Ok(None)) | Err(_) => break,
+                            Ok(Err(error)) => return Err(error),
+                        }
+                    }
+                    return Err(self.process_exit_error());
+                }
             }
         }
     }
@@ -971,7 +1278,7 @@ impl<'a> Driver<'a> {
                     .push(self.state.budget.charged((kind, value))?);
             }
             Frame::Ready => {
-                self.ready.send_replace(true);
+                self.ready.send_replace(ReadyState::Ready);
             }
             Frame::DispatchComplete {
                 call,

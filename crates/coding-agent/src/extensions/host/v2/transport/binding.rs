@@ -83,11 +83,8 @@ pub(crate) fn bind(
                                 ScopeCapability::Command(Arc::new(context)),
                             )
                             .await
-                            .map_err(|error| format!("{error:?}"))?;
-                        let reply = ticket
-                            .result()
-                            .await
-                            .map_err(|error| format!("{error:?}"))?;
+                            .map_err(|error| error.to_string())?;
+                        let reply = ticket.result().await.map_err(|error| error.to_string())?;
                         match reply.outcome {
                             CallbackOutcome::Ok => Ok(()),
                             CallbackOutcome::Error(error) => Err(error.message),
@@ -152,11 +149,8 @@ fn bind_events(
                                     .await
                             }
                         }
-                        .map_err(|error| format!("{error:?}"))?;
-                        let reply = ticket
-                            .result()
-                            .await
-                            .map_err(|error| format!("{error:?}"))?;
+                        .map_err(|error| error.to_string())?;
+                        let reply = ticket.result().await.map_err(|error| error.to_string())?;
                         match reply.outcome {
                             CallbackOutcome::Ok => result_from_wire(&channel, &reply.value)
                                 .map_err(|error| error.to_string()),

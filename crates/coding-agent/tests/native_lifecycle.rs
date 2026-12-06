@@ -633,6 +633,10 @@ async fn native_handshake_refusal_retains_real_child_reaping() {
     assert_eq!(loads.len(), 1);
     assert_eq!(loads[0].len(), 1, "{loads:?}");
     assert!(loads[0][0].contains("native handshake failed"), "{loads:?}");
+    assert!(
+        loads[0][0].contains("wrong handshake phase or version"),
+        "{loads:?}"
+    );
     drop(loads);
     package.assert_reaped(&lifecycle, 1);
 }

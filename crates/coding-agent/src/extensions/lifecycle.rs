@@ -69,7 +69,7 @@ impl NativeLifecycleRoute {
         self.context
             .applied()
             .await
-            .map_err(|error| AgentSessionRuntimeError::Message(format!("{error:?}")))
+            .map_err(|error| AgentSessionRuntimeError::Message(error.to_string()))
     }
 
     pub(crate) async fn setup(

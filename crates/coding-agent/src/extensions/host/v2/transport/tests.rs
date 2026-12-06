@@ -523,16 +523,34 @@ async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_erro
 
 #[tokio::test(flavor = "current_thread")]
 async fn cancellation_interrupts_hung_application_without_callback_deadline() {
-    let application = quiet();
+    struct DropFlag(Rc<Cell<bool>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+    let (started, receive) = oneshot::channel();
+    let started = RefCell::new(Some(started));
+    let dropped = Rc::new(Cell::new(false));
+    let dropped_in_app = dropped.clone();
+    let application = Application {
+        begin: Box::new(move |_| {
+            let started = started.borrow_mut().take().expect("one hung request");
+            let flag = DropFlag(dropped_in_app.clone());
+            Box::pin(async move {
+                let _flag = flag;
+                let _ = started.send(());
+                std::future::pending().await
+            })
+        }),
+    };
     let (Connection { endpoint, driver }, mut peer) =
         connect(&application, TransportPolicy::default());
-    let (started, receive) = oneshot::channel();
     driver.drive_until(async {
         tokio::join!(async {
             started_call(&mut peer).await;
             send(&mut peer, Frame::ServiceCall { access: access(1, 1), request: request(1), service: Service::Context,
                 method: "get_cwd".into(), params: None }).await;
-            let _ = started.send(());
             assert!(matches!(read(&mut peer).await, Frame::CancelScope { scope } if scope == ScopeId::Dispatch(call(1))));
             assert!(matches!(read(&mut peer).await, Frame::ScopeRetired { reason: RetireReason::Cancelled, .. }));
         }, async {
@@ -543,6 +561,7 @@ async fn cancellation_interrupts_hung_application_without_callback_deadline() {
             assert!(matches!(ticket.result().await, Err(TransportError::Cancelled)));
         });
     }).await.expect("drive");
+    assert!(dropped.get(), "cancelled hung application must be dropped");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -716,6 +735,208 @@ async fn piped_stderr_is_rejected_instead_of_silently_discarded() {
         Connection::host(child, TransportPolicy::default(), &application),
         Err(TransportError::Io(message)) if message.contains("inherit stderr")
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn piped_stderr_rejection_supervises_and_reaps_lingering_child() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let pid_file = dir.path().join("pid");
+    let application = quiet();
+    let child = tokio::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os, signal, sys, time; from pathlib import Path; p = Path(sys.argv[1]); tmp = p.with_suffix('.tmp'); tmp.write_text(str(os.getpid())); tmp.replace(p); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+        ])
+        .arg(&pid_file)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("lingering child");
+    let pid: i32 = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("child started");
+    let policy = TransportPolicy {
+        shutdown_grace: Duration::from_millis(200),
+        ..TransportPolicy::default()
+    };
+    assert!(matches!(
+        Connection::host(child, policy, &application),
+        Err(TransportError::Io(message)) if message.contains("inherit stderr")
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Err(nix::errno::Errno::ESRCH)
+            ) && matches!(
+                nix::sys::wait::waitpid(
+                    nix::unistd::Pid::from_raw(pid),
+                    Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+                ),
+                Err(nix::errno::Errno::ECHILD)
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("independent supervisor must kill and reap rejected piped-stderr child");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
+    let application = quiet();
+
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (driver_result, declarations, ()) =
+        tokio::join!(driver.run(), endpoint.declarations(), async {
+            send(
+                &mut peer,
+                Frame::Hello {
+                    protocol_version: 1,
+                    name: "wrong-version".into(),
+                    version: "1".into(),
+                },
+            )
+            .await;
+        });
+    assert!(matches!(
+        declarations,
+        Err(TransportError::Protocol(ref message))
+            if message.contains("wrong handshake phase or version")
+    ));
+    assert!(matches!(driver_result, Err(TransportError::Protocol(_))));
+
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (driver_result, declarations, ()) =
+        tokio::join!(driver.run(), endpoint.declarations(), async {
+            peer.write_all(&[0, 0, 0, 1, 0xff])
+                .await
+                .expect("malformed bytes");
+            peer.flush().await.expect("flush");
+        });
+    assert!(matches!(declarations, Err(TransportError::Protocol(_))));
+    assert!(matches!(driver_result, Err(TransportError::Protocol(_))));
+
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (driver_result, declarations, ()) =
+        tokio::join!(driver.run(), endpoint.declarations(), async {
+            send(
+                &mut peer,
+                Frame::Hello {
+                    protocol_version: 2,
+                    name: "eof".into(),
+                    version: "1".into(),
+                },
+            )
+            .await;
+            let _ = read(&mut peer).await;
+            peer.shutdown().await.expect("eof");
+        });
+    assert!(matches!(
+        declarations,
+        Err(TransportError::Io(ref message)) if message.contains("EOF")
+    ));
+    assert!(matches!(driver_result, Err(TransportError::Io(_))));
+
+    let policy = TransportPolicy {
+        declarations: 1,
+        ..TransportPolicy::default()
+    };
+    let (Connection { endpoint, driver }, mut peer) = connect(&application, policy);
+    let (driver_result, declarations, ()) =
+        tokio::join!(driver.run(), endpoint.declarations(), async {
+            send(
+                &mut peer,
+                Frame::Hello {
+                    protocol_version: 2,
+                    name: "capacity".into(),
+                    version: "1".into(),
+                },
+            )
+            .await;
+            let _ = read(&mut peer).await;
+            for _ in 0..2 {
+                send(
+                    &mut peer,
+                    Frame::Declaration {
+                        kind: DeclarationKind::Event,
+                        value: json!("session_start"),
+                    },
+                )
+                .await;
+            }
+        });
+    assert_eq!(declarations, Err(TransportError::Capacity));
+    assert_eq!(driver_result, Err(TransportError::Capacity));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_dispatch_retains_actual_transport_cause_instead_of_closed() {
+    let application = quiet();
+
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (driver_result, ()) = tokio::join!(driver.run(), async {
+        tokio::join!(
+            async {
+                started_call(&mut peer).await;
+                peer.write_all(&[0, 0, 0, 1, 0xff])
+                    .await
+                    .expect("malformed");
+                peer.flush().await.expect("flush");
+            },
+            async {
+                let ticket = ready_command(&endpoint, "boom").await;
+                assert!(matches!(
+                    ticket.result().await,
+                    Err(TransportError::Protocol(_))
+                ));
+                assert!(matches!(
+                    endpoint.command("after".into(), String::new()).await,
+                    Err(TransportError::Protocol(_))
+                ));
+            }
+        );
+    });
+    assert!(matches!(driver_result, Err(TransportError::Protocol(_))));
+
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (driver_result, ()) = tokio::join!(driver.run(), async {
+        tokio::join!(
+            async {
+                started_call(&mut peer).await;
+                peer.shutdown().await.expect("eof");
+            },
+            async {
+                let ticket = ready_command(&endpoint, "eof").await;
+                assert!(matches!(
+                    ticket.result().await,
+                    Err(TransportError::Io(ref message)) if message.contains("EOF")
+                ));
+                assert!(matches!(
+                    endpoint.command("after".into(), String::new()).await,
+                    Err(TransportError::Io(ref message)) if message.contains("EOF")
+                ));
+            }
+        );
+    });
+    assert!(matches!(driver_result, Err(TransportError::Io(_))));
 }
 
 #[tokio::test(flavor = "current_thread")]

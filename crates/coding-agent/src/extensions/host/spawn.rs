@@ -334,10 +334,16 @@ fn install_root(extension_path: &Path) -> Option<PathBuf> {
 pub struct ExtensionLoader {
     backend: NativeExtensionBackend,
     context: SharedContext,
-    listener: Arc<Mutex<Option<ErrorListener>>>,
+    listener: Arc<Mutex<RelaySlot>>,
     cache: Mutex<Cache>,
     handshake_timeout: Duration,
     shutdown_grace: Duration,
+}
+
+#[derive(Default)]
+struct RelaySlot {
+    listener: Option<ErrorListener>,
+    pending: Vec<(String, ExtensionError)>,
 }
 
 #[derive(Default)]
@@ -442,7 +448,7 @@ impl ExtensionLoader {
         Self {
             backend,
             context: SharedContext::default(),
-            listener: Arc::new(Mutex::new(None)),
+            listener: Arc::new(Mutex::new(RelaySlot::default())),
             cache: Mutex::new(Cache::default()),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             shutdown_grace: SHUTDOWN_GRACE,
@@ -472,16 +478,22 @@ impl ExtensionLoader {
             })
             .collect();
 
-        self.retire({
+        let (retired, cwd_changed) = {
             let mut cache = lock(&self.cache);
             if cache.cwd.as_deref() == Some(resolved_cwd.as_str()) {
-                Vec::new()
+                drop(cache);
+                (Vec::new(), false)
             } else {
                 cache.cwd = Some(resolved_cwd.clone());
-                cache.sessions.drain().map(|(_, session)| session).collect()
+                let sessions = cache.sessions.drain().map(|(_, session)| session).collect();
+                drop(cache);
+                (sessions, true)
             }
-        })
-        .await;
+        };
+        self.retire(retired).await;
+        if cwd_changed {
+            lock(&self.listener).pending.clear();
+        }
 
         let mut failures: HashMap<String, String> = HashMap::new();
         for (path, resolved) in &entries {
@@ -543,9 +555,12 @@ impl ExtensionLoader {
         self.retire({
             let mut cache = lock(&self.cache);
             cache.cwd = None;
-            std::mem::take(&mut cache.sessions).into_values().collect()
+            let sessions = std::mem::take(&mut cache.sessions).into_values().collect();
+            drop(cache);
+            sessions
         })
         .await;
+        lock(&self.listener).pending.clear();
     }
 
     /// Shut down the sessions whose paths left the final set.
@@ -555,26 +570,47 @@ impl ExtensionLoader {
             .iter()
             .map(|path| resolve_extension_load_path(path, &resolved_cwd))
             .collect();
-        self.retire({
+        let (retired, same_cwd) = {
             let mut cache = lock(&self.cache);
             if cache.cwd.as_deref() == Some(resolved_cwd.as_str()) {
-                cache
+                let sessions = cache
                     .sessions
                     .extract_if(|resolved, _| !wanted.contains(resolved))
                     .map(|(_, session)| session)
-                    .collect()
+                    .collect();
+                drop(cache);
+                (sessions, true)
             } else {
-                Vec::new()
+                drop(cache);
+                (Vec::new(), false)
             }
-        })
-        .await;
+        };
+        self.retire(retired).await;
+        if same_cwd {
+            lock(&self.listener)
+                .pending
+                .retain(|(resolved, _)| wanted.contains(resolved));
+        }
     }
 
     /// Bind the running session's context and dispatch-error listener; the
     /// spawned sessions read both through the shared slots.
     pub fn bind(&self, context: HandlerContext, listener: Option<ExtensionErrorListener>) {
         *lock(&self.context) = Some(context);
-        *lock(&self.listener) = listener;
+        let pending = {
+            let mut slot = lock(&self.listener);
+            slot.listener.clone_from(&listener);
+            if listener.is_some() {
+                std::mem::take(&mut slot.pending)
+            } else {
+                Vec::new()
+            }
+        };
+        if let Some(listener) = listener {
+            for (_, error) in pending {
+                listener(&error);
+            }
+        }
     }
 
     /// The relay the spawned sessions report through: whatever listener the
@@ -582,9 +618,29 @@ impl ExtensionLoader {
     fn relay(&self) -> ErrorListener {
         let slot = Arc::clone(&self.listener);
         Arc::new(move |error: &ExtensionError| {
-            let listener = lock(&slot).clone();
+            let listener = lock(&slot).listener.clone();
             if let Some(listener) = listener {
                 listener(error);
+            }
+        })
+    }
+
+    fn transport_reporter(&self, resolved: String) -> super::v2::transport::TransportErrorSink {
+        let slot = Arc::clone(&self.listener);
+        Arc::new(move |error: ExtensionError| {
+            let listener = {
+                let mut guard = lock(&slot);
+                let existing = guard.listener.clone();
+                if existing.is_none() {
+                    guard.pending.push((resolved.clone(), error));
+                    drop(guard);
+                    return;
+                }
+                drop(guard);
+                existing
+            };
+            if let Some(listener) = listener {
+                listener(&error);
             }
         })
     }
@@ -605,10 +661,15 @@ impl ExtensionLoader {
             let declarations = match timeout(self.handshake_timeout, endpoint.declarations()).await
             {
                 Ok(Ok(declarations)) => declarations,
-                result => {
+                Ok(Err(error)) => {
+                    endpoint.shutdown();
+                    return Err(SpawnError::new(format!("native handshake failed: {error}")));
+                }
+                Err(_) => {
                     endpoint.shutdown();
                     return Err(SpawnError::new(format!(
-                        "native handshake failed: {result:?}"
+                        "native handshake failed: the extension did not complete its handshake within {}ms",
+                        self.handshake_timeout.as_millis()
                     )));
                 }
             };
@@ -626,6 +687,10 @@ impl ExtensionLoader {
                     return Err(SpawnError::new(error));
                 }
             };
+            endpoint.bind_error_reporter(
+                path.to_owned(),
+                self.transport_reporter(resolved.to_owned()),
+            );
             guard.0.take();
             return Ok(CachedProcess::V2 {
                 endpoint,
