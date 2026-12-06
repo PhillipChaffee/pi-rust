@@ -2118,23 +2118,9 @@ async fn retry_cancellation_and_state_events_cover_checked_out_and_custom_persis
     env.bind().await;
 
     // prepare_retry cancelled via abort_retry exercises retry cancellation and fallback "Unknown error".
-    let err_assistant = AssistantMessage {
-        content: Vec::new(),
-        api: Api::from("openai-completions"),
-        provider: ProviderId("anthropic".into()),
-        model: "claude-sonnet-4-5".into(),
-        response_model: None,
-        response_id: None,
-        provider_thinking_level: None,
-        diagnostics: None,
-        usage: Usage::default(),
-        stop_reason: StopReason::Error,
-        deferred: None,
-        error_message: None,
-        raw_stop_reason: None,
-        end_turn: None,
-        timestamp: 1,
-    };
+    let mut err_assistant = assistant_stop_message(&anthropic_reasoning_model(), "");
+    err_assistant.stop_reason = StopReason::Error;
+    err_assistant.error_message = None;
     {
         let retry_fut = env.session.prepare_retry(&err_assistant);
         tokio::pin!(retry_fut);

@@ -28,19 +28,46 @@ use super::super::{ControllerFixture as Fixture, Registration, RuntimeLifecycle}
 
 type SessionSlot = Arc<Mutex<Option<Arc<AgentSession<InMemorySettingsStorage>>>>>;
 
+fn isolated_loader_options(cwd: String, agent_dir: String) -> DefaultResourceLoaderOptions {
+    DefaultResourceLoaderOptions {
+        cwd,
+        agent_dir,
+        no_extensions: true,
+        no_skills: true,
+        no_prompt_templates: true,
+        no_themes: true,
+        no_context_files: true,
+        ..DefaultResourceLoaderOptions::default()
+    }
+}
+
+fn spawn_noop_handle(
+    runtime: AgentSessionRuntime<InMemorySettingsStorage>,
+) -> SessionCommandHandle<InMemorySettingsStorage> {
+    SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
+        .expect("owner")
+}
+
 fn factory(
     fail: Arc<AtomicBool>,
     slot: SessionSlot,
+    extensions: Arc<Vec<crate::extensions::api::InlineExtension>>,
+    with_native_loader: bool,
 ) -> CreateAgentSessionRuntimeFactory<InMemorySettingsStorage> {
     Arc::new(move |options| {
         let fail = fail.clone();
         let slot = slot.clone();
+        let extensions = Arc::clone(&extensions);
         Box::pin(async move {
             if fail.load(Ordering::SeqCst) {
                 return Err(CreateAgentSessionError::ModelRuntime(
                     "factory boom".to_owned(),
                 ));
             }
+            let mut loader_opts =
+                isolated_loader_options(options.cwd.clone(), options.agent_dir.clone());
+            loader_opts.extension_factories = (*extensions).clone();
+            loader_opts.no_extensions = !with_native_loader;
             let services = create_agent_session_services(CreateAgentSessionServicesOptions::<
                 InMemorySettingsStorage,
             > {
@@ -48,14 +75,7 @@ fn factory(
                 cwd: options.cwd,
                 agent_dir: Some(options.agent_dir),
                 offline: true,
-                resource_loader_options: Some(DefaultResourceLoaderOptions {
-                    no_extensions: true,
-                    no_skills: true,
-                    no_prompt_templates: true,
-                    no_themes: true,
-                    no_context_files: true,
-                    ..DefaultResourceLoaderOptions::default()
-                }),
+                resource_loader_options: Some(loader_opts),
                 ..CreateAgentSessionServicesOptions::default()
             })
             .await
@@ -92,27 +112,41 @@ fn factory(
     })
 }
 
+async fn create_test_runtime(
+    fail: Arc<AtomicBool>,
+    slot: SessionSlot,
+    extensions: Vec<crate::extensions::api::InlineExtension>,
+    with_native_loader: bool,
+) -> (
+    tempfile::TempDir,
+    RuntimeLifecycle,
+    AgentSessionRuntime<InMemorySettingsStorage>,
+) {
+    let root = tempfile::tempdir().expect("fixture root");
+    let cwd = root.path().display().to_string();
+    let lifecycle = RuntimeLifecycle::new();
+    let runtime = create_agent_session_runtime(
+        factory(fail, slot, Arc::new(extensions), with_native_loader),
+        CreateAgentSessionRuntimeOptions {
+            lifecycle: lifecycle.clone(),
+            cwd: cwd.clone(),
+            agent_dir: root.path().join("agent").display().to_string(),
+            session_manager: SessionManager::in_memory(Some(&cwd), None, None).expect("manager"),
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("runtime");
+    (root, lifecycle, runtime)
+}
+
 impl Fixture {
     pub(crate) async fn runtime() -> (Self, AgentSessionRuntime<InMemorySettingsStorage>) {
-        let root = tempfile::tempdir().expect("fixture root");
-        let cwd = root.path().display().to_string();
-        let lifecycle = RuntimeLifecycle::new();
         let fail_factory = Arc::new(AtomicBool::new(false));
         let installed = SessionSlot::default();
-        let runtime = create_agent_session_runtime(
-            factory(fail_factory.clone(), installed.clone()),
-            CreateAgentSessionRuntimeOptions {
-                lifecycle: lifecycle.clone(),
-                cwd: cwd.clone(),
-                agent_dir: root.path().join("agent").display().to_string(),
-                session_manager: SessionManager::in_memory(Some(&cwd), None, None)
-                    .expect("manager"),
-                session_start_event: None,
-                project_trust_context: None,
-            },
-        )
-        .await
-        .expect("runtime");
+        let (root, lifecycle, runtime) =
+            create_test_runtime(fail_factory.clone(), installed.clone(), Vec::new(), false).await;
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let notify = entered.clone();
@@ -355,78 +389,13 @@ async fn runtime_with_extensions(
     RuntimeLifecycle,
     AgentSessionRuntime<InMemorySettingsStorage>,
 ) {
-    let root = tempfile::tempdir().expect("tempdir");
-    let cwd = root.path().display().to_string();
-    let agent_dir = root.path().join("agent").display().to_string();
-    let lifecycle = RuntimeLifecycle::new();
-    let ext_factory = Arc::new(extensions);
-    let factory: CreateAgentSessionRuntimeFactory<InMemorySettingsStorage> =
-        Arc::new(move |opts| {
-            let ext_factory = Arc::clone(&ext_factory);
-            Box::pin(async move {
-                let services = create_agent_session_services(CreateAgentSessionServicesOptions::<
-                    InMemorySettingsStorage,
-                > {
-                    lifecycle: opts.lifecycle,
-                    cwd: opts.cwd,
-                    agent_dir: Some(opts.agent_dir),
-                    offline: true,
-                    resource_loader_options: Some(DefaultResourceLoaderOptions {
-                        extension_factories: (*ext_factory).clone(),
-                        no_extensions: !with_native_loader,
-                        no_skills: true,
-                        no_prompt_templates: true,
-                        no_themes: true,
-                        no_context_files: true,
-                        ..DefaultResourceLoaderOptions::default()
-                    }),
-                    ..CreateAgentSessionServicesOptions::default()
-                })
-                .await
-                .expect("services");
-                let result =
-                    create_agent_session_from_services(CreateAgentSessionFromServicesOptions {
-                        services: services.clone(),
-                        session_manager: opts.session_manager,
-                        session_start_event: opts.session_start_event,
-                        model: Some(
-                            pi_ai::providers::catalog::get_builtin_model(
-                                "anthropic",
-                                "claude-sonnet-4-5",
-                            )
-                            .expect("builtin model"),
-                        ),
-                        thinking_level: None,
-                        scoped_models: None,
-                        tools: Some(Vec::new()),
-                        exclude_tools: None,
-                        no_tools: None,
-                        custom_tools: None,
-                    })
-                    .await?;
-                Ok(CreateAgentSessionRuntimeResult {
-                    session: result.session,
-                    extensions_result: result.extensions_result,
-                    model_fallback_message: result.model_fallback_message,
-                    diagnostics: services.diagnostics.clone(),
-                    services,
-                })
-            })
-        });
-    let runtime = create_agent_session_runtime(
-        factory,
-        CreateAgentSessionRuntimeOptions {
-            lifecycle: lifecycle.clone(),
-            cwd: cwd.clone(),
-            agent_dir,
-            session_manager: SessionManager::in_memory(Some(&cwd), None, None).expect("manager"),
-            session_start_event: None,
-            project_trust_context: None,
-        },
+    create_test_runtime(
+        Arc::new(AtomicBool::new(false)),
+        SessionSlot::default(),
+        extensions,
+        with_native_loader,
     )
     .await
-    .expect("runtime");
-    (root, lifecycle, runtime)
 }
 
 fn barrier_extension(
@@ -466,9 +435,7 @@ async fn controller_rejects_stale_origins_checked_out_reload_and_stopping_snapsh
 
     let (_root, lifecycle, runtime) = runtime_with_extensions(Vec::new(), true).await;
     let initial = runtime.session().clone();
-    let handle =
-        SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
-            .expect("owner");
+    let handle = spawn_noop_handle(runtime);
     let stale = handle.command_context_factory(&initial)(Arc::new(|| Err("stale origin".into())));
 
     assert_eq!(
@@ -521,9 +488,7 @@ async fn controller_rejects_stale_origins_checked_out_reload_and_stopping_snapsh
 
     // Stopping lifecycle is observed immediately by state_snapshot and current_session before owner wakes.
     let (_root2, lifecycle2, runtime2) = runtime_with_extensions(Vec::new(), false).await;
-    let handle2 =
-        SessionCommandHandle::spawn(runtime2, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
-            .expect("owner2");
+    let handle2 = spawn_noop_handle(runtime2);
     lifecycle2.begin_forced(RuntimeStopReason::Requested);
     assert!(matches!(
         handle2.state_snapshot(),
@@ -574,8 +539,7 @@ async fn controller_interrupts_fork_switch_navigate_reload_and_drops_queued_repl
     )
     .await;
     let entry_id = seed_two_user_entries(rt1.session());
-    let h1 = SessionCommandHandle::spawn(rt1, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
-        .expect("h1");
+    let h1 = spawn_noop_handle(rt1);
     {
         let fork_fut = h1.fork(entry_id, None, None);
         let queued_fut = h1.new_session(NewSessionOptions::default());
@@ -616,9 +580,7 @@ async fn controller_interrupts_fork_switch_navigate_reload_and_drops_queued_repl
         } else {
             String::new()
         };
-        let handle =
-            SessionCommandHandle::spawn(rt, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
-                .expect("owner");
+        let handle = spawn_noop_handle(rt);
         {
             let work = async {
                 match kind {
@@ -697,8 +659,7 @@ async fn controller_settle_and_publish_ready_reject_concurrent_stop() {
     )
     .await;
     *stop_slot.lock().expect("slot") = Some(lc3);
-    let h3 = SessionCommandHandle::spawn(rt3, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
-        .expect("h3");
+    let h3 = spawn_noop_handle(rt3);
     assert_eq!(
         h3.new_session(NewSessionOptions::default())
             .await
@@ -726,8 +687,7 @@ async fn controller_settle_and_publish_ready_reject_concurrent_stop() {
         .await
         .expect("bind");
     *reload_slot.lock().expect("slot") = Some(lc4);
-    let h4 = SessionCommandHandle::spawn(rt4, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
-        .expect("h4");
+    let h4 = spawn_noop_handle(rt4);
     assert_eq!(
         h4.reload().await.expect_err("stopping on publish_ready"),
         "Session runtime is closed"
@@ -971,21 +931,9 @@ async fn resource_loader_rejects_stopping_and_mismatched_lifecycles() {
 
     let stopped = RuntimeLifecycle::new();
     stopped.begin_forced(RuntimeStopReason::Requested);
-    let mut stopping_loader = DefaultResourceLoader::new(
-        DefaultResourceLoaderOptions {
-            cwd: cwd.clone(),
-            agent_dir: agent_dir.clone(),
-            additional_extension_paths: vec![ext_path.clone()],
-            no_extensions: true,
-            no_skills: true,
-            no_prompt_templates: true,
-            no_themes: true,
-            no_context_files: true,
-            ..DefaultResourceLoaderOptions::default()
-        },
-        settings(),
-        stopped,
-    );
+    let mut stop_opts = isolated_loader_options(cwd.clone(), agent_dir.clone());
+    stop_opts.additional_extension_paths = vec![ext_path.clone()];
+    let mut stopping_loader = DefaultResourceLoader::new(stop_opts, settings(), stopped);
     stopping_loader.reload(None).await;
     let ext_errors = stopping_loader.get_extensions().errors;
     drop(stopping_loader);
@@ -996,22 +944,11 @@ async fn resource_loader_rejects_stopping_and_mismatched_lifecycles() {
     let loader_lc = RuntimeLifecycle::new();
     NativeHostRuntime::new(host_lc)
         .run(|client| async move {
-            let mut mismatch_loader = DefaultResourceLoader::new(
-                DefaultResourceLoaderOptions {
-                    cwd,
-                    agent_dir,
-                    additional_extension_paths: vec![ext_path],
-                    native_extension_backend: NativeExtensionBackend::InactiveV2(client),
-                    no_extensions: true,
-                    no_skills: true,
-                    no_prompt_templates: true,
-                    no_themes: true,
-                    no_context_files: true,
-                    ..DefaultResourceLoaderOptions::default()
-                },
-                settings(),
-                loader_lc,
-            );
+            let mut mismatch_opts = isolated_loader_options(cwd, agent_dir);
+            mismatch_opts.additional_extension_paths = vec![ext_path];
+            mismatch_opts.native_extension_backend = NativeExtensionBackend::InactiveV2(client);
+            let mut mismatch_loader =
+                DefaultResourceLoader::new(mismatch_opts, settings(), loader_lc);
             mismatch_loader.reload(None).await;
             let errs = mismatch_loader.get_extensions().errors;
             drop(mismatch_loader);
@@ -1051,46 +988,38 @@ async fn resource_loader_resolves_staged_theme_symlinks_and_source_info_edges() 
     std::fs::create_dir_all(&synthetic_dir).expect("dir theme");
     let synthetic_dir_str = synthetic_dir.display().to_string();
 
+    let mut staged_opts = isolated_loader_options(cwd, agent_dir);
+    staged_opts.additional_theme_paths = vec![themes_dir_str.clone(), themes_dir_str];
+    staged_opts.skills_override = Some(Box::new(|mut loaded| {
+        let dummy_info = SourceInfo {
+            path: String::new(),
+            source: "local".into(),
+            scope: SourceScope::Temporary,
+            origin: SourceOrigin::TopLevel,
+            base_dir: None,
+        };
+        for (name, file_path) in [("empty", ""), ("anon", "<>")] {
+            loaded.skills.push(Skill {
+                name: name.into(),
+                description: "d".into(),
+                file_path: file_path.into(),
+                base_dir: String::new(),
+                source_info: dummy_info.clone(),
+                disable_model_invocation: false,
+            });
+        }
+        loaded
+    }));
+    staged_opts.themes_override = Some(Box::new(move |mut loaded| {
+        loaded.themes.push(ThemeHandle {
+            name: Some("dir-backed".into()),
+            source_path: Some(synthetic_dir_str.clone()),
+            source_info: None,
+        });
+        loaded
+    }));
     let mut staged_loader = DefaultResourceLoader::new(
-        DefaultResourceLoaderOptions {
-            cwd,
-            agent_dir,
-            additional_theme_paths: vec![themes_dir_str.clone(), themes_dir_str],
-            no_extensions: true,
-            no_skills: true,
-            no_prompt_templates: true,
-            no_themes: true,
-            no_context_files: true,
-            skills_override: Some(Box::new(|mut loaded| {
-                let dummy_info = SourceInfo {
-                    path: String::new(),
-                    source: "local".into(),
-                    scope: SourceScope::Temporary,
-                    origin: SourceOrigin::TopLevel,
-                    base_dir: None,
-                };
-                for (name, file_path) in [("empty", ""), ("anon", "<>")] {
-                    loaded.skills.push(Skill {
-                        name: name.into(),
-                        description: "d".into(),
-                        file_path: file_path.into(),
-                        base_dir: String::new(),
-                        source_info: dummy_info.clone(),
-                        disable_model_invocation: false,
-                    });
-                }
-                loaded
-            })),
-            themes_override: Some(Box::new(move |mut loaded| {
-                loaded.themes.push(ThemeHandle {
-                    name: Some("dir-backed".into()),
-                    source_path: Some(synthetic_dir_str.clone()),
-                    source_info: None,
-                });
-                loaded
-            })),
-            ..DefaultResourceLoaderOptions::default()
-        },
+        staged_opts,
         SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default()),
         RuntimeLifecycle::new(),
     );

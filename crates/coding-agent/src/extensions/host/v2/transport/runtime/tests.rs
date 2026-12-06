@@ -922,25 +922,13 @@ async fn normal_retirement_and_owner_shutdown_remain_quiet() {
     assert_cleanup_reaped(&lifecycle, 3, &pids);
 }
 
-#[tokio::test]
-async fn unexpected_local_task_panic_is_not_swallowed_and_still_reaps_child() {
-    struct PanickingApplication;
-    impl LocalApplication for PanickingApplication {
-        #[expect(
-            clippy::panic,
-            reason = "explicitly tests local task panic propagation"
-        )]
-        fn begin(&self, _request: ApplicationRequest) -> LocalFuture<'_, ApplicationCompletion> {
-            panic!("fixture application panic")
-        }
-    }
-
+fn service_hang_peer(name: &str) -> ScriptedPeer {
     let call = CallId::new(1).expect("call");
     let generation = Generation::new(1).expect("generation");
     let scope = ScopeId::Dispatch(call);
     let request = RequestId::new(1).expect("request");
     let mut peer = ScriptedPeer::new();
-    peer.handshake("panic-peer");
+    peer.handshake(name);
     peer.send(&Frame::Ready);
     peer.expect_any();
     peer.send(&Frame::ServiceCall {
@@ -956,6 +944,23 @@ async fn unexpected_local_task_panic_is_not_swallowed_and_still_reaps_child() {
     });
     peer.hang();
     peer.seal();
+    peer
+}
+
+#[tokio::test]
+async fn unexpected_local_task_panic_is_not_swallowed_and_still_reaps_child() {
+    struct PanickingApplication;
+    impl LocalApplication for PanickingApplication {
+        #[expect(
+            clippy::panic,
+            reason = "explicitly tests local task panic propagation"
+        )]
+        fn begin(&self, _request: ApplicationRequest) -> LocalFuture<'_, ApplicationCompletion> {
+            panic!("fixture application panic")
+        }
+    }
+
+    let peer = service_hang_peer("panic-peer");
 
     let lifecycle = RuntimeLifecycle::new();
     let peer_ref = &peer;
@@ -1151,24 +1156,7 @@ async fn native_host_client_rejects_missing_binary_closed_channel_and_dropped_at
 
 #[tokio::test]
 async fn native_host_runtime_combines_cleanup_failure_and_owned_string_task_panic() {
-    let mut panic_peer = ScriptedPeer::new();
-    panic_peer.handshake("string-panic");
-    panic_peer.send(&Frame::Ready);
-    panic_peer.expect_any();
-    let call_id = CallId::new(1).expect("call");
-    panic_peer.send(&Frame::ServiceCall {
-        access: Access {
-            call: call_id,
-            scope: ScopeId::Dispatch(call_id),
-            generation: Generation::new(1).expect("generation"),
-        },
-        request: RequestId::new(1).expect("request"),
-        service: Service::Context,
-        method: "cwd".to_owned(),
-        params: None,
-    });
-    panic_peer.hang();
-    panic_peer.seal();
+    let panic_peer = service_hang_peer("string-panic");
 
     let combined_lifecycle = RuntimeLifecycle::new();
     let inject_lifecycle = combined_lifecycle.clone();

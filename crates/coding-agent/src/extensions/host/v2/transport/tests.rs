@@ -2028,6 +2028,48 @@ async fn setup_driver_with_root_request(
     (driver, root_owner, ticket, peer)
 }
 
+async fn expect_setup_interrupted(
+    driver: &mut Driver<'_>,
+    owner: RequestKey,
+    mgr: ManagerTransfer,
+) {
+    let (tx, rx) = oneshot::channel();
+    expect_intent_err(
+        driver,
+        Intent::Setup {
+            owner,
+            generation: generation(1),
+            manager: mgr,
+            reply: tx,
+        },
+        rx,
+        TransportError::Capacity,
+        TransportError::OwnershipInterrupted,
+    )
+    .await;
+}
+
+async fn expect_continuation_interrupted(
+    driver: &mut Driver<'_>,
+    owner: RequestKey,
+    ctx: ContextSnapshot,
+) {
+    let (tx, rx) = oneshot::channel();
+    expect_intent_err(
+        driver,
+        Intent::Continuation {
+            owner,
+            generation: generation(1),
+            context: Box::new(ctx),
+            reply: tx,
+        },
+        rx,
+        TransportError::Capacity,
+        TransportError::OwnershipInterrupted,
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn state_machine_enforces_budget_limits_across_intents() {
     let application = quiet();
@@ -2051,34 +2093,8 @@ async fn state_machine_enforces_budget_limits_across_intents() {
         TransportError::Capacity,
     )
     .await;
-    let (setup_tx, setup_rx) = oneshot::channel();
-    expect_intent_err(
-        &mut driver,
-        Intent::Setup {
-            owner: root_owner,
-            generation: generation(1),
-            manager: manager(),
-            reply: setup_tx,
-        },
-        setup_rx,
-        TransportError::Capacity,
-        TransportError::OwnershipInterrupted,
-    )
-    .await;
-    let (cont_tx, cont_rx) = oneshot::channel();
-    expect_intent_err(
-        &mut driver,
-        Intent::Continuation {
-            owner: root_owner,
-            generation: generation(1),
-            context: Box::new(snapshot("/cwd")),
-            reply: cont_tx,
-        },
-        cont_rx,
-        TransportError::Capacity,
-        TransportError::OwnershipInterrupted,
-    )
-    .await;
+    expect_setup_interrupted(&mut driver, root_owner, manager()).await;
+    expect_continuation_interrupted(&mut driver, root_owner, snapshot("/cwd")).await;
     drop(drained);
 }
 
@@ -2095,34 +2111,8 @@ async fn state_machine_enforces_frame_limits_across_intents() {
     let large_manager = ManagerTransfer::take(
         SessionManager::in_memory(Some(&large_cwd), None, None).expect("mgr"),
     );
-    let (setup_big_tx, setup_big_rx) = oneshot::channel();
-    expect_intent_err(
-        &mut driver,
-        Intent::Setup {
-            owner: root_owner,
-            generation: generation(1),
-            manager: large_manager,
-            reply: setup_big_tx,
-        },
-        setup_big_rx,
-        TransportError::Capacity,
-        TransportError::OwnershipInterrupted,
-    )
-    .await;
-    let (cont_big_tx, cont_big_rx) = oneshot::channel();
-    expect_intent_err(
-        &mut driver,
-        Intent::Continuation {
-            owner: root_owner,
-            generation: generation(1),
-            context: Box::new(snapshot(&"x".repeat(200))),
-            reply: cont_big_tx,
-        },
-        cont_big_rx,
-        TransportError::Capacity,
-        TransportError::OwnershipInterrupted,
-    )
-    .await;
+    expect_setup_interrupted(&mut driver, root_owner, large_manager).await;
+    expect_continuation_interrupted(&mut driver, root_owner, snapshot(&"x".repeat(200))).await;
 
     driver.state.policy.frame_bytes = 4;
     driver
