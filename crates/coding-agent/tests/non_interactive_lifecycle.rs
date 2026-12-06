@@ -461,8 +461,21 @@ async fn with_session_failure_preserves_current_or_nested_replacement() {
         let fixture = Fixture::new();
         let runtime = build_runtime(&fixture, false, Arc::new(Vec::new)).await;
         let original = Arc::clone(runtime.session());
-        let handle =
-            SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        let handle = SessionCommandHandle::spawn(
+            runtime,
+            Arc::new(|session, handle| {
+                let session = Arc::clone(session);
+                let actions = handle.command_context_factory(&session);
+                Box::pin(async move {
+                    session
+                        .bind_extensions(pi_coding_agent::core::agent_session::ExtensionBindings {
+                            command_context_actions_factory: Some(actions),
+                            ..Default::default()
+                        })
+                        .await
+                })
+            }),
+        );
         let final_id = Arc::new(Mutex::new(None));
         let recorded_id = Arc::clone(&final_id);
         let error = handle
@@ -471,18 +484,21 @@ async fn with_session_failure_preserves_current_or_nested_replacement() {
                     let recorded_id = Arc::clone(&recorded_id);
                     Box::pin(async move {
                         if nested {
-                            ctx.new_session(NewSessionOptions {
-                                with_session: Some(Arc::new(move |ctx| {
-                                    let recorded_id = Arc::clone(&recorded_id);
-                                    Box::pin(async move {
-                                        *recorded_id.lock().unwrap() =
-                                            Some(ctx.session_manager()?.session_id().to_owned());
-                                        Ok(())
-                                    })
-                                })),
-                                ..NewSessionOptions::default()
-                            })
-                            .await?;
+                            let outcome = ctx
+                                .new_session(NewSessionOptions {
+                                    with_session: Some(Arc::new(move |ctx| {
+                                        let recorded_id = Arc::clone(&recorded_id);
+                                        Box::pin(async move {
+                                            *recorded_id.lock().unwrap() = Some(
+                                                ctx.session_manager()?.session_id().to_owned(),
+                                            );
+                                            Ok(())
+                                        })
+                                    })),
+                                    ..NewSessionOptions::default()
+                                })
+                                .await?;
+                            assert!(!outcome.cancelled);
                         } else {
                             *recorded_id.lock().unwrap() =
                                 Some(ctx.session_manager()?.session_id().to_owned());
