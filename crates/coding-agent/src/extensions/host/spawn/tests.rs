@@ -562,3 +562,56 @@ async fn v1_lifecycle_supervision_counts_observed_reaping_and_rejects_post_stop_
     assert!(!after_stop_marker.exists());
     drop(loader);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inactive_v2_handshake_timeout_rejects_and_reaps_silent_child() {
+    use crate::core::runtime_terminal::RuntimeLifecycle;
+    use crate::extensions::host::v2::transport::NativeHostRuntime;
+
+    let dir = TempDir::new().expect("temp dir");
+    let pid_tmp = dir.path().join("silent.pid.tmp");
+    let pid_file = dir.path().join("silent.pid");
+    let script = format!(
+        "#!/bin/sh\nprintf '%d' $$ > '{}' && mv '{}' '{}'\nsleep 30\n",
+        pid_tmp.display(),
+        pid_tmp.display(),
+        pid_file.display(),
+    );
+    let silent = write_executable(dir.path(), "bin/silent-v2", &script);
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let lifecycle = RuntimeLifecycle::new();
+
+    NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| async move {
+            let mut loader =
+                ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
+            loader.handshake_timeout = Duration::from_millis(250);
+            let result = loader
+                .load(&[silent.to_string_lossy().into_owned()], &cwd, None)
+                .await;
+            drop(loader);
+            assert!(result.extensions.is_empty());
+            assert_eq!(result.errors.len(), 1);
+            assert!(
+                result.errors[0]
+                    .error
+                    .contains("did not complete its handshake within 250ms"),
+                "{:?}",
+                result.errors
+            );
+        })
+        .await
+        .expect("runtime cleans up timed-out silent child");
+
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("pid file")
+        .trim()
+        .parse()
+        .expect("pid");
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 1, "{report:?}");
+    assert_eq!(report.reap_failed, 0);
+    assert_eq!(report.reaping_incomplete, 0);
+    assert_pid_reaped(pid);
+}

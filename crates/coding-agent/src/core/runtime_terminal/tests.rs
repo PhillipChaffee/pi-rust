@@ -282,3 +282,29 @@ async fn completed_cleanup_failures_are_retained_and_rejected() {
         assert_eq!(retained.reaping_incomplete, report.reaping_incomplete);
     }
 }
+
+#[tokio::test]
+async fn runtime_lifecycle_debug_post_stop_registration_and_cleared_access_failure() {
+    let lifecycle = RuntimeLifecycle::new();
+    assert!(format!("{lifecycle:?}").contains("RuntimeLifecycle"));
+    lifecycle.ensure_started().expect("start coordinator");
+    lifecycle
+        .terminal()
+        .report("before_stop", ManagerAccessError::CheckedOut);
+    assert_eq!(
+        lifecycle.last_manager_access_failure(),
+        Some(("before_stop", ManagerAccessError::CheckedOut))
+    );
+
+    lifecycle.begin_forced(RuntimeStopReason::Requested);
+    assert_eq!(lifecycle.last_manager_access_failure(), None);
+    let _ = lifecycle.finished().await;
+
+    // Registering a dialog after stop immediately spawns its cleanup on the current runtime.
+    let notified = Arc::new(tokio::sync::Notify::new());
+    let wake = Arc::clone(&notified);
+    let _late = lifecycle.register_dialogs(Arc::new(move || wake.notify_one()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), notified.notified())
+        .await
+        .expect("late registration cleanup runs immediately");
+}

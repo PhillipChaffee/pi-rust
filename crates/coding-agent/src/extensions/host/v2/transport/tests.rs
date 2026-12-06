@@ -1549,3 +1549,1299 @@ async fn generation_advance_denies_fresh_old_scope_work_but_allows_recorded_sett
     })
     .await;
 }
+
+async fn send_new_session_and_expect_generation(
+    peer: &mut DuplexStream,
+    call_id: u64,
+    req_id: u64,
+    epoch: u64,
+) {
+    send(
+        peer,
+        Frame::LifecycleCall {
+            access: access(call_id, epoch),
+            request: request(req_id),
+            action: LifecycleAction::NewSession {
+                parent_session: None,
+                setup: None,
+                with_session: None,
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        read(peer).await,
+        Frame::GenerationAdvanced { previous, current }
+            if previous == generation(epoch) && current == generation(epoch + 1)
+    ));
+}
+
+fn stale_epoch_probe_app(
+    first_applied: oneshot::Sender<()>,
+    second_applied: oneshot::Sender<()>,
+    release_first: oneshot::Receiver<()>,
+    checks: Rc<RefCell<Vec<&'static str>>>,
+) -> Application {
+    let first_applied = RefCell::new(Some(first_applied));
+    let second_applied = RefCell::new(Some(second_applied));
+    let release_first = RefCell::new(Some(release_first));
+    Application {
+        begin: Box::new(move |request| match request {
+            ApplicationRequest::Lifecycle { context, .. } => {
+                let first_release = release_first.borrow_mut().take();
+                let first_done = first_applied.borrow_mut().take();
+                let second_done = if first_release.is_none() {
+                    second_applied.borrow_mut().take()
+                } else {
+                    None
+                };
+                let checks = Rc::clone(&checks);
+                Box::pin(async move {
+                    if let Some(release) = first_release {
+                        let applied_1 = context.applied().await.expect("first applied");
+                        let applied_2 = context.applied().await.expect("idempotent applied");
+                        assert_eq!(applied_1.generation, applied_2.generation);
+                        assert!(matches!(
+                            applied_1
+                                .setup(manager())
+                                .await
+                                .expect("no-op setup")
+                                .outcome,
+                            CallbackOutcome::Ok
+                        ));
+                        assert!(matches!(
+                            applied_1
+                                .with_session(snapshot("/cwd"))
+                                .await
+                                .expect("no-op continuation"),
+                            CallbackOutcome::Ok
+                        ));
+                        checks.borrow_mut().push("applied_and_absent_callbacks");
+                        if let Some(done) = first_done {
+                            let _ = done.send(());
+                        }
+                        release.await.expect("release first");
+                        assert_eq!(
+                            applied_1.setup(manager()).await.expect_err("stale setup"),
+                            TransportError::OwnershipInterrupted
+                        );
+                        assert_eq!(
+                            applied_1
+                                .with_session(snapshot("/cwd"))
+                                .await
+                                .expect_err("stale continuation"),
+                            TransportError::OwnershipInterrupted
+                        );
+                        checks.borrow_mut().push("stale_callbacks_interrupted");
+                    } else {
+                        assert_eq!(
+                            context.applied().await.expect("second").generation,
+                            generation(3)
+                        );
+                        if let Some(done) = second_done {
+                            let _ = done.send(());
+                        }
+                    }
+                    ApplicationCompletion::Lifecycle(Ok(LifecycleValue::Replacement {
+                        cancelled: false,
+                    }))
+                })
+            }
+            ApplicationRequest::Service { context, .. } => {
+                let checks = Rc::clone(&checks);
+                Box::pin(async move {
+                    assert_eq!(
+                        context.applied().await.err(),
+                        Some(TransportError::Cancelled)
+                    );
+                    checks.borrow_mut().push("service_applied_cancelled");
+                    ApplicationCompletion::Service(ServiceReply {
+                        value: Value::Null,
+                        outcome: CallbackOutcome::Ok,
+                        signal: None,
+                    })
+                })
+            }
+        }),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn state_machine_handles_applied_idempotency_absent_callbacks_and_stale_epochs() {
+    let (first_applied_tx, first_applied_rx) = oneshot::channel::<()>();
+    let (second_applied_tx, second_applied_rx) = oneshot::channel::<()>();
+    let (release_first_tx, release_first_rx) = oneshot::channel::<()>();
+    let checks = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let application = stale_epoch_probe_app(
+        first_applied_tx,
+        second_applied_tx,
+        release_first_rx,
+        Rc::clone(&checks),
+    );
+
+    drive_peer(
+        &application,
+        TransportPolicy::default(),
+        async |peer| {
+            started_call(peer).await;
+            let (_, outcome) = service_roundtrip(peer, 1, 1, Service::Context, "cwd").await;
+            assert!(matches!(outcome, CallbackOutcome::Ok));
+            send_new_session_and_expect_generation(peer, 1, 2, 1).await;
+            assert!(matches!(
+                read(peer).await,
+                Frame::Dispatch { call: c, generation: g, .. }
+                    if c == call(2) && g == generation(2)
+            ));
+            send_new_session_and_expect_generation(peer, 2, 3, 2).await;
+            assert!(
+                matches!(read(peer).await, Frame::LifecycleResult { owner: key, .. } if key == owner(2, 3))
+            );
+            finish_call(peer, 2, Value::Null).await;
+            second_applied_rx.await.expect("second applied");
+            release_first_tx.send(()).expect("release first");
+            assert!(
+                matches!(read(peer).await, Frame::LifecycleResult { owner: key, .. } if key == owner(1, 2))
+            );
+            finish_call(peer, 1, Value::Null).await;
+        },
+        async |endpoint| {
+            let first = ready_command(endpoint, "first").await;
+            first_applied_rx.await.expect("first applied");
+            let second = endpoint
+                .command("second".into(), String::new())
+                .await
+                .expect("second command");
+            second.result().await.expect("second result");
+            first.result().await.expect("first result");
+        },
+    )
+    .await
+    .expect("drive state edges");
+    assert_eq!(checks.borrow().len(), 3);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn state_machine_continuation_interrupt_and_signal_retirement_cleanup() {
+    let (signal_tx, signal_rx) = watch::channel(false);
+    let signal_rx = RefCell::new(Some(signal_rx));
+    let application = Application {
+        begin: Box::new(move |request| match request {
+            ApplicationRequest::Lifecycle { context, .. } => Box::pin(async move {
+                let applied = context.applied().await.expect("applied");
+                let outcome = applied
+                    .with_session(snapshot("/next"))
+                    .await
+                    .expect("continuation");
+                assert!(matches!(outcome, CallbackOutcome::Ok));
+                ApplicationCompletion::Lifecycle(Ok(LifecycleValue::Replacement {
+                    cancelled: false,
+                }))
+            }),
+            ApplicationRequest::Service { .. } => {
+                let rx = signal_rx.borrow_mut().take().expect("signal rx");
+                Box::pin(async move {
+                    ApplicationCompletion::Service(ServiceReply {
+                        value: json!(false),
+                        outcome: CallbackOutcome::Ok,
+                        signal: Some(rx),
+                    })
+                })
+            }
+        }),
+    };
+    drive_command(&application, "cont_signal", async |peer| {
+        let (address, continuation) = invoke_switch_continuation(peer).await;
+        send(
+            peer,
+            Frame::ServiceCall {
+                access: continuation,
+                request: request(2),
+                service: Service::Context,
+                method: "get_signal".into(),
+                params: None,
+            },
+        )
+        .await;
+        assert!(matches!(read(peer).await, Frame::ServiceComplete { .. }));
+        assert_eq!(signal_tx.receiver_count(), 1);
+        send(
+            peer,
+            Frame::WithSessionComplete {
+                address,
+                outcome: CallbackOutcome::Ok,
+            },
+        )
+        .await;
+        assert!(matches!(
+            read(peer).await,
+            Frame::ScopeRetired {
+                scope: ScopeId::Continuation(_),
+                reason: RetireReason::Completed,
+            }
+        ));
+        assert_eq!(signal_tx.receiver_count(), 0);
+        assert!(matches!(
+            read(peer).await,
+            Frame::LifecycleResult { owner: key, .. } if key == owner(1, 1)
+        ));
+        finish_call(peer, 1, Value::Null).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn state_machine_continuation_eof_interrupts_pending_callback() {
+    let entered = Rc::new(Cell::new(false));
+    let entered_in_app = Rc::clone(&entered);
+    let interrupt_app = Application {
+        begin: Box::new(move |request| {
+            let entered = Rc::clone(&entered_in_app);
+            Box::pin(async move {
+                let ApplicationRequest::Lifecycle { context, .. } = request else {
+                    panic!("lifecycle");
+                };
+                let applied = context.applied().await.expect("applied");
+                entered.set(true);
+                let _ = applied.with_session(snapshot("/next")).await;
+                ApplicationCompletion::Lifecycle(Err(failure()))
+            })
+        }),
+    };
+    let result = drive_closable_peer(
+        &interrupt_app,
+        TransportPolicy::default(),
+        async |peer| {
+            let open = peer.as_mut().expect("open");
+            started_call(open).await;
+            let _ = invoke_switch_continuation(open).await;
+            drop(peer.take());
+        },
+        async |endpoint| {
+            let err = ready_command(endpoint, "cont_eof")
+                .await
+                .result()
+                .await
+                .expect_err("eof call failure");
+            assert!(matches!(err, TransportError::Io(_)), "{err:?}");
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(TransportError::Io(_))));
+    assert!(entered.get());
+}
+
+fn insert_lifecycle_request(driver: &mut Driver<'_>, call_id: u64) -> RequestKey {
+    let key = owner(call_id, 1);
+    let (abort, _reg) = AbortHandle::new_pair();
+    driver.state.requests.insert(
+        key,
+        state::PendingRequest {
+            access: access(call_id, 1),
+            kind: state::RequestKind::Lifecycle,
+            setup: None,
+            continuation: None,
+            generation: Some(generation(1)),
+            abort,
+        },
+    );
+    key
+}
+
+async fn admit_driver_dispatch(
+    driver: &mut Driver<'_>,
+    operation: Dispatch,
+    target: Option<RequestKey>,
+) -> Result<DispatchTicket, TransportError> {
+    let (reply, rx) = oneshot::channel();
+    driver.intent(Intent::Dispatch {
+        operation,
+        target,
+        capability: None,
+        reply,
+    })?;
+    rx.await.expect("dispatch reply")
+}
+
+fn advance_validator_to_ready(driver: &mut Driver<'_>) {
+    driver
+        .state
+        .validator
+        .accept(
+            Direction::ChildToHost,
+            &Frame::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                name: "direct".into(),
+                version: "1".into(),
+            },
+        )
+        .expect("hello");
+    driver
+        .state
+        .validator
+        .accept(
+            Direction::HostToChild,
+            &Frame::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .expect("welcome");
+    driver
+        .state
+        .validator
+        .accept(Direction::ChildToHost, &Frame::Ready)
+        .expect("ready");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn state_machine_enforces_cancellation_capacity_and_closed_admission() {
+    let application = quiet();
+    let policy = TransportPolicy {
+        roots: 2,
+        frame_bytes: 128,
+        bytes: 64 * 1024,
+        ..TransportPolicy::default()
+    };
+    let (
+        Connection {
+            endpoint,
+            mut driver,
+        },
+        _peer,
+    ) = connect(&application, policy);
+    advance_validator_to_ready(&mut driver);
+
+    let _ticket1 = admit_driver_dispatch(
+        &mut driver,
+        Dispatch::Command {
+            name: "root".into(),
+            args: String::new(),
+        },
+        None,
+    )
+    .await
+    .expect("admit root");
+    let root_owner = insert_lifecycle_request(&mut driver, 1);
+    let _ticket2 = admit_driver_dispatch(
+        &mut driver,
+        Dispatch::Event {
+            channel: "session_start".into(),
+            payload: Value::Null,
+        },
+        Some(root_owner),
+    )
+    .await
+    .expect("admit child");
+    let child_owner = insert_lifecycle_request(&mut driver, 2);
+
+    assert_eq!(
+        admit_driver_dispatch(
+            &mut driver,
+            Dispatch::Command {
+                name: "third".into(),
+                args: String::new(),
+            },
+            None,
+        )
+        .await
+        .err(),
+        Some(TransportError::Capacity)
+    );
+
+    driver.state.calls[&call(1)]
+        .cancelled
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        driver.state.live_request_chain(root_owner).err(),
+        Some(TransportError::Cancelled)
+    );
+    assert_eq!(
+        driver.state.live_request_chain(child_owner).err(),
+        Some(TransportError::Cancelled)
+    );
+    driver.state.calls[&call(1)]
+        .cancelled
+        .store(false, Ordering::SeqCst);
+
+    driver
+        .terminal
+        .record_cause(&TransportError::Protocol("stopped".into()));
+    endpoint.shutdown();
+    for (target, operation) in [
+        (
+            None,
+            Dispatch::Command {
+                name: "after_close".into(),
+                args: String::new(),
+            },
+        ),
+        (
+            Some(root_owner),
+            Dispatch::Event {
+                channel: "session_start".into(),
+                payload: Value::Null,
+            },
+        ),
+    ] {
+        assert_eq!(
+            admit_driver_dispatch(&mut driver, operation, target)
+                .await
+                .err(),
+            Some(TransportError::Protocol("stopped".into()))
+        );
+    }
+}
+
+async fn expect_intent_err<T>(
+    driver: &mut Driver<'_>,
+    intent: Intent,
+    rx: oneshot::Receiver<Result<T, TransportError>>,
+    expected_driver: TransportError,
+    expected_reply: TransportError,
+) {
+    assert_eq!(driver.intent(intent), Err(expected_driver));
+    assert_eq!(rx.await.expect("intent reply").err(), Some(expected_reply));
+}
+
+async fn setup_driver_with_root_request(
+    application: &dyn LocalApplication,
+    frame_bytes: usize,
+) -> (Driver<'_>, RequestKey, DispatchTicket, DuplexStream) {
+    let policy = TransportPolicy {
+        roots: 8,
+        frame_bytes,
+        bytes: 64 * 1024,
+        ..TransportPolicy::default()
+    };
+    let (Connection { mut driver, .. }, peer) = connect(application, policy);
+    advance_validator_to_ready(&mut driver);
+    let ticket = admit_driver_dispatch(
+        &mut driver,
+        Dispatch::Command {
+            name: "root".into(),
+            args: String::new(),
+        },
+        None,
+    )
+    .await
+    .expect("admit root");
+    let root_owner = insert_lifecycle_request(&mut driver, 1);
+    (driver, root_owner, ticket, peer)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn state_machine_enforces_budget_limits_across_intents() {
+    let application = quiet();
+    let (mut driver, root_owner, _ticket, _peer) =
+        setup_driver_with_root_request(&application, 128).await;
+
+    let permits = u32::try_from(driver.state.budget.0.available_permits()).expect("permits");
+    let drained = driver
+        .state
+        .budget
+        .0
+        .clone()
+        .try_acquire_many_owned(permits)
+        .expect("drain budget");
+    let (decl_tx, decl_rx) = oneshot::channel();
+    expect_intent_err(
+        &mut driver,
+        Intent::Declarations { reply: decl_tx },
+        decl_rx,
+        TransportError::Capacity,
+        TransportError::Capacity,
+    )
+    .await;
+    let (setup_tx, setup_rx) = oneshot::channel();
+    expect_intent_err(
+        &mut driver,
+        Intent::Setup {
+            owner: root_owner,
+            generation: generation(1),
+            manager: manager(),
+            reply: setup_tx,
+        },
+        setup_rx,
+        TransportError::Capacity,
+        TransportError::OwnershipInterrupted,
+    )
+    .await;
+    let (cont_tx, cont_rx) = oneshot::channel();
+    expect_intent_err(
+        &mut driver,
+        Intent::Continuation {
+            owner: root_owner,
+            generation: generation(1),
+            context: Box::new(snapshot("/cwd")),
+            reply: cont_tx,
+        },
+        cont_rx,
+        TransportError::Capacity,
+        TransportError::OwnershipInterrupted,
+    )
+    .await;
+    drop(drained);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn state_machine_enforces_frame_limits_across_intents() {
+    let application = quiet();
+    let (mut driver, root_owner, _ticket, _peer) =
+        setup_driver_with_root_request(&application, 128).await;
+
+    let req = driver.state.requests.get_mut(&root_owner).expect("req");
+    req.setup = Some(RegistrationId::new(1).expect("reg"));
+    req.continuation = Some(RegistrationId::new(2).expect("reg"));
+    let large_cwd = format!("/{}", "a".repeat(200));
+    let large_manager = ManagerTransfer::take(
+        SessionManager::in_memory(Some(&large_cwd), None, None).expect("mgr"),
+    );
+    let (setup_big_tx, setup_big_rx) = oneshot::channel();
+    expect_intent_err(
+        &mut driver,
+        Intent::Setup {
+            owner: root_owner,
+            generation: generation(1),
+            manager: large_manager,
+            reply: setup_big_tx,
+        },
+        setup_big_rx,
+        TransportError::Capacity,
+        TransportError::OwnershipInterrupted,
+    )
+    .await;
+    let (cont_big_tx, cont_big_rx) = oneshot::channel();
+    expect_intent_err(
+        &mut driver,
+        Intent::Continuation {
+            owner: root_owner,
+            generation: generation(1),
+            context: Box::new(snapshot(&"x".repeat(200))),
+            reply: cont_big_tx,
+        },
+        cont_big_rx,
+        TransportError::Capacity,
+        TransportError::OwnershipInterrupted,
+    )
+    .await;
+
+    driver.state.policy.frame_bytes = 4;
+    driver
+        .state
+        .requests
+        .get_mut(&root_owner)
+        .expect("req")
+        .generation = None;
+    let (applied_big_tx, applied_big_rx) = oneshot::channel();
+    expect_intent_err(
+        &mut driver,
+        Intent::Applied {
+            owner: root_owner,
+            reply: applied_big_tx,
+        },
+        applied_big_rx,
+        TransportError::Capacity,
+        TransportError::Capacity,
+    )
+    .await;
+    assert_eq!(
+        admit_driver_dispatch(
+            &mut driver,
+            Dispatch::Command {
+                name: "oversize".into(),
+                args: "y".repeat(64),
+            },
+            None,
+        )
+        .await
+        .err(),
+        Some(TransportError::Capacity)
+    );
+}
+
+async fn offline_model_runtime() -> crate::model_runtime::ModelRuntime {
+    use crate::model_runtime::{CreateModelRuntimeOptions, ModelRuntime};
+    use pi_ai::auth::credential_store::InMemoryCredentialStore;
+
+    ModelRuntime::create(CreateModelRuntimeOptions {
+        credentials: Some(Arc::new(InMemoryCredentialStore::default())),
+        models_path: Some(None),
+        allow_model_network: false,
+        refresh_on_create: Some(false),
+        ..CreateModelRuntimeOptions::default()
+    })
+    .await
+    .expect("offline model runtime")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn transport_policy_stdio_and_process_exit_edges() {
+    for (error, expected) in [
+        (TransportError::Closed, "native transport closed"),
+        (TransportError::Retiring, "native transport is retiring"),
+        (TransportError::Cancelled, "native call cancelled"),
+        (
+            TransportError::Capacity,
+            "native transport capacity exceeded",
+        ),
+        (
+            TransportError::OwnershipInterrupted,
+            "native setup ownership interrupted",
+        ),
+        (
+            TransportError::Protocol("bad".into()),
+            "protocol error: bad",
+        ),
+        (TransportError::Io("eof".into()), "io error: eof"),
+        (
+            TransportError::ReapingIncomplete(Box::new(TransportError::Closed)),
+            "native transport closed (child reaping incomplete)",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
+
+    let application = quiet();
+    let (host, _peer) = tokio::io::duplex(64);
+    let (read_half, write_half) = tokio::io::split(host);
+    let ctrl = control(Duration::from_millis(50));
+    assert_eq!(
+        Connection::connect(
+            Box::new(read_half),
+            Box::new(write_half),
+            TransportPolicy {
+                queued_intents: 0,
+                ..TransportPolicy::default()
+            },
+            &application,
+            ctrl.clone(),
+            None,
+        )
+        .err(),
+        Some(TransportError::Capacity)
+    );
+    assert_eq!(ctrl.admission.load(Ordering::SeqCst), 2);
+
+    for (missing_stdin, expected) in [
+        (true, "missing piped stdin"),
+        (false, "missing piped stdout"),
+    ] {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(if missing_stdin {
+                std::process::Stdio::null()
+            } else {
+                std::process::Stdio::piped()
+            })
+            .stdout(if missing_stdin {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stderr(std::process::Stdio::inherit());
+        let child = command.spawn().expect("spawn missing stdio child");
+        let pid = i32::try_from(child.id().expect("pid")).expect("i32 pid");
+        let err = SupervisedStdio::new(child, Duration::from_millis(200))
+            .err()
+            .expect("missing stdio rejected");
+        assert!(
+            matches!(err, TransportError::Io(ref msg) if msg == expected),
+            "{err:?}"
+        );
+        wait_for_pid_reaped(pid).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn process_watch_surfaces_reap_failure_and_unexpected_exit() {
+    let application = quiet();
+    for (state, expected) in [
+        (io::ProcessState::ReapFailed, "child reaper wait failed"),
+        (io::ProcessState::Reaped, "child exited unexpectedly"),
+    ] {
+        let (tx, rx) = watch::channel(io::ProcessState::Running);
+        let handle = ProcessHandle {
+            control: control(Duration::from_millis(50)),
+            state: rx.clone(),
+        };
+        let (host, _peer) = tokio::io::duplex(1024);
+        let (read_half, write_half) = tokio::io::split(host);
+        let Connection { driver, .. } = Connection::connect(
+            Box::new(read_half),
+            Box::new(write_half),
+            TransportPolicy {
+                shutdown_grace: Duration::from_millis(20),
+                ..TransportPolicy::default()
+            },
+            &application,
+            control(Duration::from_millis(20)),
+            Some(rx),
+        )
+        .expect("connect with process watch");
+        let run = driver.run();
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        tx.send(state).expect("publish process state");
+        let err = run.await.expect_err("process exit error");
+        assert!(
+            matches!(err, TransportError::Io(ref msg) if msg == expected),
+            "{err:?}"
+        );
+        if matches!(state, io::ProcessState::ReapFailed) {
+            assert_eq!(
+                handle.finished().await.err(),
+                Some(TransportError::Io("child wait failed".to_owned()))
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn endpoint_queue_and_dropped_driver_retain_terminal_cause() {
+    let application = quiet();
+    let (Connection { endpoint, driver }, _peer) = connect(
+        &application,
+        TransportPolicy {
+            queued_intents: 1,
+            ..TransportPolicy::default()
+        },
+    );
+    let (r1, _rx1) = oneshot::channel();
+    endpoint
+        .enqueue(
+            Intent::Declarations { reply: r1 },
+            endpoint.budget.reserve(1024).expect("charge"),
+        )
+        .expect("first enqueue");
+    let (r2, _rx2) = oneshot::channel();
+    assert_eq!(
+        endpoint.enqueue(
+            Intent::Declarations { reply: r2 },
+            endpoint.budget.reserve(1024).expect("charge"),
+        ),
+        Err(TransportError::Capacity)
+    );
+    driver
+        .terminal
+        .record_cause(&TransportError::Protocol("driver gone".into()));
+    drop(driver);
+    assert_eq!(
+        endpoint.ready().await,
+        Err(TransportError::Protocol("driver gone".into()))
+    );
+    let (r3, _rx3) = oneshot::channel();
+    assert_eq!(
+        endpoint.enqueue(
+            Intent::Declarations { reply: r3 },
+            endpoint.budget.reserve(1024).expect("charge"),
+        ),
+        Err(TransportError::Protocol("driver gone".into()))
+    );
+
+    let (Connection { endpoint, driver }, _peer) =
+        connect(&application, TransportPolicy::default());
+    driver.ready.send_replace(ReadyState::Ready);
+    let request_ctx = RequestContext {
+        endpoint: endpoint.clone(),
+        owner: owner(1, 1),
+        access: access(1, 1),
+        capability: None,
+    };
+    let decl_fut = endpoint.declarations();
+    let disp_fut = endpoint.command("dropped".into(), String::new());
+    let applied_fut = request_ctx.applied();
+    tokio::pin!(decl_fut, disp_fut, applied_fut);
+    assert!(futures_util::poll!(&mut decl_fut).is_pending());
+    assert!(futures_util::poll!(&mut disp_fut).is_pending());
+    assert!(futures_util::poll!(&mut applied_fut).is_pending());
+    driver
+        .terminal
+        .record_cause(&TransportError::Io("dropped driver".into()));
+    drop(driver);
+    let expected = Some(TransportError::Io("dropped driver".into()));
+    assert_eq!(decl_fut.await.err(), expected);
+    assert_eq!(disp_fut.await.err(), expected);
+    assert_eq!(applied_fut.await.err(), expected);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_state_reporter_flush_and_completion_kind_mismatch_edges() {
+    let collect = |terminal: &TerminalState, path: &str| {
+        let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&emitted);
+        terminal.bind_reporter(
+            path.into(),
+            Arc::new(move |error| sink.lock().expect("sink").push(error.error)),
+        );
+        emitted
+    };
+    let pre_bind = TerminalState::default();
+    pre_bind.report_idle_failure(&TransportError::Io("before bind".into()));
+    assert_eq!(
+        *collect(&pre_bind, "ext-a").lock().expect("sink"),
+        vec!["io error: before bind"]
+    );
+    let panic_terminal = TerminalState::default();
+    panic_terminal.record_cause(&TransportError::Io(PANIC_PLACEHOLDER.to_owned()));
+    panic_terminal.report_join_failure(&TransportError::Io("real join boom".into()));
+    assert_eq!(
+        *collect(&panic_terminal, "ext-b").lock().expect("sink"),
+        vec!["io error: real join boom"]
+    );
+    let live_terminal = TerminalState::default();
+    let live_emitted = collect(&live_terminal, "ext-c");
+    live_terminal.report_join_failure(&TransportError::Io("live join boom".into()));
+    assert_eq!(
+        *live_emitted.lock().expect("sink"),
+        vec!["io error: live join boom"]
+    );
+
+    let mismatch_app = Application {
+        begin: Box::new(|_| {
+            Box::pin(async { ApplicationCompletion::Message(CallbackOutcome::Ok) })
+        }),
+    };
+    let mismatch = drive_peer(
+        &mismatch_app,
+        TransportPolicy::default(),
+        async |peer| {
+            started_call(peer).await;
+            send(
+                peer,
+                Frame::ServiceCall {
+                    access: access(1, 1),
+                    request: request(1),
+                    service: Service::Context,
+                    method: "cwd".into(),
+                    params: None,
+                },
+            )
+            .await;
+            std::future::pending::<()>().await;
+        },
+        async |endpoint| {
+            let err = ready_command(endpoint, "mismatch")
+                .await
+                .result()
+                .await
+                .expect_err("mismatch call failure");
+            assert!(
+                matches!(err, TransportError::Protocol(ref msg) if msg.contains("mismatch")),
+                "{err:?}"
+            );
+            std::future::pending::<()>().await;
+        },
+    )
+    .await;
+    assert!(matches!(
+        mismatch,
+        Err(TransportError::Protocol(ref msg)) if msg.contains("mismatch")
+    ));
+}
+
+struct StubOkUi;
+
+impl crate::extensions::host::UiCallHandler for StubOkUi {
+    fn call(
+        &self,
+        method: &str,
+        _params: Option<Value>,
+    ) -> pi_ai::types::BoxedFuture<'static, Result<Value, crate::extensions::host::HostCallError>>
+    {
+        let method = method.to_owned();
+        Box::pin(async move { Ok(json!({ "ui_method": method })) })
+    }
+}
+
+fn build_native_command_cap(
+    model_runtime: &crate::model_runtime::ModelRuntime,
+    ui: Option<Arc<dyn crate::extensions::host::UiCallHandler>>,
+    active: Result<(), &'static str>,
+    usage: Result<Option<crate::extensions::runtime::ContextUsage>, &'static str>,
+    new_session_err: crate::session_manager::ManagerAccessError,
+) -> ScopeCapability {
+    use crate::core::agent_session_runtime::AgentSessionRuntimeError;
+    use crate::extensions::reasons::ExtensionMode;
+    use crate::extensions::runner::{CommandContextActions, ExtensionCommandContext};
+    use crate::extensions::runtime::{ContextActions, HandlerContext};
+    use crate::model_registry::ModelRegistry;
+
+    let mut actions = CommandContextActions::no_ops();
+    actions.new_session = Arc::new(move |_| {
+        Box::pin(async move { Err(AgentSessionRuntimeError::ManagerAccess(new_session_err)) })
+    });
+    let ctx_actions = ContextActions {
+        get_context_usage: Some(Arc::new(move || usage.clone().map_err(str::to_owned))),
+        ..ContextActions::default()
+    };
+    let handler = HandlerContext::new(
+        "/native-cwd".to_owned(),
+        ExtensionMode::Rpc,
+        ui,
+        SessionManager::in_memory(Some("/native-cwd"), None, None).expect("manager"),
+        ModelRegistry::new(model_runtime.clone()),
+        Arc::new(move || active.map_err(str::to_owned)),
+        Arc::new(ctx_actions),
+    );
+    ScopeCapability::Command(Arc::new(ExtensionCommandContext::new(handler, actions)))
+}
+
+async fn service_roundtrip(
+    peer: &mut DuplexStream,
+    call_id: u64,
+    req_id: u64,
+    service: Service,
+    method: &str,
+) -> (Value, CallbackOutcome) {
+    send(
+        peer,
+        Frame::ServiceCall {
+            access: access(call_id, 1),
+            request: request(req_id),
+            service,
+            method: method.into(),
+            params: None,
+        },
+    )
+    .await;
+    let Frame::ServiceComplete { value, outcome, .. } = read(peer).await else {
+        panic!("service complete");
+    };
+    (value, outcome)
+}
+
+async fn new_session_error_code(peer: &mut DuplexStream, call_id: u64, req_id: u64) -> String {
+    send(
+        peer,
+        Frame::LifecycleCall {
+            access: access(call_id, 1),
+            request: request(req_id),
+            action: LifecycleAction::NewSession {
+                parent_session: None,
+                setup: None,
+                with_session: None,
+            },
+        },
+    )
+    .await;
+    let Frame::LifecycleError { error, .. } = read(peer).await else {
+        panic!("lifecycle error");
+    };
+    error.code
+}
+
+async fn assert_service_err(
+    peer: &mut DuplexStream,
+    call_id: u64,
+    req_id: u64,
+    service: Service,
+    method: &str,
+    code: &str,
+    message_fragment: &str,
+) {
+    let (_, out) = service_roundtrip(peer, call_id, req_id, service, method).await;
+    assert!(
+        matches!(out, CallbackOutcome::Error(e) if e.code == code && e.message.contains(message_fragment))
+    );
+}
+
+async fn drive_native_application_peer(peer: &mut DuplexStream) {
+    handshake(peer).await;
+    assert!(matches!(read(peer).await, Frame::Dispatch { call: c, .. } if c == call(1)));
+    let (val, out) = service_roundtrip(peer, 1, 1, Service::Context, "cwd").await;
+    assert!(matches!(out, CallbackOutcome::Ok) && val == json!("/native-cwd"));
+    assert_service_err(
+        peer,
+        1,
+        2,
+        Service::Context,
+        "get_signal",
+        "unsupported_inactive_slice",
+        "",
+    )
+    .await;
+    let (val, out) = service_roundtrip(peer, 1, 3, Service::Context, "get_context_usage").await;
+    assert!(matches!(out, CallbackOutcome::Ok) && val["tokens"] == json!(42));
+    let (val, out) = service_roundtrip(peer, 1, 4, Service::Ui, "notify").await;
+    assert!(matches!(out, CallbackOutcome::Ok) && val == json!({ "ui_method": "notify" }));
+    assert_eq!(
+        new_session_error_code(peer, 1, 5).await,
+        "manager_checked_out"
+    );
+    finish_call(peer, 1, Value::Null).await;
+
+    assert!(matches!(read(peer).await, Frame::Dispatch { call: c, .. } if c == call(2)));
+    assert_service_err(
+        peer,
+        2,
+        6,
+        Service::Ui,
+        "notify",
+        "unsupported",
+        "No UI is bound",
+    )
+    .await;
+    assert_service_err(
+        peer,
+        2,
+        7,
+        Service::Context,
+        "get_context_usage",
+        "runtime_error",
+        "manager checked out",
+    )
+    .await;
+    assert_eq!(
+        new_session_error_code(peer, 2, 8).await,
+        "ownership_interrupted"
+    );
+    finish_call(peer, 2, Value::Null).await;
+
+    assert!(matches!(read(peer).await, Frame::Dispatch { call: c, .. } if c == call(3)));
+    assert_service_err(peer, 3, 9, Service::Ui, "notify", "stale", "context stale").await;
+    finish_call(peer, 3, Value::Null).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_application_dispatches_context_ui_and_maps_manager_access_errors() {
+    use crate::extensions::runtime::ContextUsage;
+    use crate::session_manager::ManagerAccessError;
+
+    let model_runtime = offline_model_runtime().await;
+    let application = application::NativeApplication {
+        connection: Arc::new(()),
+    };
+    let caps = [
+        (
+            "ok",
+            build_native_command_cap(
+                &model_runtime,
+                Some(Arc::new(StubOkUi)),
+                Ok(()),
+                Ok(Some(ContextUsage {
+                    tokens: Some(42),
+                    context_window: 1000,
+                    percent: Some(4.2),
+                })),
+                ManagerAccessError::CheckedOut,
+            ),
+        ),
+        (
+            "no_ui",
+            build_native_command_cap(
+                &model_runtime,
+                None,
+                Ok(()),
+                Err("manager checked out"),
+                ManagerAccessError::OwnershipInterrupted,
+            ),
+        ),
+        (
+            "stale",
+            build_native_command_cap(
+                &model_runtime,
+                Some(Arc::new(StubOkUi)),
+                Err("context stale"),
+                Ok(None),
+                ManagerAccessError::CheckedOut,
+            ),
+        ),
+    ];
+
+    drive_peer(
+        &application,
+        TransportPolicy::default(),
+        async |peer| drive_native_application_peer(peer).await,
+        async |endpoint| {
+            endpoint.ready().await.expect("ready");
+            for (name, cap) in caps {
+                endpoint
+                    .dispatch_scoped(
+                        Dispatch::Command {
+                            name: name.into(),
+                            args: String::new(),
+                        },
+                        cap,
+                    )
+                    .await
+                    .expect("dispatch")
+                    .result()
+                    .await
+                    .expect("result");
+            }
+        },
+    )
+    .await
+    .expect("drive native application");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_lifecycle_route_debug_and_closed_installed_error() {
+    use crate::core::agent_session_runtime::AgentSessionRuntimeError;
+    use crate::extensions::lifecycle::NativeLifecycleRoute;
+
+    let quiet_app = quiet();
+    let (Connection { endpoint, driver }, _peer) = connect(&quiet_app, TransportPolicy::default());
+    drop(driver);
+    let route = NativeLifecycleRoute::new(
+        RequestContext {
+            endpoint,
+            owner: owner(1, 1),
+            access: access(1, 1),
+            capability: None,
+        },
+        Arc::new(()),
+    );
+    assert!(format!("{route:?}").contains("NativeLifecycleRoute"));
+    assert!(matches!(
+        route.installed().await,
+        Err(AgentSessionRuntimeError::Message(ref msg)) if msg.contains("closed")
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_binding_rejects_unsupported_declarations() {
+    let quiet_app = quiet();
+    let (Connection { endpoint, .. }, _peer) = connect(&quiet_app, TransportPolicy::default());
+    let connection = Arc::new(());
+    let listener: crate::extensions::runner::ExtensionErrorListener = Arc::new(|_| {});
+    for (decl, expected) in [
+        (
+            (DeclarationKind::Event, json!("tool_call")),
+            "unsupported native event channel",
+        ),
+        ((DeclarationKind::Command, json!({})), "name"),
+        (
+            (DeclarationKind::Tool, json!({"name": "bad"})),
+            "unsupported native declaration family",
+        ),
+    ] {
+        let err = binding::bind("ext", "/ext", &endpoint, &connection, vec![decl], &listener)
+            .expect_err("rejected declaration");
+        assert!(err.contains(expected), "expected {expected} in {err}");
+    }
+}
+
+async fn reply_to_dispatches(peer: &mut DuplexStream, replies: [(u64, Value, CallbackOutcome); 3]) {
+    handshake(peer).await;
+    for (id, result, outcome) in replies {
+        assert!(matches!(read(peer).await, Frame::Dispatch { call: c, .. } if c == call(id)));
+        send(
+            peer,
+            Frame::DispatchComplete {
+                call: call(id),
+                result,
+                outcome,
+            },
+        )
+        .await;
+        retired(peer, id).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_binding_reports_peer_wire_and_closed_handler_failures() {
+    use crate::extensions::events::ExtensionEvent;
+    use crate::extensions::reasons::{ExtensionMode, SessionShutdownReason};
+    use crate::extensions::results::HandlerResult;
+    use crate::extensions::runner::{CommandContextActions, ExtensionCommandContext};
+    use crate::extensions::runtime::{ContextActions, ExtensionError, HandlerContext};
+    use crate::model_registry::ModelRegistry;
+
+    let quiet_app = quiet();
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&quiet_app, TransportPolicy::default());
+    let errors: Arc<Mutex<Vec<ExtensionError>>> = Arc::default();
+    let sink = Arc::clone(&errors);
+    let listener: crate::extensions::runner::ExtensionErrorListener =
+        Arc::new(move |error: &ExtensionError| sink.lock().expect("errors").push(error.clone()));
+    let extension = binding::bind(
+        "ext",
+        "/ext",
+        &endpoint,
+        &Arc::new(()),
+        vec![
+            (DeclarationKind::Event, json!("session_before_switch")),
+            (
+                DeclarationKind::Command,
+                json!({ "name": "boom", "description": "fails" }),
+            ),
+        ],
+        &listener,
+    )
+    .expect("valid binding");
+
+    let handler_ctx = HandlerContext::new(
+        "/ext".to_owned(),
+        ExtensionMode::Rpc,
+        None,
+        SessionManager::in_memory(Some("/ext"), None, None).expect("manager"),
+        ModelRegistry::new(offline_model_runtime().await),
+        Arc::new(|| Ok(())),
+        Arc::new(ContextActions::default()),
+    );
+    let make_cmd_ctx =
+        || ExtensionCommandContext::new(handler_ctx.clone(), CommandContextActions::no_ops());
+    let command = extension.commands.lock().expect("commands")[0].clone();
+    let event_handler =
+        extension.handlers.lock().expect("handlers")["session_before_switch"][0].clone();
+    let switch_ev = || ExtensionEvent::SessionBeforeSwitch {
+        reason: SessionShutdownReason::New,
+        target_session_file: None,
+    };
+
+    let remote_err = |code: &str, message: &str| {
+        CallbackOutcome::Error(RemoteError {
+            code: code.into(),
+            message: message.into(),
+            stack: None,
+        })
+    };
+    driver
+        .drive_until(async {
+            tokio::join!(
+                reply_to_dispatches(
+                    &mut peer,
+                    [
+                        (1, Value::Null, remote_err("c", "cmd boom")),
+                        (2, Value::Null, remote_err("e", "evt boom")),
+                        (3, json!(42), CallbackOutcome::Ok),
+                    ],
+                ),
+                async {
+                    endpoint.ready().await.expect("ready");
+                    (command.handler)(String::new(), make_cmd_ctx()).await;
+                    for _ in 0..2 {
+                        assert!(matches!(
+                            event_handler(switch_ev(), handler_ctx.clone()).await,
+                            HandlerResult::None
+                        ));
+                    }
+                }
+            );
+        })
+        .await
+        .expect("drive binding");
+
+    (command.handler)(String::new(), make_cmd_ctx()).await;
+    assert!(matches!(
+        event_handler(switch_ev(), handler_ctx).await,
+        HandlerResult::None
+    ));
+
+    let captured: Vec<(String, String)> = errors
+        .lock()
+        .expect("errors")
+        .iter()
+        .map(|e| (e.event.clone(), e.error.clone()))
+        .collect();
+    assert_eq!(captured.len(), 5, "{captured:?}");
+    assert_eq!(captured[0], ("command".into(), "cmd boom".into()));
+    assert_eq!(
+        captured[1],
+        ("session_before_switch".into(), "evt boom".into())
+    );
+    assert!(captured[2].1.contains("session_before_switch"));
+    assert!(captured[3].1.contains("closed") && captured[4].1.contains("closed"));
+}
