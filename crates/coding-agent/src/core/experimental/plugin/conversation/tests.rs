@@ -12,6 +12,7 @@ use crate::experimental::plugin::{
 mod cleanup;
 mod failure;
 mod lifecycle;
+mod lifetime;
 mod regressions;
 mod rejection;
 mod resources;
