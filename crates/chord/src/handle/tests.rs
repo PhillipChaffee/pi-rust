@@ -1,5 +1,6 @@
 use super::*;
 use crate::context::background_context;
+use crate::services::state::MutableReplicatedState;
 
 fn implementation_with_state_and_value() -> Rc<ServiceImplementation> {
     let state = MutableReplicatedState::new(JsonValue::Null);

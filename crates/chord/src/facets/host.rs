@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::preparation::{ExecutionDomain, FacetScope, InstanceContract};
 use crate::consumer::create_remote_service_binding;
 use crate::consumer::{RemoteServiceBinding, RemoteServiceBindingOptions};
 use crate::context::background_context;
@@ -24,6 +25,7 @@ use crate::handle::{
 use crate::services::instances::{InstanceDirectory, InstanceDirectoryEntry};
 use crate::services::provider::RemoteServiceProvider;
 use crate::services::state::MutableReplicatedState;
+use crate::services::state::PublishedState;
 use crate::types::{
     FacetDef, KeyedServiceHandler, RemoteServiceSource, RemoteServices, Service,
     ServiceCatalogueEntry, ServiceMode, Unsubscribe,
@@ -35,6 +37,7 @@ use crate::types::{
 struct FacetServiceReference {
     service_id: String,
     mode: ServiceMode,
+    local: bool,
 }
 
 #[derive(Clone)]
@@ -82,6 +85,8 @@ struct FacetLifecycle {
     effects: RefCell<Vec<Disposal>>,
     observations: RefCell<Vec<Observation>>,
     activate_callbacks: RefCell<Vec<ActivationCallback>>,
+    scope: RefCell<FacetScope>,
+    publication_owner: Rc<()>,
 }
 
 /// One deferred keyed-observation start, upstream's observation thunk whose
@@ -117,6 +122,8 @@ impl FacetLifecycle {
             effects: RefCell::new(Vec::new()),
             observations: RefCell::new(Vec::new()),
             activate_callbacks: RefCell::new(Vec::new()),
+            scope: RefCell::new(FacetScope::new(ExecutionDomain::host())),
+            publication_owner: Rc::new(()),
         }
     }
 
@@ -207,6 +214,7 @@ impl FacetLifecycle {
             return Ok(());
         }
         self.state.set(LifecycleState::Disposing);
+        self.scope.borrow().retire();
         let mut errors = Vec::new();
         let effects: Vec<Disposal> = self.effects.borrow_mut().drain(..).rev().collect();
         for effect in effects {
@@ -235,6 +243,7 @@ const fn state_str(state: LifecycleState) -> &'static str {
 /// The environment one facet's setup receives, upstream's
 /// `FacetEnvironment`. Requirements and provisions recorded here shape the
 /// facet graph the kernel validates before any handle is usable.
+#[derive(Clone)]
 pub struct FacetEnvironment {
     runtime: Rc<RuntimeRecord>,
     slots: Rc<HostServiceSlots>,
@@ -247,6 +256,34 @@ impl std::fmt::Debug for FacetEnvironment {
 }
 
 impl FacetEnvironment {
+    pub(crate) fn runtime_handle(&self) -> Self {
+        self.clone()
+    }
+
+    pub(crate) fn assert_active(&self) -> Result<(), ChordError> {
+        self.runtime
+            .lifecycle
+            .assert_active("use runtime resources")?;
+        self.runtime.lifecycle.scope.borrow().assert_live()
+    }
+
+    pub(crate) fn attach_scope(&self, scope: FacetScope) -> Result<(), ChordError> {
+        self.runtime
+            .lifecycle
+            .assert_setting_up("attach preparation scope")?;
+        scope.assert_live()?;
+        *self.runtime.lifecycle.scope.borrow_mut() = scope;
+        Ok(())
+    }
+
+    pub(crate) fn own_publication(&self, state: &PublishedState) -> Result<(), ChordError> {
+        state.snapshot()?;
+        state.claim(
+            &self.runtime.lifecycle.scope.borrow(),
+            &self.runtime.lifecycle.publication_owner,
+        )
+    }
+
     /// Declares and installs this facet's singleton implementation of a
     /// service.
     ///
@@ -260,12 +297,18 @@ impl FacetEnvironment {
         self.runtime
             .lifecycle
             .assert_setting_up("provide services")?;
+        implementation.validate_publications()?;
+        implementation.claim_states(
+            &self.runtime.lifecycle.scope.borrow(),
+            &self.runtime.lifecycle.publication_owner,
+        )?;
         self.runtime
             .provides
             .borrow_mut()
             .push(FacetServiceReference {
                 service_id: service.id.clone(),
                 mode: ServiceMode::Singleton,
+                local: service.local,
             });
         self.runtime
             .provisions
@@ -295,6 +338,7 @@ impl FacetEnvironment {
             .push(FacetServiceReference {
                 service_id: service.id.clone(),
                 mode: ServiceMode::Keyed,
+                local: service.local,
             });
         let spawner = Rc::new(StagedServiceSpawner {
             lifecycle: self.runtime.lifecycle.clone(),
@@ -302,6 +346,7 @@ impl FacetEnvironment {
             instances: Rc::new(RefCell::new(Vec::new())),
             installer: Rc::new(RefCell::new(None)),
             connected: Cell::new(false),
+            contract: RefCell::new(None),
         });
         self.runtime.provisions.borrow_mut().push(Provision::Keyed {
             service: service.clone(),
@@ -325,6 +370,7 @@ impl FacetEnvironment {
             .push(FacetServiceReference {
                 service_id: service.id.clone(),
                 mode: ServiceMode::Singleton,
+                local: service.local,
             });
         if let Some(view) = self.runtime.singleton_views.borrow().get(&service.id) {
             return Ok(view.clone());
@@ -359,6 +405,7 @@ impl FacetEnvironment {
             .push(FacetServiceReference {
                 service_id: service.id.clone(),
                 mode: ServiceMode::Keyed,
+                local: service.local,
             });
         let slots = self.slots.clone();
         let lifecycle = self.runtime.lifecycle.clone();
@@ -432,6 +479,7 @@ pub struct StagedServiceSpawner {
     instances: Rc<RefCell<Vec<StagedInstance>>>,
     installer: Rc<RefCell<Option<Installer>>>,
     connected: Cell<bool>,
+    pub(crate) contract: RefCell<Option<InstanceContract>>,
 }
 
 type CloseInstance = Rc<dyn Fn() -> Result<(), ChordError>>;
@@ -476,21 +524,32 @@ impl StagedServiceSpawner {
             Box::new(move |key, implementation| installer(key, implementation))
         };
         *self.installer.borrow_mut() = Some(boxed_installer);
-        let staged: Vec<(String, Rc<ServiceImplementation>)> = self
+        let staged: Vec<_> = self
             .instances
             .borrow()
             .iter()
-            .map(|instance| (instance.key.clone(), instance.implementation.clone()))
+            .map(|instance| {
+                (
+                    instance.identity.clone(),
+                    instance.key.clone(),
+                    instance.implementation.clone(),
+                )
+            })
             .collect();
-        for (key, implementation) in staged {
+        for (identity, key, implementation) in staged {
             let release = installer(&key, implementation)?;
-            if let Some(instance) = self
-                .instances
-                .borrow_mut()
-                .iter_mut()
-                .find(|instance| instance.key == key)
-            {
-                *instance.release.borrow_mut() = Some(release);
+            let attached = {
+                let instances = self.instances.borrow();
+                instances
+                    .iter()
+                    .find(|instance| Rc::ptr_eq(&instance.identity, &identity))
+                    .is_some_and(|instance| {
+                        *instance.release.borrow_mut() = Some(release.clone());
+                        true
+                    })
+            };
+            if !attached {
+                release()?;
             }
         }
         Ok(())
@@ -509,6 +568,10 @@ impl StagedServiceSpawner {
         implementation: ServiceImplementation,
     ) -> Result<CloseInstance, ChordError> {
         self.lifecycle.assert_active("spawn service instances")?;
+        self.lifecycle.scope.borrow().assert_live()?;
+        if let Some(contract) = self.contract.borrow().as_ref() {
+            contract.check(&implementation)?;
+        }
         if key.is_empty() {
             return Err(ChordError::Message(
                 "Facet service instance key must not be empty".to_string(),
@@ -527,30 +590,42 @@ impl StagedServiceSpawner {
                 "Facet service already has a live instance with key {key}"
             )));
         }
+        let identity = Rc::new(());
+        implementation.claim_states(&self.lifecycle.scope.borrow(), &identity)?;
         let implementation = Rc::new(implementation);
         let release = {
             let installer = self.installer.borrow();
             match installer.as_ref() {
-                Some(installer) => Some(installer(key, implementation.clone())?),
+                Some(installer) => match installer(key, implementation.clone()) {
+                    Ok(release) => Some(release),
+                    Err(error) => {
+                        implementation.retire_states();
+                        return Err(error);
+                    }
+                },
                 None => None,
             }
         };
         self.instances.borrow_mut().push(StagedInstance {
+            identity: identity.clone(),
             key: key.to_string(),
             implementation,
             release: RefCell::new(release),
         });
         let close: CloseInstance = {
             let instances = Rc::clone(&self.instances);
-            let key = key.to_string();
             Rc::new(move || {
                 let mut instances = instances.borrow_mut();
-                let Some(at) = instances.iter().position(|instance| instance.key == key) else {
+                let Some(at) = instances
+                    .iter()
+                    .position(|instance| Rc::ptr_eq(&instance.identity, &identity))
+                else {
                     return Ok(());
                 };
-                let release = instances.remove(at).release;
+                let instance = instances.remove(at);
                 drop(instances);
-                if let Some(release) = release.borrow_mut().take() {
+                instance.implementation.retire_states();
+                if let Some(release) = instance.release.borrow_mut().take() {
                     release()?;
                 }
                 Ok(())
@@ -563,6 +638,7 @@ impl StagedServiceSpawner {
 }
 
 struct StagedInstance {
+    identity: Rc<()>,
     key: String,
     implementation: Rc<ServiceImplementation>,
     release: RefCell<Option<CloseInstance>>,
@@ -979,7 +1055,7 @@ impl FacetKernel {
             runtime: record.clone(),
             slots: core.slots.clone(),
         };
-        (facet.setup)(&mut environment);
+        (facet.setup)(&mut environment)?;
         record.lifecycle.prepared()
     }
 
@@ -1304,6 +1380,29 @@ impl FacetKernel {
                 return Err((error, staged));
             }
         }
+        let combined: Vec<_> = self
+            .core
+            .facets
+            .borrow()
+            .iter()
+            .map(|(id, previous)| {
+                let record = staged
+                    .iter()
+                    .find(|record| &record.facet_id == id)
+                    .unwrap_or(previous);
+                (id.clone(), record.clone())
+            })
+            .collect();
+        if let Err(error) = validate_domain_edges(&combined, &combined) {
+            return Err((error, staged));
+        }
+        let candidates: Vec<_> = staged
+            .iter()
+            .map(|record| (record.facet_id.clone(), record.clone()))
+            .collect();
+        if let Err(error) = validate_domain_edges(&candidates, &self.core.facets.borrow()) {
+            return Err((error, staged));
+        }
         Ok(staged)
     }
 
@@ -1312,6 +1411,9 @@ impl FacetKernel {
         candidate_order: &[Rc<RuntimeRecord>],
         replaced: &[Rc<RuntimeRecord>],
     ) -> Result<(), ChordError> {
+        for previous in replaced {
+            previous.lifecycle.scope.borrow().retire();
+        }
         for candidate in candidate_order {
             for provision in candidate.provisions.borrow().iter() {
                 let Provision::Singleton {
@@ -1331,7 +1433,8 @@ impl FacetKernel {
                 }
             }
         }
-        let retirement_errors = dispose_records(replaced).await;
+        let retirement_errors =
+            dispose_records(&replaced.iter().rev().cloned().collect::<Vec<_>>()).await;
         if let Some(error) = collect_errors(retirement_errors, "Failed to retire replaced facets") {
             return Err(error);
         }
@@ -1384,6 +1487,12 @@ impl FacetKernel {
         record: &Rc<RuntimeRecord>,
     ) -> Result<(), ChordError> {
         for provision in record.provisions.borrow().iter() {
+            if let Provision::Keyed { spawner, .. } = provision {
+                for instance in spawner.instances.borrow().iter() {
+                    instance.implementation.validate_publications()?;
+                }
+                continue;
+            }
             let Provision::Singleton {
                 service,
                 implementation,
@@ -1391,6 +1500,7 @@ impl FacetKernel {
             else {
                 continue;
             };
+            implementation.validate_publications()?;
             if service.local {
                 continue;
             }
@@ -1773,7 +1883,9 @@ fn same_references(left: &[FacetServiceReference], right: &[FacetServiceReferenc
     left.len() == right.len()
         && left.iter().all(|reference| {
             right.iter().any(|other| {
-                other.service_id == reference.service_id && other.mode == reference.mode
+                other.service_id == reference.service_id
+                    && other.mode == reference.mode
+                    && other.local == reference.local
             })
         })
 }
@@ -1899,6 +2011,7 @@ fn validate_facets(
     records: &[(String, Rc<RuntimeRecord>)],
     external: &HashMap<String, ExternalService>,
 ) -> Result<Vec<String>, ChordError> {
+    validate_domain_edges(records, records)?;
     let mut providers: Vec<(String, Option<String>, Option<ServiceMode>)> = external
         .iter()
         .map(|(service_id, external)| (service_id.clone(), None, Some(external.mode)))
@@ -1986,6 +2099,49 @@ fn validate_facets(
         }
     }
     topological_order(records, &dependencies, &dependents)
+}
+
+fn validate_domain_edges(
+    consumers: &[(String, Rc<RuntimeRecord>)],
+    providers: &[(String, Rc<RuntimeRecord>)],
+) -> Result<(), ChordError> {
+    for (consumer_id, consumer) in consumers {
+        let consumer_domain = consumer.lifecycle.scope.borrow().domain();
+        for requirement in consumer.requires.borrow().iter() {
+            for (provider_id, provider) in providers {
+                let provider_domain = provider.lifecycle.scope.borrow().domain();
+                for provision in provider.provisions.borrow().iter() {
+                    if provision.service().id != requirement.service_id {
+                        continue;
+                    }
+                    if provision.service().local != requirement.local {
+                        return Err(ChordError::Message(format!(
+                            "Inconsistent service locality for {}",
+                            requirement.service_id
+                        )));
+                    }
+                    if consumer_domain.same(&provider_domain) {
+                        continue;
+                    }
+                    let raw = match provision {
+                        Provision::Singleton { implementation, .. } => implementation.has_values(),
+                        Provision::Keyed { service, spawner } => spawner
+                            .contract
+                            .borrow()
+                            .as_ref()
+                            .map_or(service.local, InstanceContract::has_values),
+                    };
+                    if raw {
+                        return Err(ChordError::Message(format!(
+                            "Unsupported local-value execution-domain edge for service {} from {provider_id} to {consumer_id}",
+                            requirement.service_id
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn topological_order(

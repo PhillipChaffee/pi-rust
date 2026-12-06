@@ -92,7 +92,10 @@ fn temp_dir() -> tempfile::TempDir {
 fn facet(id: &str, setup: impl Fn(&mut FacetEnvironment) + 'static) -> FacetDef {
     FacetDef {
         id: id.to_string(),
-        setup: Rc::new(setup),
+        setup: Rc::new(move |env| {
+            setup(env);
+            Ok(())
+        }),
     }
 }
 
@@ -338,9 +341,9 @@ impl FacetModuleHost for ProgramModuleHost {
                                     }
                                 }),
                             );
-                            env.provide(&generation_service, implementation)
-                                .expect("provide lands");
+                            env.provide(&generation_service, implementation)?;
                         }
+                        Ok(())
                     }
                 }),
             });

@@ -761,15 +761,19 @@ impl fmt::Debug for RemoteServiceSourceOpenOptions {
 /// provisions through the environment.
 ///
 /// The setup is synchronous by construction — the closure receives
-/// `&mut FacetEnvironment` and returns nothing, which restates upstream's
+/// `&mut FacetEnvironment` and returns a result, which restates upstream's
 /// "setup must be synchronous" contract.
 pub struct FacetDef {
     /// The facet ID, unique within one generation.
     pub id: String,
-    /// The setup body, shared so loaders can hand the same facet out
-    /// repeatedly.
-    pub setup: Rc<dyn Fn(&mut crate::facets::host::FacetEnvironment)>,
+    /// The synchronous preparation body. Ordinary setups can be reused;
+    /// checked plans own one generation and reject a second replay.
+    pub setup: FacetSetup,
 }
+
+/// Synchronous preparation; asynchronous work belongs to activation or the loader.
+pub type FacetSetup =
+    Rc<dyn Fn(&mut crate::facets::host::FacetEnvironment) -> Result<(), crate::errors::ChordError>>;
 
 impl fmt::Debug for FacetDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
