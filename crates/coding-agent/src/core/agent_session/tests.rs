@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use pi_agent_core::types::{AgentEvent, AgentMessage, ThinkingLevel};
 use pi_agent_core::{Agent, AgentInitialState, AgentOptions};
-use pi_ai::auth::types::{ApiKeyAuth, AuthCheck, AuthType, ProviderAuth};
+use pi_ai::auth::types::{ApiKeyAuth, AuthCheck, AuthResult, AuthType, ModelAuth, ProviderAuth};
 use pi_ai::models::{Provider, ProviderModelError};
 use pi_ai::types::{
-    Api, AssistantBlock, AssistantMessage, Context, Message, Model, ProviderId,
-    SimpleStreamOptions, StopReason, StreamOptions, TextContent, Usage, UserContent, UserMessage,
+    Api, AssistantBlock, AssistantMessage, AssistantMessageEvent, Context, Message, Model,
+    ProviderId, SimpleStreamOptions, StopReason, StreamOptions, TextContent, Usage, UserContent,
+    UserMessage,
 };
 use pi_ai::utils::event_stream::{AssistantMessageEventStream, assistant_message_event_stream};
 use tempfile::TempDir;
@@ -218,6 +219,7 @@ fn assert_discovery_unchanged(
 
 #[derive(Clone, Debug)]
 struct RecordedError {
+    extension_path: String,
     event: String,
     error: String,
     notice_at_callback: RuntimeNoticeState,
@@ -371,6 +373,7 @@ fn recording_error_listener(
     Arc::new(move |error| {
         let notice = lifecycle.terminal().subscribe().borrow().clone();
         lock(&sink).push(RecordedError {
+            extension_path: error.extension_path.clone(),
             event: error.event.clone(),
             error: error.error.clone(),
             notice_at_callback: notice,
@@ -395,33 +398,50 @@ fn anthropic_reasoning_model() -> Model {
         .expect("pinned builtin model")
 }
 
-struct BarrierAuthState {
-    token: u64,
-    authorized: AtomicBool,
+#[derive(Default)]
+struct AuthBarrierCounters {
     gate: Mutex<Option<Barrier>>,
-    background_checks_tx: watch::Sender<usize>,
-    foreground_gated_entered: AtomicUsize,
-    foreground_gated_completed: AtomicUsize,
-    foreground_ungated: AtomicUsize,
+    entered: AtomicUsize,
+    completed: AtomicUsize,
 }
 
-impl BarrierAuthState {
-    async fn check_auth(&self) -> Result<Option<AuthCheck>, pi_ai::auth::types::AuthError> {
-        let is_foreground = FOREGROUND_MODEL_AUTH
-            .try_with(|active| *active == self.token)
-            .unwrap_or(false);
+impl AuthBarrierCounters {
+    async fn gate_if_armed(&self, is_foreground: bool) -> bool {
         let barrier = if is_foreground {
             lock(&self.gate).take()
         } else {
             None
         };
-        let gated = barrier.is_some();
         if let Some(barrier) = barrier {
-            self.foreground_gated_entered.fetch_add(1, Ordering::SeqCst);
+            self.entered.fetch_add(1, Ordering::SeqCst);
             barrier.enter_and_wait().await;
-            self.foreground_gated_completed
-                .fetch_add(1, Ordering::SeqCst);
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            true
+        } else {
+            false
         }
+    }
+}
+
+struct BarrierAuthState {
+    token: u64,
+    authorized: AtomicBool,
+    check_barrier: AuthBarrierCounters,
+    resolve_barrier: AuthBarrierCounters,
+    background_checks_tx: watch::Sender<usize>,
+    foreground_ungated: AtomicUsize,
+}
+
+impl BarrierAuthState {
+    fn is_foreground(&self) -> bool {
+        FOREGROUND_MODEL_AUTH
+            .try_with(|active| *active == self.token)
+            .unwrap_or(false)
+    }
+
+    async fn check_auth(&self) -> Result<Option<AuthCheck>, pi_ai::auth::types::AuthError> {
+        let is_foreground = self.is_foreground();
+        let gated = self.check_barrier.gate_if_armed(is_foreground).await;
         let result = if self.authorized.load(Ordering::SeqCst) {
             Ok(Some(AuthCheck {
                 source: Some("barrier-test".to_owned()),
@@ -439,6 +459,26 @@ impl BarrierAuthState {
         }
         result
     }
+
+    async fn resolve_auth(&self) -> Result<Option<AuthResult>, pi_ai::auth::types::AuthError> {
+        let _ = self
+            .resolve_barrier
+            .gate_if_armed(self.is_foreground())
+            .await;
+        if self.authorized.load(Ordering::SeqCst) {
+            Ok(Some(AuthResult {
+                auth: ModelAuth {
+                    api_key: Some("barrier-test-key".to_owned()),
+                    headers: None,
+                    base_url: None,
+                },
+                env: None,
+                source: Some("barrier-test".to_owned()),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 struct BarrierAuthHandle {
@@ -452,10 +492,9 @@ impl BarrierAuthHandle {
         let state = Arc::new(BarrierAuthState {
             token: NEXT_PROVIDER_TOKEN.fetch_add(1, Ordering::Relaxed),
             authorized: AtomicBool::new(authorized),
-            gate: Mutex::new(None),
+            check_barrier: AuthBarrierCounters::default(),
+            resolve_barrier: AuthBarrierCounters::default(),
             background_checks_tx,
-            foreground_gated_entered: AtomicUsize::new(0),
-            foreground_gated_completed: AtomicUsize::new(0),
             foreground_ungated: AtomicUsize::new(0),
         });
         let provider = BarrierProvider::new(id, models, Arc::clone(&state));
@@ -471,9 +510,11 @@ impl BarrierAuthHandle {
             count, BACKGROUND_REFRESH_AUTH_CHECKS,
             "background refresh must complete both auth passes before foreground use"
         );
-        assert_eq!(state.foreground_gated_entered.load(Ordering::SeqCst), 0);
-        assert_eq!(state.foreground_gated_completed.load(Ordering::SeqCst), 0);
+        assert_eq!(state.check_barrier.entered.load(Ordering::SeqCst), 0);
+        assert_eq!(state.check_barrier.completed.load(Ordering::SeqCst), 0);
         assert_eq!(state.foreground_ungated.load(Ordering::SeqCst), 0);
+        assert_eq!(state.resolve_barrier.entered.load(Ordering::SeqCst), 0);
+        assert_eq!(state.resolve_barrier.completed.load(Ordering::SeqCst), 0);
         Self {
             state,
             background_checks,
@@ -488,43 +529,44 @@ impl BarrierAuthHandle {
         FOREGROUND_MODEL_AUTH.scope(self.state.token, future).await
     }
 
-    async fn run_at_auth_barrier<F: Future>(
+    async fn run_at_counters<F: Future>(
         &self,
+        counters: &AuthBarrierCounters,
         session: &Session,
         mode: Unavailability,
         future: F,
     ) -> (F::Output, Option<(SessionManagerLease, SessionManager)>) {
-        let entered_before = self.state.foreground_gated_entered.load(Ordering::SeqCst);
-        let completed_before = self.state.foreground_gated_completed.load(Ordering::SeqCst);
+        let entered_before = counters.entered.load(Ordering::SeqCst);
+        let completed_before = counters.completed.load(Ordering::SeqCst);
         let barrier = Barrier::new();
         assert!(
-            lock(&self.state.gate).replace(barrier.clone()).is_none(),
+            lock(&counters.gate).replace(barrier.clone()).is_none(),
             "foreground auth barrier must not already be armed"
         );
 
         let (output, held) = self
             .run_foreground(run_at_barrier_with(&barrier, session, mode, future, || {
                 assert!(
-                    lock(&self.state.gate).is_none(),
-                    "foreground auth check must consume the armed barrier"
+                    lock(&counters.gate).is_none(),
+                    "foreground auth call must consume the armed barrier"
                 );
                 assert_eq!(
-                    self.state.foreground_gated_entered.load(Ordering::SeqCst),
+                    counters.entered.load(Ordering::SeqCst),
                     entered_before + 1,
-                    "foreground setter must enter auth before ownership transfer"
+                    "foreground operation must enter auth before ownership transfer"
                 );
                 assert_eq!(
-                    self.state.foreground_gated_completed.load(Ordering::SeqCst),
+                    counters.completed.load(Ordering::SeqCst),
                     completed_before,
-                    "foreground setter must remain suspended in auth during transfer"
+                    "foreground operation must remain suspended in auth during transfer"
                 );
             }))
             .await;
 
         assert_eq!(
-            self.state.foreground_gated_completed.load(Ordering::SeqCst),
+            counters.completed.load(Ordering::SeqCst),
             completed_before + 1,
-            "foreground auth check must resume and finish after barrier release"
+            "foreground auth call must resume and finish after barrier release"
         );
         assert_eq!(self.state.foreground_ungated.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -535,15 +577,30 @@ impl BarrierAuthHandle {
         (output, held)
     }
 
+    fn run_at_auth_barrier<'a, F: Future + 'a>(
+        &'a self,
+        session: &'a Session,
+        mode: Unavailability,
+        future: F,
+    ) -> impl Future<Output = (F::Output, Option<(SessionManagerLease, SessionManager)>)> + 'a {
+        self.run_at_counters(&self.state.check_barrier, session, mode, future)
+    }
+
+    fn run_at_resolve_barrier<'a, F: Future + 'a>(
+        &'a self,
+        session: &'a Session,
+        mode: Unavailability,
+        future: F,
+    ) -> impl Future<Output = (F::Output, Option<(SessionManagerLease, SessionManager)>)> + 'a {
+        self.run_at_counters(&self.state.resolve_barrier, session, mode, future)
+    }
+
     fn assert_foreground_ungated_checks(&self, expected: usize) {
         assert_eq!(
             self.state.foreground_ungated.load(Ordering::SeqCst),
             expected
         );
-        assert_eq!(
-            self.state.foreground_gated_entered.load(Ordering::SeqCst),
-            0
-        );
+        assert_eq!(self.state.check_barrier.entered.load(Ordering::SeqCst), 0);
         assert_eq!(
             *self.background_checks.borrow(),
             BACKGROUND_REFRESH_AUTH_CHECKS
@@ -559,6 +616,7 @@ struct BarrierProvider {
 
 impl BarrierProvider {
     fn new(id: &str, models: Vec<Model>, state: Arc<BarrierAuthState>) -> Arc<Self> {
+        let resolve_state = Arc::clone(&state);
         let auth = ProviderAuth {
             api_key: Some(ApiKeyAuth {
                 name: "Barrier test key".to_owned(),
@@ -567,7 +625,10 @@ impl BarrierProvider {
                     let state = Arc::clone(&state);
                     Box::pin(async move { state.check_auth().await })
                 })),
-                resolve: Arc::new(|_input| Box::pin(async { Ok(None) })),
+                resolve: Arc::new(move |_input| {
+                    let state = Arc::clone(&resolve_state);
+                    Box::pin(async move { state.resolve_auth().await })
+                }),
             }),
             oauth: None,
         };
@@ -1522,6 +1583,8 @@ async fn build_runtime_factory_runs_unlocked_and_gates_session_start() {
     drop(env);
 }
 
+const STREAMING_BUSY_ERROR: &str = "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.";
+
 fn custom_payload(text: &str) -> crate::extensions::reasons::CustomMessagePayload {
     crate::extensions::reasons::CustomMessagePayload {
         custom_type: "note".to_owned(),
@@ -1534,12 +1597,142 @@ fn custom_payload(text: &str) -> crate::extensions::reasons::CustomMessagePayloa
     }
 }
 
+fn persisted_custom_message_texts(session: &Session) -> Vec<String> {
+    use crate::session_manager::SessionEntry;
+    use pi_ai::types::UserBlock;
+
+    session
+        .branch_entries()
+        .expect("branch entries")
+        .into_iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::CustomMessage(custom) => match custom.content {
+                Some(UserContent::Text(text)) => Some(text),
+                Some(UserContent::Blocks(blocks)) => blocks.into_iter().find_map(|block| {
+                    if let UserBlock::Text(text) = block {
+                        Some(text.text)
+                    } else {
+                        None
+                    }
+                }),
+                None => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn persisted_model_changes(session: &Session) -> Vec<(String, String)> {
+    use crate::session_manager::SessionEntry;
+
+    session
+        .branch_entries()
+        .expect("branch entries")
+        .into_iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::ModelChange(change) => Some((change.provider, change.model_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_for_len<T>(items: &Mutex<Vec<T>>, notify: &Notify, expected: usize) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if lock(items).len() >= expected {
+            return;
+        }
+        notified.await;
+    }
+}
+
+fn install_done_stream(session: &Session, reply: &'static str) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_fn = Arc::clone(&calls);
+    session
+        .agent
+        .set_stream_function(Some(Arc::new(move |model, _ctx, _opts| {
+            calls_fn.fetch_add(1, Ordering::SeqCst);
+            let stream = assistant_message_event_stream();
+            stream.push(AssistantMessageEvent::Done {
+                reason: StopReason::Stop,
+                message: assistant_stop_message(model, reply),
+            });
+            stream
+        })));
+    calls
+}
+
+async fn assert_checked_out_message_delivery(env: &TestEnv) {
+    use crate::extensions::runner::{DeliverAs, SendMessageOptions, SendUserMessageOptions};
+
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    assert!(
+        env.session
+            .send_custom_message(
+                custom_payload("blocked"),
+                Some(SendMessageOptions {
+                    trigger_turn: None,
+                    deliver_as: Some(DeliverAs::NextTurn),
+                }),
+            )
+            .await
+            .expect_err("checked out custom")
+            .contains("checked out")
+    );
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some(("send_custom_message", ManagerAccessError::CheckedOut))
+    );
+    assert!(
+        env.session
+            .send_user_message(
+                UserContent::Text("blocked".into()),
+                Some(SendUserMessageOptions {
+                    deliver_as: Some(DeliverAs::Steer),
+                    expand_prompt_templates: None,
+                }),
+            )
+            .await
+            .expect_err("checked out user")
+            .contains("checked out")
+    );
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some(("send_user_message", ManagerAccessError::CheckedOut))
+    );
+    env.session
+        .is_agent_run_active
+        .store(false, Ordering::Relaxed);
+    assert!(
+        env.session
+            .send_custom_message(
+                custom_payload("blocked-trigger"),
+                Some(SendMessageOptions {
+                    trigger_turn: Some(true),
+                    deliver_as: None,
+                }),
+            )
+            .await
+            .expect_err("checked out triggered custom message")
+            .contains("checked out")
+    );
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some(("send_custom_message", ManagerAccessError::CheckedOut))
+    );
+    lease.adopt(mgr).expect("adopt");
+}
+
 #[tokio::test]
 async fn custom_and_user_message_delivery_honors_checked_out_manager() {
-    use crate::extensions::runner::{DeliverAs, SendMessageOptions, SendUserMessageOptions};
+    use crate::extensions::runner::{DeliverAs, SendMessageOptions};
 
     let env = TestEnv::minimal(anthropic_reasoning_model()).await;
     env.bind().await;
+    let stream_calls = install_done_stream(&env.session, "triggered ok");
     let send_opts = |deliver_as, trigger_turn| {
         Some(SendMessageOptions {
             trigger_turn,
@@ -1559,59 +1752,58 @@ async fn custom_and_user_message_delivery_honors_checked_out_manager() {
     env.session
         .is_agent_run_active
         .store(true, Ordering::Relaxed);
-    for (text, opts) in [
-        ("fu", send_opts(Some(DeliverAs::FollowUp), None)),
-        ("st", send_opts(Some(DeliverAs::Steer), None)),
-        ("d1", send_opts(None, Some(false))),
-        ("d2", send_opts(None, Some(false))),
-    ] {
+    assert!(!env.session.agent.has_queued_messages());
+    env.session
+        .send_custom_message(
+            custom_payload("fu"),
+            send_opts(Some(DeliverAs::FollowUp), None),
+        )
+        .await
+        .expect("follow-up custom message");
+    assert!(env.session.agent.has_queued_messages());
+    env.session.agent.clear_follow_up_queue();
+    assert!(!env.session.agent.has_queued_messages());
+
+    env.session
+        .send_custom_message(
+            custom_payload("st"),
+            send_opts(Some(DeliverAs::Steer), None),
+        )
+        .await
+        .expect("steer custom message");
+    assert!(env.session.agent.has_queued_messages());
+    env.session.agent.clear_steering_queue();
+    assert!(!env.session.agent.has_queued_messages());
+
+    for text in ["d1", "d2"] {
         env.session
-            .send_custom_message(custom_payload(text), opts)
+            .send_custom_message(custom_payload(text), send_opts(None, Some(false)))
             .await
-            .expect("streaming custom message");
+            .expect("deferred custom message");
     }
     assert_eq!(lock(&env.session.pending_custom_messages).len(), 2);
 
-    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
-    assert!(
-        env.session
-            .send_custom_message(
-                custom_payload("blocked"),
-                send_opts(Some(DeliverAs::NextTurn), None),
-            )
-            .await
-            .expect_err("checked out custom")
-            .contains("checked out")
-    );
-    assert!(
-        env.session
-            .send_user_message(
-                UserContent::Text("blocked".into()),
-                Some(SendUserMessageOptions {
-                    deliver_as: Some(DeliverAs::Steer),
-                    expand_prompt_templates: None,
-                }),
-            )
-            .await
-            .expect_err("checked out user")
-            .contains("checked out")
-    );
-    lease.adopt(mgr).expect("adopt");
-    env.session
-        .is_agent_run_active
-        .store(false, Ordering::Relaxed);
+    // Pre-run Operation error on send_user_message when streaming without deliver_as.
+    let busy_err = env
+        .session
+        .send_user_message(UserContent::Text("while-busy".into()), None)
+        .await
+        .expect_err("streaming user message without streaming behavior must fail");
+    assert_eq!(busy_err, STREAMING_BUSY_ERROR);
 
-    assert!(
-        env.session
-            .send_custom_message(custom_payload("trigger"), send_opts(None, Some(true)))
-            .await
-            .is_err()
-    );
-    assert!(
-        env.session
-            .send_user_message(UserContent::Text("trigger".into()), None)
-            .await
-            .is_err()
+    assert_checked_out_message_delivery(&env).await;
+
+    // Triggered custom message runs an agent turn, persists the custom message, and flushes deferred messages.
+    env.session
+        .send_custom_message(custom_payload("trigger"), send_opts(None, Some(true)))
+        .await
+        .expect("triggered custom message succeeds");
+    assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+    assert!(!env.session.is_streaming());
+    assert!(lock(&env.session.pending_custom_messages).is_empty());
+    assert_eq!(
+        persisted_custom_message_texts(&env.session),
+        vec!["trigger", "d1", "d2"]
     );
     drop(env);
 }
@@ -1657,10 +1849,18 @@ async fn flush_pending_custom_messages_preserves_order_on_mid_flush_checkout() {
     unsub();
     assert_eq!(lock(&env.session.pending_custom_messages).len(), 1);
     adopt_if_held(lock(&held).take());
+    assert_eq!(
+        persisted_custom_message_texts(&env.session),
+        vec!["deferred-1"]
+    );
     env.session
         .flush_pending_custom_messages()
         .expect("remaining message flushes after adopt");
     assert!(lock(&env.session.pending_custom_messages).is_empty());
+    assert_eq!(
+        persisted_custom_message_texts(&env.session),
+        vec!["deferred-1", "deferred-2"]
+    );
     drop(env);
 }
 
@@ -1685,7 +1885,19 @@ async fn scoped_model_cycling_persists_and_rejects_checked_out_manager() {
     let available = env.session.model_runtime().get_available_snapshot();
     assert!(available.len() >= 2, "need at least 2 builtin models");
 
-    // Available cycling with persist: true updates default model and emits event when thinking changes.
+    let settings = env.session.settings_manager();
+    let assert_default_model = |model: &Model| {
+        assert_eq!(
+            lock(&settings).get_default_provider().as_deref(),
+            Some(model.provider.0.as_str())
+        );
+        assert_eq!(
+            lock(&settings).get_default_model().as_deref(),
+            Some(model.id.as_str())
+        );
+    };
+
+    // Available cycling with persist: true updates default model and records a model_change entry.
     let cycled = env
         .session
         .cycle_model(
@@ -1695,6 +1907,11 @@ async fn scoped_model_cycling_persists_and_rejects_checked_out_manager() {
         .expect("available cycle")
         .expect("cycled model");
     assert!(!cycled.is_scoped);
+    assert_default_model(&cycled.model);
+    assert_eq!(
+        persisted_model_changes(&env.session),
+        vec![(cycled.model.provider.0.clone(), cycled.model.id.clone())]
+    );
 
     // Scoped cycling across 2 available models with persist: true and checked-out negative control.
     env.session.set_scoped_models(vec![
@@ -1716,6 +1933,14 @@ async fn scoped_model_cycling_persists_and_rejects_checked_out_manager() {
         .expect("scoped cycle")
         .expect("scoped result");
     assert!(scoped.is_scoped);
+    assert_default_model(&scoped.model);
+    assert_eq!(
+        persisted_model_changes(&env.session),
+        vec![
+            (cycled.model.provider.0, cycled.model.id),
+            (scoped.model.provider.0, scoped.model.id),
+        ]
+    );
 
     let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
     assert_eq!(
@@ -1887,6 +2112,10 @@ async fn compaction_rejects_checked_out_manager_at_entry_mid_auth_and_without_mo
             .expect_err("checked out compact")
             .contains("checked out")
     );
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some(("compact", ManagerAccessError::CheckedOut))
+    );
     lease.adopt(mgr).expect("adopt");
 
     let auth_model = test_model("compact-auth", "compact-m", true);
@@ -1894,7 +2123,7 @@ async fn compaction_rejects_checked_out_manager_at_entry_mid_auth_and_without_mo
         BarrierAuthHandle::register(&env.session, "compact-auth", vec![auth_model.clone()], true)
             .await;
     env.session.agent.set_model(auth_model);
-    let (compact_res, compact_held) = Box::pin(auth_handle.run_at_auth_barrier(
+    let (compact_res, compact_held) = Box::pin(auth_handle.run_at_resolve_barrier(
         &env.session,
         Unavailability::CheckedOut,
         env.session.compact(None),
@@ -1905,14 +2134,28 @@ async fn compaction_rejects_checked_out_manager_at_entry_mid_auth_and_without_mo
             .expect_err("mid-auth compact checkout")
             .contains("checked out")
     );
+    assert!(lock(&env.session.compaction_abort).is_none());
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some(("compact", ManagerAccessError::CheckedOut))
+    );
     adopt_if_held(compact_held);
 
-    env.session.agent.state().model = Model {
-        id: "unknown".into(),
-        provider: ProviderId("unknown".into()),
-        ..anthropic_reasoning_model()
-    };
-    assert!(env.session.compact(None).await.is_err());
+    env.session.agent.state().model = Agent::new(AgentOptions::default()).state().model.clone();
+    assert!(
+        env.session.model().is_none(),
+        "unset placeholder model must map to None"
+    );
+    let no_model_err = env
+        .session
+        .compact(None)
+        .await
+        .expect_err("unset model must reject compaction");
+    assert_eq!(
+        no_model_err,
+        crate::auth_guidance::format_no_model_selected_message()
+    );
+    assert!(no_model_err.contains("No model selected"), "{no_model_err}");
     drop(env);
 }
 
@@ -1973,10 +2216,13 @@ async fn bash_exports_tools_and_share_reject_checked_out_manager() {
             .expect_err("share checked out"),
         ManagerAccessError::CheckedOut
     );
-    assert!(
-        (dummy_tool.execute)("call-1", &serde_json::json!({}), None, None)
-            .await
-            .is_err()
+    let tool_err = (dummy_tool.execute)("call-1", &serde_json::json!({}), None, None)
+        .await
+        .expect_err("tool checked out");
+    assert!(tool_err.to_string().contains("checked out"), "{tool_err}");
+    assert_eq!(
+        env.lifecycle.last_manager_access_failure(),
+        Some(("tool_context", ManagerAccessError::CheckedOut))
     );
     assert!(
         env.session
@@ -2018,20 +2264,76 @@ async fn bash_exports_tools_and_share_reject_checked_out_manager() {
     drop(env);
 }
 
+fn assert_single_checked_out_error(errs: &Mutex<Vec<RecordedError>>, operation: &'static str) {
+    let recorded = std::mem::take(&mut *lock(errs));
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].extension_path, "");
+    assert_eq!(recorded[0].event, operation);
+    assert_eq!(
+        recorded[0].error,
+        ManagerAccessError::CheckedOut.to_string()
+    );
+    Unavailability::CheckedOut.assert_notice(operation, &recorded[0].notice_at_callback);
+}
+
+async fn assert_checked_out_extension_actions(
+    env: &TestEnv,
+    ext_actions: &crate::extensions::runner::ExtensionActions,
+    entry_id: &str,
+    runner_errs: &Mutex<Vec<RecordedError>>,
+    err_notify: &Notify,
+) {
+    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
+    assert!(
+        (ext_actions.set_label)(entry_id.to_owned(), Some("lbl".into()))
+            .expect_err("set_label checked out")
+            .contains("checked out")
+    );
+    assert_single_checked_out_error(runner_errs, "set_label");
+
+    let mut notices = env.lifecycle.terminal().subscribe();
+    (ext_actions.send_message)(custom_payload("a"), None);
+    for (trigger_second, operation) in [(false, "send_message"), (true, "send_user_message")] {
+        if trigger_second {
+            (ext_actions.send_user_message)(UserContent::Text("u".into()), None);
+        }
+        tokio::time::timeout(TIMEOUT, notices.changed())
+            .await
+            .expect("manager failure notice")
+            .expect("watch live");
+        tokio::time::timeout(TIMEOUT, wait_for_len(runner_errs, err_notify, 1))
+            .await
+            .expect("manager failure error sink");
+        assert_eq!(
+            env.lifecycle.last_manager_access_failure(),
+            Some((operation, ManagerAccessError::CheckedOut))
+        );
+        assert_single_checked_out_error(runner_errs, operation);
+    }
+    lease.adopt(mgr).expect("adopt");
+}
+
 #[tokio::test]
 async fn extension_and_context_actions_cover_checked_out_operation_errors_and_drop() {
-    use crate::extensions::runner::{SendMessageOptions, SendUserMessageOptions};
+    use crate::extensions::runner::SendUserMessageOptions;
 
     let env = TestEnv::minimal(anthropic_reasoning_model()).await;
-    let runner_errs: Arc<Mutex<Vec<String>>> = Arc::default();
+    let runner_errs: Arc<Mutex<Vec<RecordedError>>> = Arc::default();
     let err_notify = Arc::new(Notify::new());
     let sink = Arc::clone(&runner_errs);
     let wake = Arc::clone(&err_notify);
+    let lifecycle_for_sink = env.lifecycle.clone();
     env.session
         .bind_extensions(ExtensionBindings {
             on_error: Some(Arc::new(move |err| {
-                lock(&sink).push(err.event.clone());
-                wake.notify_waiters();
+                let notice = lifecycle_for_sink.terminal().subscribe().borrow().clone();
+                lock(&sink).push(RecordedError {
+                    extension_path: err.extension_path.clone(),
+                    event: err.event.clone(),
+                    error: err.error.clone(),
+                    notice_at_callback: notice,
+                });
+                wake.notify_one();
             })),
             ..ExtensionBindings::default()
         })
@@ -2050,44 +2352,36 @@ async fn extension_and_context_actions_cover_checked_out_operation_errors_and_dr
     let ext_actions = env.session.extension_actions();
     let ctx_actions = env.session.context_actions();
 
-    let (lease, mgr) = env.session.session_manager.checkout().expect("checkout");
-    assert!(
-        (ext_actions.set_label)(entry_id.clone(), Some("lbl".into()))
-            .expect_err("set_label checked out")
-            .contains("checked out")
-    );
-    let mut notices = env.lifecycle.terminal().subscribe();
-    (ext_actions.send_message)(custom_payload("a"), None);
-    tokio::time::timeout(TIMEOUT, notices.changed())
-        .await
-        .expect("send_message notice")
-        .expect("watch live");
-    (ext_actions.send_user_message)(UserContent::Text("u".into()), None);
-    tokio::time::timeout(TIMEOUT, notices.changed())
-        .await
-        .expect("send_user_message notice")
-        .expect("watch live");
-    lease.adopt(mgr).expect("adopt");
+    assert_checked_out_extension_actions(&env, &ext_actions, &entry_id, &runner_errs, &err_notify)
+        .await;
 
-    (ext_actions.set_label)(entry_id, Some("ok-label".into())).expect("set_label ok");
-    (ext_actions.send_message)(
-        custom_payload("fail-turn"),
-        Some(SendMessageOptions {
-            deliver_as: None,
-            trigger_turn: Some(true),
-        }),
+    (ext_actions.set_label)(entry_id.clone(), Some("ok-label".into())).expect("set_label ok");
+    assert_eq!(
+        env.session
+            .manager_read(|m| m.get_label(&entry_id).map(str::to_owned))
+            .expect("read persisted label"),
+        Some("ok-label".to_owned())
     );
+
+    // Real pre-run Operation refusal on send_user_message emits one exact runtime diagnostic.
+    env.session
+        .is_agent_run_active
+        .store(true, Ordering::Relaxed);
     (ext_actions.send_user_message)(
         UserContent::Text("fail-user".into()),
         Some(SendUserMessageOptions::default()),
     );
-    tokio::time::timeout(TIMEOUT, async {
-        while lock(&runner_errs).len() < 2 {
-            err_notify.notified().await;
-        }
-    })
-    .await
-    .expect("both extension action operation errors reported");
+    tokio::time::timeout(TIMEOUT, wait_for_len(&runner_errs, &err_notify, 1))
+        .await
+        .expect("send_user_message operation error reported");
+    let op_errs = std::mem::take(&mut *lock(&runner_errs));
+    assert_eq!(op_errs.len(), 1, "{op_errs:?}");
+    assert_eq!(op_errs[0].extension_path, "<runtime>");
+    assert_eq!(op_errs[0].event, "send_user_message");
+    assert_eq!(op_errs[0].error, STREAMING_BUSY_ERROR);
+    env.session
+        .is_agent_run_active
+        .store(false, Ordering::Relaxed);
 
     let compact_done = Arc::new(Notify::new());
     let compact_wake = Arc::clone(&compact_done);
@@ -2097,15 +2391,23 @@ async fn extension_and_context_actions_cover_checked_out_operation_errors_and_dr
         }
     }));
     let compact_action = ctx_actions.compact.expect("compact action");
+    let compact_notified = compact_done.notified();
+    tokio::pin!(compact_notified);
+    compact_notified.as_mut().enable();
     compact_action(None).expect("compact spawned");
-    tokio::time::timeout(TIMEOUT, compact_done.notified())
+    tokio::time::timeout(TIMEOUT, compact_notified)
         .await
         .expect("spawned compact finished");
     unsub();
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
+    let weak_session = Arc::downgrade(&env.session);
     drop(env);
+    tokio::time::timeout(TIMEOUT, async {
+        while weak_session.strong_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("spawned compact released session");
     assert_eq!(
         compact_action(None).expect_err("dropped session"),
         "the session is gone"
