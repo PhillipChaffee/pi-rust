@@ -1,0 +1,1002 @@
+#![expect(clippy::expect_used, reason = "fixture failures must panic the test")]
+#![expect(clippy::panic, reason = "unexpected peer frames must fail the fixture")]
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+use super::support::*;
+use super::*;
+use crate::session_manager::SessionManager;
+
+#[test]
+fn scoped_handles_do_not_inherit_the_local_applications_send_constraint() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Endpoint>();
+    assert_send_sync::<RequestContext>();
+    assert_send_sync::<AppliedRequest>();
+}
+
+fn connect(
+    application: &dyn LocalApplication,
+    policy: TransportPolicy,
+) -> (Connection<'_>, DuplexStream) {
+    let (host, peer) = tokio::io::duplex(1024);
+    let (read, write) = tokio::io::split(host);
+    let control = control(policy.shutdown_grace);
+    let connection = Connection::connect(
+        Box::new(read),
+        Box::new(write),
+        policy,
+        application,
+        control,
+        None,
+    )
+    .expect("connect");
+    (connection, peer)
+}
+
+async fn send(peer: &mut DuplexStream, frame: Frame) {
+    peer.write_all(&encode_frame(&frame).expect("encode"))
+        .await
+        .expect("write");
+}
+
+async fn read(peer: &mut DuplexStream) -> Frame {
+    let mut prefix = [0; 4];
+    peer.read_exact(&mut prefix).await.expect("prefix");
+    let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+    peer.read_exact(&mut body).await.expect("body");
+    decode_frame(&body).expect("decode")
+}
+
+async fn handshake(peer: &mut DuplexStream) {
+    send(
+        peer,
+        Frame::Hello {
+            protocol_version: 2,
+            name: "fixture".into(),
+            version: "1".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        read(peer).await,
+        Frame::Welcome {
+            protocol_version: 2
+        }
+    ));
+    send(peer, Frame::Ready).await;
+}
+
+async fn started_call(peer: &mut DuplexStream) {
+    handshake(peer).await;
+    let _ = read(peer).await;
+}
+
+async fn finish_call(peer: &mut DuplexStream, id: u64, value: Value) {
+    send(peer, complete(id, value)).await;
+    retired(peer, id).await;
+}
+
+fn signal_application(receive: watch::Receiver<bool>) -> Application {
+    let receive = RefCell::new(Some(receive));
+    Application {
+        begin: Box::new(move |_| {
+            let receive = receive.borrow_mut().take().expect("one signal");
+            Box::pin(async move {
+                ApplicationCompletion::Service(ServiceReply {
+                    value: json!(false),
+                    outcome: CallbackOutcome::Ok,
+                    signal: Some(receive),
+                })
+            })
+        }),
+    }
+}
+
+fn manager() -> ManagerTransfer {
+    ManagerTransfer::take(SessionManager::in_memory(Some("/cwd"), None, None).expect("manager"))
+}
+fn failure() -> RemoteError {
+    RemoteError {
+        code: "fixture_error".into(),
+        message: "partial state".into(),
+        stack: None,
+    }
+}
+
+async fn retired(peer: &mut DuplexStream, root: u64) {
+    assert!(matches!(read(peer).await,
+        Frame::ScopeRetired { scope: ScopeId::Dispatch(id), reason: RetireReason::Completed } if id == call(root)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn out_of_order_dispatch_results_and_stream_updates() {
+    let application = quiet();
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let work = async {
+        let peer_work = async {
+            handshake(&mut peer).await;
+            assert!(
+                matches!(read(&mut peer).await, Frame::Dispatch { call: id, .. } if id == call(1))
+            );
+            assert!(
+                matches!(read(&mut peer).await, Frame::Dispatch { call: id, .. } if id == call(2))
+            );
+            send(
+                &mut peer,
+                Frame::DispatchUpdate {
+                    call: call(2),
+                    value: json!({"delta":"x"}),
+                },
+            )
+            .await;
+            finish_call(&mut peer, 2, json!("second")).await;
+            finish_call(&mut peer, 1, json!("first")).await;
+        };
+        let user = async {
+            endpoint.ready().await.expect("ready");
+            let first = endpoint
+                .command("one".into(), String::new())
+                .await
+                .expect("first");
+            let mut second = endpoint
+                .dispatch(Dispatch::Provider {
+                    provider: "p".into(),
+                    request: Value::Null,
+                })
+                .await
+                .expect("second");
+            assert_eq!(second.update().await.expect("update"), json!({"delta":"x"}));
+            assert_eq!(
+                second.result().await.expect("second result").value,
+                json!("second")
+            );
+            assert_eq!(
+                first.result().await.expect("first result").value,
+                json!("first")
+            );
+        };
+        tokio::join!(peer_work, user);
+    };
+    let outcome = driver.drive_until(work).await.expect("drive");
+    assert!(outcome.closed.reaped);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn non_send_application_reenters_retiring_child_through_live_request_only() {
+    let count = Rc::new(Cell::new(0));
+    let retained = Rc::new(RefCell::new(None::<RequestContext>));
+    let count_in_app = count.clone();
+    let retained_in_app = retained.clone();
+    let application = Application {
+        begin: Box::new(move |request| {
+            let count = count_in_app.clone();
+            let retained = retained_in_app.clone();
+            Box::pin(async move {
+                let ApplicationRequest::Lifecycle { context, .. } = request else {
+                    panic!("lifecycle");
+                };
+                context.endpoint.retire();
+                assert!(matches!(
+                    context
+                        .endpoint
+                        .command("ordinary".into(), String::new())
+                        .await,
+                    Err(TransportError::Retiring)
+                ));
+                *retained.borrow_mut() = Some(context.clone());
+                count.set(count.get() + 1);
+                let nested = context
+                    .event("session_start".into(), Value::Null)
+                    .await
+                    .expect("nested");
+                nested.result().await.expect("nested result");
+                ApplicationCompletion::Lifecycle(Ok(LifecycleValue::Unit))
+            })
+        }),
+    };
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let work = async {
+        let peer_work = async {
+            started_call(&mut peer).await;
+            send(
+                &mut peer,
+                Frame::LifecycleCall {
+                    access: access(1, 1),
+                    request: request(1),
+                    action: LifecycleAction::WaitForIdle,
+                },
+            )
+            .await;
+            assert!(
+                matches!(read(&mut peer).await, Frame::Dispatch { call: id, operation: Dispatch::Event { .. }, .. } if id == call(2))
+            );
+            finish_call(&mut peer, 2, Value::Null).await;
+            assert!(
+                matches!(read(&mut peer).await, Frame::LifecycleResult { owner: key, value: LifecycleValue::Unit } if key == owner(1, 1))
+            );
+            finish_call(&mut peer, 1, Value::Null).await;
+        };
+        let user = async {
+            command_result(&endpoint, "replace").await;
+            assert_eq!(count.get(), 1);
+        };
+        tokio::join!(peer_work, user);
+    };
+    driver.drive_until(work).await.expect("drive");
+    let expired = retained.borrow_mut().take().expect("retained");
+    assert!(matches!(
+        expired.event("late".into(), Value::Null).await,
+        Err(TransportError::Closed | TransportError::Cancelled)
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn denied_ordinary_lifecycle_request_is_exactly_correlated_and_not_dispatched() {
+    let calls = Rc::new(Cell::new(0));
+    let in_app = calls.clone();
+    let application = Application {
+        begin: Box::new(move |_| {
+            in_app.set(in_app.get() + 1);
+            Box::pin(std::future::pending())
+        }),
+    };
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    driver.drive_until(async {
+        tokio::join!(async {
+            started_call(&mut peer).await;
+            send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(1), action: LifecycleAction::WaitForIdle }).await;
+            assert!(matches!(read(&mut peer).await,
+                Frame::LifecycleError { owner: key, error } if key == owner(1, 1) && error.code == "command_context_required"));
+            finish_call(&mut peer, 1, Value::Null).await;
+        }, async {
+            endpoint.ready().await.expect("ready");
+            endpoint.dispatch(Dispatch::Event { channel: "event".into(), payload: Value::Null }).await.expect("event").result().await.expect("result");
+        });
+    }).await.expect("drive");
+    assert_eq!(calls.get(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn setup_error_returns_manager_before_lifecycle_error() {
+    let returned = Rc::new(Cell::new(false));
+    let returned_in_app = returned.clone();
+    let application = Application {
+        begin: Box::new(move |request| {
+            let returned = returned_in_app.clone();
+            Box::pin(async move {
+                let ApplicationRequest::Lifecycle { context, .. } = request else {
+                    panic!("lifecycle");
+                };
+                let fresh = context.applied().await.expect("applied");
+                let original = manager();
+                let setup = fresh
+                    .setup(original.clone())
+                    .await
+                    .expect("manager returned on error");
+                assert_eq!(setup.manager, original);
+                assert_eq!(setup.outcome, CallbackOutcome::Error(failure()));
+                returned.set(true);
+                ApplicationCompletion::Lifecycle(Err(failure()))
+            })
+        }),
+    };
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    driver.drive_until(async {
+        tokio::join!(async {
+            started_call(&mut peer).await;
+            send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(1), action: LifecycleAction::NewSession {
+                parent_session: None, setup: Some(RegistrationId::new(1).expect("slot")), with_session: None,
+            } }).await;
+            assert!(matches!(read(&mut peer).await, Frame::GenerationAdvanced { previous, current } if previous == generation(1) && current == generation(2)));
+            let Frame::SetupInvoke { address, manager } = read(&mut peer).await else { panic!("setup"); };
+            send(&mut peer, Frame::SetupComplete { address, manager, outcome: CallbackOutcome::Error(failure()) }).await;
+            assert!(matches!(read(&mut peer).await, Frame::LifecycleError { owner: key, .. } if key == owner(1, 1)));
+            finish_call(&mut peer, 1, Value::Null).await;
+        }, async {
+            command_result(&endpoint, "replace").await;
+        });
+    }).await.expect("drive");
+    assert!(returned.get());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_error() {
+    let application = Application {
+        begin: Box::new(|request| {
+            Box::pin(async move {
+                match request {
+                    ApplicationRequest::Lifecycle { context, .. } => {
+                        let fresh = context.applied().await.expect("applied");
+                        let outcome = fresh
+                            .with_session(snapshot("/cwd"))
+                            .await
+                            .expect("callback returned");
+                        assert_eq!(outcome, CallbackOutcome::Error(failure()));
+                        ApplicationCompletion::Lifecycle(Err(failure()))
+                    }
+                    ApplicationRequest::Message { context, .. } => {
+                        assert_eq!(context.access().generation, generation(2));
+                        ApplicationCompletion::Message(CallbackOutcome::Ok)
+                    }
+                    ApplicationRequest::Service { .. } => panic!("unexpected service"),
+                }
+            })
+        }),
+    };
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    driver.drive_until(async {
+        tokio::join!(async {
+            started_call(&mut peer).await;
+            send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(1), action: LifecycleAction::SwitchSession {
+                session_path: "/next".into(), with_session: Some(RegistrationId::new(1).expect("slot")),
+            } }).await;
+            assert!(matches!(read(&mut peer).await, Frame::GenerationAdvanced { .. }));
+            let Frame::WithSessionInvoke { address, .. } = read(&mut peer).await else { panic!("continuation"); };
+            let continuation = Access { call: call(1), scope: ScopeId::Continuation(address.invocation), generation: generation(2) };
+            send(&mut peer, Frame::MessageCall { access: continuation, request: request(2),
+                message: AwaitedMessage::User { content: pi_ai::types::UserContent::Text("hello".into()), options: None } }).await;
+            assert!(matches!(read(&mut peer).await, Frame::MessageComplete { owner: key, outcome: CallbackOutcome::Ok } if key.scope == continuation.scope && key.request == request(2)));
+            send(&mut peer, Frame::WithSessionComplete { address, outcome: CallbackOutcome::Error(failure()) }).await;
+            assert!(matches!(read(&mut peer).await, Frame::ScopeRetired { scope, reason: RetireReason::Completed } if scope == continuation.scope));
+            assert!(matches!(read(&mut peer).await, Frame::LifecycleError { owner: key, .. } if key == owner(1, 1)));
+            finish_call(&mut peer, 1, Value::Null).await;
+        }, async {
+            command_result(&endpoint, "switch").await;
+        });
+    }).await.expect("drive");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_interrupts_hung_application_without_callback_deadline() {
+    let application = quiet();
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (started, receive) = oneshot::channel();
+    driver.drive_until(async {
+        tokio::join!(async {
+            started_call(&mut peer).await;
+            send(&mut peer, Frame::ServiceCall { access: access(1, 1), request: request(1), service: Service::Context,
+                method: "get_cwd".into(), params: None }).await;
+            let _ = started.send(());
+            assert!(matches!(read(&mut peer).await, Frame::CancelScope { scope } if scope == ScopeId::Dispatch(call(1))));
+            assert!(matches!(read(&mut peer).await, Frame::ScopeRetired { reason: RetireReason::Cancelled, .. }));
+        }, async {
+            endpoint.ready().await.expect("ready");
+            let ticket = endpoint.command("hang".into(), String::new()).await.expect("command");
+            receive.await.expect("started");
+            ticket.cancel();
+            assert!(matches!(ticket.result().await, Err(TransportError::Cancelled)));
+        });
+    }).await.expect("drive");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn signals_are_dropped_before_root_compaction() {
+    let (signal, receive) = watch::channel(false);
+    let application = signal_application(receive);
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    driver.drive_until(async {
+        tokio::join!(async {
+            started_call(&mut peer).await;
+            send(&mut peer, Frame::ServiceCall { access: access(1, 1), request: request(1), service: Service::Context,
+                method: "get_signal".into(), params: None }).await;
+            assert!(matches!(read(&mut peer).await, Frame::ServiceComplete { .. }));
+            signal.send(true).expect("signal live");
+            assert!(matches!(read(&mut peer).await, Frame::Signal { access: captured, request: id, aborted: true }
+                if captured == access(1, 1) && id == request(1)));
+            finish_call(&mut peer, 1, Value::Null).await;
+            assert_eq!(signal.receiver_count(), 0);
+        }, async {
+            command_result(&endpoint, "signals").await;
+        });
+    }).await.expect("drive");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn closed_roots_compact_without_resetting_call_ids() {
+    let application = quiet();
+    let policy = TransportPolicy {
+        metadata: 2,
+        ..TransportPolicy::default()
+    };
+    let (Connection { endpoint, driver }, mut peer) = connect(&application, policy);
+    driver.drive_until(async {
+        tokio::join!(async {
+            handshake(&mut peer).await;
+            for id in 1..=20 {
+                assert!(matches!(read(&mut peer).await, Frame::Dispatch { call: key, .. } if key == call(id)));
+                finish_call(&mut peer, id, json!(id)).await;
+            }
+        }, async {
+            endpoint.ready().await.expect("ready");
+            for id in 1..=20 {
+                let result = endpoint.command("repeat".into(), String::new()).await.expect("command").result().await.expect("result");
+                assert_eq!(result.value, json!(id));
+            }
+        });
+    }).await.expect("drive");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn strict_partial_eof_is_not_an_empty_connection_close() {
+    let application = quiet();
+    let (Connection { driver, .. }, mut peer) = connect(&application, TransportPolicy::default());
+    let peer_work = async {
+        peer.write_all(&[0, 0]).await.expect("prefix");
+        peer.shutdown().await.expect("EOF");
+    };
+    let (result, ()) = tokio::join!(driver.run(), peer_work);
+    assert!(
+        matches!(result, Err(TransportError::Protocol(message)) if message.contains("truncated"))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn writer_backpressure_does_not_block_shutdown_or_full_queue() {
+    let application = quiet();
+    let policy = TransportPolicy {
+        queued_intents: 1,
+        shutdown_grace: Duration::from_millis(50),
+        ..TransportPolicy::default()
+    };
+    let (Connection { endpoint, driver }, mut peer) = connect(&application, policy);
+    let (blocked, receive) = oneshot::channel();
+    let work = async {
+        tokio::join!(
+            async {
+                handshake(&mut peer).await;
+                blocked.send(()).expect("ready");
+                std::future::pending::<()>().await;
+            },
+            async {
+                receive.await.expect("handshake");
+                endpoint.ready().await.expect("ready");
+                let _ticket = endpoint
+                    .command("x".repeat(8192), String::new())
+                    .await
+                    .expect("admitted");
+                endpoint.shutdown();
+            }
+        );
+    };
+    let result = tokio::time::timeout(Duration::from_secs(1), driver.drive_until(work))
+        .await
+        .expect("bounded shutdown");
+    assert!(matches!(result, Err(TransportError::Closed)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn byte_quota_rejects_intents_before_enqueue() {
+    let application = quiet();
+    let policy = TransportPolicy {
+        bytes: 2048,
+        ..TransportPolicy::default()
+    };
+    let (Connection { endpoint, driver }, _peer) = connect(&application, policy);
+    assert!(matches!(
+        endpoint.command("x".repeat(100), String::new()).await,
+        Err(TransportError::Capacity)
+    ));
+    drop(driver);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dense_wire_nodes_exhaust_budget_before_schema_decode() {
+    let mut payload = vec![0x99, 0x10, 0x00];
+    payload.resize(4099, 0xf6);
+    let mut wire = u32::try_from(payload.len())
+        .expect("length")
+        .to_be_bytes()
+        .to_vec();
+    wire.extend_from_slice(&payload);
+    let budget = Budget(Arc::new(Semaphore::new(64 * 1024)));
+    let mut reader = io::Reader::new(
+        Box::new(std::io::Cursor::new(wire)),
+        pi_protocol::DEFAULT_MAX_FRAME_LENGTH,
+        budget,
+    );
+    assert!(matches!(reader.next().await, Err(TransportError::Capacity)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn successful_drive_delivers_one_shutdown_before_eof() {
+    let application = quiet();
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (result, ()) = tokio::join!(driver.drive_until(endpoint.ready()), async {
+        handshake(&mut peer).await;
+        assert!(matches!(read(&mut peer).await, Frame::Shutdown));
+        assert_eq!(peer.read(&mut [0]).await.expect("EOF"), 0);
+    });
+    assert!(result.expect("driver").output.is_ok());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_shutdown_delivers_one_shutdown_before_eof() {
+    let application = quiet();
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (result, ()) = tokio::join!(driver.run(), async {
+        handshake(&mut peer).await;
+        endpoint.ready().await.expect("ready");
+        endpoint.shutdown();
+        assert!(matches!(read(&mut peer).await, Frame::Shutdown));
+        assert_eq!(peer.read(&mut [0]).await.expect("EOF"), 0);
+    });
+    assert!(result.expect("driver").reaped);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn piped_stderr_is_rejected_instead_of_silently_discarded() {
+    let application = quiet();
+    let child = tokio::process::Command::new("sh")
+        .args(["-c", "printf diagnostic >&2"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("child");
+    assert!(matches!(
+        Connection::host(child, TransportPolicy::default(), &application),
+        Err(TransportError::Io(message)) if message.contains("inherit stderr")
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn already_aborted_signals_publish_once_then_watch_changes() {
+    for initially_true in [true, false] {
+        let (signal, mut receive) = watch::channel(initially_true);
+        if !initially_true {
+            signal.send(true).expect("abort");
+            assert!(*receive.borrow_and_update());
+        }
+        let application = signal_application(receive);
+        let (Connection { endpoint, driver }, mut peer) =
+            connect(&application, TransportPolicy::default());
+        driver
+            .drive_until(async {
+                tokio::join!(
+                    async {
+                        handshake(&mut peer).await;
+                        assert!(matches!(read(&mut peer).await, Frame::Dispatch { .. }));
+                        send(
+                            &mut peer,
+                            Frame::ServiceCall {
+                                access: access(1, 1),
+                                request: request(1),
+                                service: Service::Context,
+                                method: "get_signal".into(),
+                                params: None,
+                            },
+                        )
+                        .await;
+                        assert!(matches!(
+                            read(&mut peer).await,
+                            Frame::ServiceComplete { .. }
+                        ));
+                        assert!(matches!(
+                            read(&mut peer).await,
+                            Frame::Signal { aborted: true, .. }
+                        ));
+                        signal.send(false).expect("change");
+                        assert!(matches!(
+                            read(&mut peer).await,
+                            Frame::Signal { aborted: false, .. }
+                        ));
+                        finish_call(&mut peer, 1, Value::Null).await;
+                    },
+                    async {
+                        endpoint
+                            .command("signal".into(), String::new())
+                            .await
+                            .expect("command")
+                            .result()
+                            .await
+                            .expect("result");
+                    }
+                );
+            })
+            .await
+            .expect("drive");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn forged_callback_owner_fails_closed() {
+    let application = Application {
+        begin: Box::new(|request| {
+            Box::pin(async move {
+                let ApplicationRequest::Lifecycle { context, .. } = request else {
+                    panic!("lifecycle");
+                };
+                let fresh = context.applied().await.expect("applied");
+                let _ = fresh.setup(manager()).await;
+                ApplicationCompletion::Lifecycle(Err(failure()))
+            })
+        }),
+    };
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let work = async {
+        tokio::join!(
+            async {
+                started_call(&mut peer).await;
+                send(
+                    &mut peer,
+                    Frame::LifecycleCall {
+                        access: access(1, 1),
+                        request: request(1),
+                        action: LifecycleAction::NewSession {
+                            parent_session: None,
+                            setup: Some(RegistrationId::new(1).expect("slot")),
+                            with_session: None,
+                        },
+                    },
+                )
+                .await;
+                let _ = read(&mut peer).await;
+                let Frame::SetupInvoke {
+                    mut address,
+                    manager,
+                } = read(&mut peer).await
+                else {
+                    panic!("setup");
+                };
+                address.owner.request = request(2);
+                send(
+                    &mut peer,
+                    Frame::SetupComplete {
+                        address,
+                        manager,
+                        outcome: CallbackOutcome::Ok,
+                    },
+                )
+                .await;
+                std::future::pending::<()>().await;
+            },
+            async {
+                endpoint.ready().await.expect("ready");
+                let _ = endpoint
+                    .command("replace".into(), String::new())
+                    .await
+                    .expect("command")
+                    .result()
+                    .await;
+                std::future::pending::<()>().await;
+            }
+        );
+    };
+    assert!(matches!(
+        driver.drive_until(work).await,
+        Err(TransportError::Protocol(_))
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn one_live_chain_cannot_evade_retained_metadata_quota() {
+    let application = Application {
+        begin: Box::new(|_| {
+            Box::pin(async {
+                ApplicationCompletion::Service(ServiceReply {
+                    value: Value::Null,
+                    outcome: CallbackOutcome::Ok,
+                    signal: None,
+                })
+            })
+        }),
+    };
+    let policy = TransportPolicy {
+        metadata: 3,
+        ..TransportPolicy::default()
+    };
+    let (Connection { endpoint, driver }, mut peer) = connect(&application, policy);
+    let work = async {
+        tokio::join!(
+            async {
+                started_call(&mut peer).await;
+                for id in 1..=2 {
+                    send(
+                        &mut peer,
+                        Frame::ServiceCall {
+                            access: access(1, 1),
+                            request: request(id),
+                            service: Service::Context,
+                            method: "get_cwd".into(),
+                            params: None,
+                        },
+                    )
+                    .await;
+                    assert!(
+                        matches!(read(&mut peer).await, Frame::ServiceComplete { owner: key, .. } if key.request == request(id))
+                    );
+                }
+                send(
+                    &mut peer,
+                    Frame::ServiceCall {
+                        access: access(1, 1),
+                        request: request(3),
+                        service: Service::Context,
+                        method: "get_cwd".into(),
+                        params: None,
+                    },
+                )
+                .await;
+                std::future::pending::<()>().await;
+            },
+            async {
+                endpoint.ready().await.expect("ready");
+                let _ = endpoint
+                    .command("metadata".into(), String::new())
+                    .await
+                    .expect("command")
+                    .result()
+                    .await;
+                std::future::pending::<()>().await;
+            }
+        );
+    };
+    assert!(matches!(
+        driver.drive_until(work).await,
+        Err(TransportError::Capacity)
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn replay_after_compaction_is_rejected() {
+    let application = quiet();
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let work = async {
+        tokio::join!(
+            async {
+                started_call(&mut peer).await;
+                finish_call(&mut peer, 1, Value::Null).await;
+                send(&mut peer, complete(1, Value::Null)).await;
+                std::future::pending::<()>().await;
+            },
+            async {
+                command_result(&endpoint, "replay").await;
+                std::future::pending::<()>().await;
+            }
+        );
+    };
+    assert!(matches!(
+        driver.drive_until(work).await,
+        Err(TransportError::Protocol(_))
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retirement_rejects_queued_ordinary_work_before_wire_admission() {
+    let application = quiet();
+    let (
+        Connection {
+            endpoint,
+            mut driver,
+        },
+        _peer,
+    ) = connect(&application, TransportPolicy::default());
+    let (reply, result) = oneshot::channel();
+    endpoint
+        .enqueue(
+            Intent::Dispatch {
+                operation: Dispatch::Command {
+                    name: "late".into(),
+                    args: String::new(),
+                },
+                target: None,
+                reply,
+            },
+            endpoint.budget.reserve(1024).expect("charge"),
+        )
+        .expect("enqueue");
+    endpoint.retire();
+    let intent = driver.intents.try_recv().expect("queued");
+    driver.intent(intent.value).expect("local rejection");
+    assert!(matches!(
+        result.await.expect("reply"),
+        Err(TransportError::Retiring)
+    ));
+    assert_eq!(driver.state.calls_issued, 0);
+    assert!(!driver.writer.pending());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn completed_request_handle_cannot_dispatch_while_its_root_is_live() {
+    let retained = Rc::new(RefCell::new(None::<RequestContext>));
+    let retained_in_app = retained.clone();
+    let application = Application {
+        begin: Box::new(move |request| {
+            let ApplicationRequest::Service { context, .. } = request else {
+                panic!("service");
+            };
+            *retained_in_app.borrow_mut() = Some(context);
+            Box::pin(async {
+                ApplicationCompletion::Service(ServiceReply {
+                    value: Value::Null,
+                    outcome: CallbackOutcome::Ok,
+                    signal: None,
+                })
+            })
+        }),
+    };
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    let (settled, receive) = oneshot::channel();
+    let (checked, check) = oneshot::channel();
+    driver
+        .drive_until(async {
+            tokio::join!(
+                async {
+                    started_call(&mut peer).await;
+                    send(
+                        &mut peer,
+                        Frame::ServiceCall {
+                            access: access(1, 1),
+                            request: request(1),
+                            service: Service::Context,
+                            method: "get_cwd".into(),
+                            params: None,
+                        },
+                    )
+                    .await;
+                    assert!(matches!(
+                        read(&mut peer).await,
+                        Frame::ServiceComplete { .. }
+                    ));
+                    settled.send(()).expect("settled");
+                    check.await.expect("checked");
+                    finish_call(&mut peer, 1, Value::Null).await;
+                },
+                async {
+                    endpoint.ready().await.expect("ready");
+                    let ticket = endpoint
+                        .command("live".into(), String::new())
+                        .await
+                        .expect("command");
+                    receive.await.expect("service");
+                    let context = retained.borrow_mut().take().expect("retained");
+                    assert!(matches!(
+                        context.event("late".into(), Value::Null).await,
+                        Err(TransportError::Cancelled)
+                    ));
+                    checked.send(()).expect("checked");
+                    ticket.result().await.expect("result");
+                }
+            );
+        })
+        .await
+        .expect("drive");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn declarations_are_delivered_with_bounded_storage() {
+    let application = quiet();
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    driver
+        .drive_until(async {
+            tokio::join!(
+                async {
+                    send(
+                        &mut peer,
+                        Frame::Hello {
+                            protocol_version: 2,
+                            name: "declarations".into(),
+                            version: "1".into(),
+                        },
+                    )
+                    .await;
+                    let _ = read(&mut peer).await;
+                    send(
+                        &mut peer,
+                        Frame::Declaration {
+                            kind: DeclarationKind::Event,
+                            value: json!("session_start"),
+                        },
+                    )
+                    .await;
+                    send(&mut peer, Frame::Ready).await;
+                },
+                async {
+                    let declarations = endpoint.declarations().await.expect("declarations");
+                    assert_eq!(
+                        declarations,
+                        vec![(DeclarationKind::Event, json!("session_start"))]
+                    );
+                }
+            );
+        })
+        .await
+        .expect("drive");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn full_intent_queue_cannot_suppress_out_of_band_shutdown() {
+    let application = quiet();
+    let policy = TransportPolicy {
+        queued_intents: 1,
+        ..TransportPolicy::default()
+    };
+    let (Connection { endpoint, driver }, _peer) = connect(&application, policy);
+    let (reply, receive) = oneshot::channel();
+    endpoint
+        .enqueue(
+            Intent::Dispatch {
+                operation: Dispatch::Command {
+                    name: "queued".into(),
+                    args: String::new(),
+                },
+                target: None,
+                reply,
+            },
+            endpoint.budget.reserve(1024).expect("charge"),
+        )
+        .expect("fill queue");
+    assert_eq!(endpoint.sender.capacity(), 0);
+    endpoint.shutdown();
+    assert!(driver.run().await.expect("closed").reaped);
+    assert!(receive.await.is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn generation_advance_denies_fresh_old_scope_work_but_allows_recorded_settlement() {
+    let (release, pending) = oneshot::channel();
+    let pending = Rc::new(RefCell::new(Some(pending)));
+    let application = Application {
+        begin: Box::new(move |request| {
+            let ApplicationRequest::Lifecycle { context, action } = request else {
+                panic!("lifecycle");
+            };
+            let pending = if matches!(action, LifecycleAction::WaitForIdle) {
+                pending.borrow_mut().take()
+            } else {
+                None
+            };
+            Box::pin(async move {
+                if let Some(pending) = pending {
+                    pending.await.expect("release");
+                    ApplicationCompletion::Lifecycle(Ok(LifecycleValue::Unit))
+                } else {
+                    let _ = context.applied().await.expect("applied");
+                    ApplicationCompletion::Lifecycle(Ok(LifecycleValue::Replacement {
+                        cancelled: false,
+                    }))
+                }
+            })
+        }),
+    };
+    let (Connection { endpoint, driver }, mut peer) =
+        connect(&application, TransportPolicy::default());
+    driver.drive_until(async {
+        tokio::join!(async {
+            started_call(&mut peer).await;
+            send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(1), action: LifecycleAction::WaitForIdle }).await;
+            send(&mut peer, Frame::LifecycleCall { access: access(1, 1), request: request(2), action: LifecycleAction::NewSession {
+                parent_session: None, setup: None, with_session: None,
+            } }).await;
+            assert!(matches!(read(&mut peer).await, Frame::GenerationAdvanced { current, .. } if current == generation(2)));
+            assert!(matches!(read(&mut peer).await, Frame::LifecycleResult { owner: key, .. } if key == owner(1, 2)));
+            send(&mut peer, Frame::ServiceCall { access: access(1, 1), request: request(3), service: Service::Context,
+                method: "get_cwd".into(), params: None }).await;
+            assert!(matches!(read(&mut peer).await, Frame::ServiceComplete { owner: key, outcome: CallbackOutcome::Error(error), .. }
+                if key == owner(1, 3) && error.code == "stale_context"));
+            release.send(()).expect("release");
+            assert!(matches!(read(&mut peer).await, Frame::LifecycleResult { owner: key, .. } if key == owner(1, 1)));
+            finish_call(&mut peer, 1, Value::Null).await;
+        }, async {
+            command_result(&endpoint, "replace").await;
+        });
+    }).await.expect("drive");
+}

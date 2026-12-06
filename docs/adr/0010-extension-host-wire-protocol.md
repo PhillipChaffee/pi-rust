@@ -61,9 +61,16 @@ handshake, installed receipts, spawn validation, or v1 dispatch.
 
 The namespace contains typed envelopes, structural codecs, a pure connection
 validator, borrowed setup callbacks, and command/continuation traits.
-There is no v2 server, process pump, or runtime binding.
-[#224](https://github.com/PhillipChaffee/pi-rust/issues/224) owns reentrant
-dispatch and bounded child retirement.
+Its inactive caller-polled transport owns a child and validates both directions.
+Application futures run without transport ownership and may be non-Send.
+Ordinary admission closes at retirement while admitted request chains finish.
+Explicit shutdown interrupts pending work independently of callbacks and pipe
+writes. A separate process supervisor retains reaping ownership after the
+shutdown deadline; the result reports whether reaping completed.
+Closed-root compaction preserves connection-wide allocation counters.
+There is no runtime binding or child SDK serve loop.
+These transport changes belong to
+[#224](https://github.com/PhillipChaffee/pi-rust/issues/224).
 [#225](https://github.com/PhillipChaffee/pi-rust/issues/225) owns runtime binding,
 real-child parity tests, and activation.
 The inline setup-failure contract is recorded in

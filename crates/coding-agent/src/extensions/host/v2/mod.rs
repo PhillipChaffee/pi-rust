@@ -1,14 +1,19 @@
 //! Approved, inactive lifecycle contract. Production still speaks version one.
 //!
 //! This namespace has no serve loop, runtime binding, or receipt negotiation.
-//! A future connection actor must validate every incoming and outgoing frame
-//! before dispatching it; ordinary v1 frames confer no v2 authority.
+//! The caller-polled transport validates both directions. Its application and
+//! process-ownership seam is inactive until runtime binding; v1 grants no authority.
 
 mod callbacks;
 mod codec;
 mod frame;
 mod ids;
 mod scope;
+#[allow(
+    dead_code,
+    reason = "the transport is inactive until issue 225 binds the runtime"
+)]
+pub(crate) mod transport;
 
 pub use callbacks::*;
 pub use codec::{decode_frame, encode_frame};
