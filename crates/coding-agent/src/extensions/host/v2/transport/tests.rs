@@ -119,40 +119,57 @@ async fn send_hello(peer: &mut DuplexStream, protocol_version: u64, name: &str) 
     .await;
 }
 
-async fn drive_peer<P, PFut, U, UFut>(
+async fn drive_closable_peer<P, U>(
     application: &dyn LocalApplication,
     policy: TransportPolicy,
     peer_work: P,
     user_work: U,
 ) -> Result<Driven<()>, TransportError>
 where
-    P: FnOnce(DuplexStream) -> PFut,
-    PFut: Future<Output = ()>,
-    U: FnOnce(Endpoint) -> UFut,
-    UFut: Future<Output = ()>,
+    P: AsyncFnOnce(&mut Option<DuplexStream>),
+    U: AsyncFnOnce(&Endpoint),
 {
     let (Connection { endpoint, driver }, peer) = connect(application, policy);
+    let mut peer = Some(peer);
     driver
-        .drive_until(async move {
-            tokio::join!(peer_work(peer), user_work(endpoint));
+        .drive_until(async {
+            tokio::join!(peer_work(&mut peer), user_work(&endpoint));
         })
         .await
 }
 
-async fn drive_command<P, PFut>(application: &dyn LocalApplication, command: &str, peer_work: P)
+async fn drive_peer<P, U>(
+    application: &dyn LocalApplication,
+    policy: TransportPolicy,
+    peer_work: P,
+    user_work: U,
+) -> Result<Driven<()>, TransportError>
 where
-    P: FnOnce(DuplexStream) -> PFut,
-    PFut: Future<Output = ()>,
+    P: AsyncFnOnce(&mut DuplexStream),
+    U: AsyncFnOnce(&Endpoint),
+{
+    drive_closable_peer(
+        application,
+        policy,
+        async |peer| peer_work(peer.as_mut().expect("open peer")).await,
+        user_work,
+    )
+    .await
+}
+
+async fn drive_command<P>(application: &dyn LocalApplication, command: &str, peer_work: P)
+where
+    P: AsyncFnOnce(&mut DuplexStream),
 {
     drive_peer(
         application,
         TransportPolicy::default(),
-        |mut peer| async move {
-            started_call(&mut peer).await;
+        async |peer| {
+            started_call(peer).await;
             peer_work(peer).await;
         },
-        |endpoint| async move {
-            command_result(&endpoint, command).await;
+        async |endpoint| {
+            command_result(endpoint, command).await;
         },
     )
     .await
@@ -201,7 +218,7 @@ fn spawn_piped_child(
         .expect("child")
 }
 
-async fn run_bootstrap_failure<P, PFut>(
+async fn run_bootstrap_failure<P>(
     policy: TransportPolicy,
     peer_work: P,
 ) -> (
@@ -209,17 +226,16 @@ async fn run_bootstrap_failure<P, PFut>(
     Result<Vec<(DeclarationKind, Value)>, TransportError>,
 )
 where
-    P: FnOnce(DuplexStream) -> PFut,
-    PFut: Future<Output = ()>,
+    P: AsyncFnOnce(&mut DuplexStream),
 {
     let application = quiet();
-    let (Connection { endpoint, driver }, peer) = connect(&application, policy);
+    let (Connection { endpoint, driver }, mut peer) = connect(&application, policy);
     let (driver_result, declarations, ()) =
-        tokio::join!(driver.run(), endpoint.declarations(), peer_work(peer));
+        tokio::join!(driver.run(), endpoint.declarations(), peer_work(&mut peer));
     (driver_result, declarations)
 }
 
-async fn run_pending_dispatch_failure<P, PFut>(
+async fn run_pending_dispatch_failure<P>(
     command: &str,
     peer_work: P,
 ) -> (
@@ -228,8 +244,7 @@ async fn run_pending_dispatch_failure<P, PFut>(
     Result<DispatchTicket, TransportError>,
 )
 where
-    P: FnOnce(DuplexStream) -> PFut,
-    PFut: Future<Output = ()>,
+    P: AsyncFnOnce(&mut DuplexStream),
 {
     let application = quiet();
     let (Connection { endpoint, driver }, mut peer) =
@@ -238,7 +253,7 @@ where
         tokio::join!(
             async {
                 started_call(&mut peer).await;
-                peer_work(peer).await;
+                peer_work(&mut peer).await;
             },
             async {
                 let ticket = ready_command(&endpoint, command).await;
@@ -388,10 +403,10 @@ async fn denied_ordinary_lifecycle_request_is_exactly_correlated_and_not_dispatc
     drive_peer(
         &application,
         TransportPolicy::default(),
-        |mut peer| async move {
-            started_call(&mut peer).await;
+        async |peer| {
+            started_call(peer).await;
             send(
-                &mut peer,
+                peer,
                 Frame::LifecycleCall {
                     access: access(1, 1),
                     request: request(1),
@@ -400,13 +415,13 @@ async fn denied_ordinary_lifecycle_request_is_exactly_correlated_and_not_dispatc
             )
             .await;
             assert!(matches!(
-                read(&mut peer).await,
+                read(peer).await,
                 Frame::LifecycleError { owner: key, error }
                     if key == owner(1, 1) && error.code == "command_context_required"
             ));
-            finish_call(&mut peer, 1, Value::Null).await;
+            finish_call(peer, 1, Value::Null).await;
         },
-        |endpoint| async move {
+        async |endpoint| {
             endpoint.ready().await.expect("ready");
             endpoint
                 .dispatch(Dispatch::Event {
@@ -448,9 +463,9 @@ async fn denied_message_does_not_query_or_construct_application_handler() {
         }
     }
     let application = ObservedMessages(Cell::new(0));
-    drive_command(&application, "message", |mut peer| async move {
+    drive_command(&application, "message", async |peer| {
         send(
-            &mut peer,
+            peer,
             Frame::MessageCall {
                 access: access(1, 1),
                 request: request(1),
@@ -462,11 +477,11 @@ async fn denied_message_does_not_query_or_construct_application_handler() {
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::MessageComplete { owner: key, outcome: CallbackOutcome::Error(error) }
                 if key == owner(1, 1) && error.code == "continuation_required"
         ));
-        finish_call(&mut peer, 1, Value::Null).await;
+        finish_call(peer, 1, Value::Null).await;
     })
     .await;
     assert_eq!(application.0.get(), 0);
@@ -526,10 +541,10 @@ async fn absent_message_capability_returns_correlated_unsupported_outcome() {
             })
         }),
     };
-    drive_command(&application, "message", |mut peer| async move {
-        let (address, access) = invoke_switch_continuation(&mut peer).await;
+    drive_command(&application, "message", async |peer| {
+        let (address, access) = invoke_switch_continuation(peer).await;
         send(
-            &mut peer,
+            peer,
             Frame::MessageCall {
                 access,
                 request: request(2),
@@ -541,14 +556,14 @@ async fn absent_message_capability_returns_correlated_unsupported_outcome() {
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::MessageComplete { owner: key, outcome: CallbackOutcome::Error(error) }
                 if key.scope == access.scope
                     && key.request == request(2)
                     && error.code == "unsupported_inactive_slice"
         ));
         send(
-            &mut peer,
+            peer,
             Frame::WithSessionComplete {
                 address,
                 outcome: CallbackOutcome::Ok,
@@ -556,14 +571,14 @@ async fn absent_message_capability_returns_correlated_unsupported_outcome() {
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::ScopeRetired { scope, .. } if scope == access.scope
         ));
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::LifecycleError { owner: key, .. } if key == owner(1, 1)
         ));
-        finish_call(&mut peer, 1, Value::Null).await;
+        finish_call(peer, 1, Value::Null).await;
     })
     .await;
 }
@@ -592,9 +607,9 @@ async fn setup_error_returns_manager_before_lifecycle_error() {
             })
         }),
     };
-    drive_command(&application, "replace", |mut peer| async move {
+    drive_command(&application, "replace", async |peer| {
         send(
-            &mut peer,
+            peer,
             Frame::LifecycleCall {
                 access: access(1, 1),
                 request: request(1),
@@ -607,15 +622,15 @@ async fn setup_error_returns_manager_before_lifecycle_error() {
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::GenerationAdvanced { previous, current }
                 if previous == generation(1) && current == generation(2)
         ));
-        let Frame::SetupInvoke { address, manager } = read(&mut peer).await else {
+        let Frame::SetupInvoke { address, manager } = read(peer).await else {
             panic!("setup");
         };
         send(
-            &mut peer,
+            peer,
             Frame::SetupComplete {
                 address,
                 manager,
@@ -624,10 +639,10 @@ async fn setup_error_returns_manager_before_lifecycle_error() {
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::LifecycleError { owner: key, .. } if key == owner(1, 1)
         ));
-        finish_call(&mut peer, 1, Value::Null).await;
+        finish_call(peer, 1, Value::Null).await;
     })
     .await;
     assert!(returned.get());
@@ -669,10 +684,10 @@ async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_erro
             Box::pin(async { CallbackOutcome::Ok })
         }),
     };
-    drive_command(&application, "switch", |mut peer| async move {
-        let (address, continuation) = invoke_switch_continuation(&mut peer).await;
+    drive_command(&application, "switch", async |peer| {
+        let (address, continuation) = invoke_switch_continuation(peer).await;
         send(
-            &mut peer,
+            peer,
             Frame::MessageCall {
                 access: continuation,
                 request: request(2),
@@ -687,12 +702,12 @@ async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_erro
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::MessageComplete { owner: key, outcome: CallbackOutcome::Ok }
                 if key.scope == continuation.scope && key.request == request(2)
         ));
         send(
-            &mut peer,
+            peer,
             Frame::WithSessionComplete {
                 address,
                 outcome: CallbackOutcome::Error(failure()),
@@ -700,15 +715,15 @@ async fn fresh_continuation_dispatches_awaited_message_and_returns_callback_erro
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::ScopeRetired { scope, reason: RetireReason::Completed }
                 if scope == continuation.scope
         ));
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::LifecycleError { owner: key, .. } if key == owner(1, 1)
         ));
-        finish_call(&mut peer, 1, Value::Null).await;
+        finish_call(peer, 1, Value::Null).await;
     })
     .await;
 }
@@ -739,10 +754,10 @@ async fn cancellation_interrupts_hung_application_without_callback_deadline() {
     drive_peer(
         &application,
         TransportPolicy::default(),
-        |mut peer| async move {
-            started_call(&mut peer).await;
+        async |peer| {
+            started_call(peer).await;
             send(
-                &mut peer,
+                peer,
                 Frame::ServiceCall {
                     access: access(1, 1),
                     request: request(1),
@@ -753,19 +768,19 @@ async fn cancellation_interrupts_hung_application_without_callback_deadline() {
             )
             .await;
             assert!(matches!(
-                read(&mut peer).await,
+                read(peer).await,
                 Frame::CancelScope { scope } if scope == ScopeId::Dispatch(call(1))
             ));
             assert!(matches!(
-                read(&mut peer).await,
+                read(peer).await,
                 Frame::ScopeRetired {
                     reason: RetireReason::Cancelled,
                     ..
                 }
             ));
         },
-        |endpoint| async move {
-            let ticket = ready_command(&endpoint, "hang").await;
+        async |endpoint| {
+            let ticket = ready_command(endpoint, "hang").await;
             receive.await.expect("started");
             ticket.cancel();
             assert!(matches!(
@@ -783,9 +798,9 @@ async fn cancellation_interrupts_hung_application_without_callback_deadline() {
 async fn signals_are_dropped_before_root_compaction() {
     let (signal, receive) = watch::channel(false);
     let application = signal_application(receive);
-    drive_command(&application, "signals", |mut peer| async move {
+    drive_command(&application, "signals", async |peer| {
         send(
-            &mut peer,
+            peer,
             Frame::ServiceCall {
                 access: access(1, 1),
                 request: request(1),
@@ -795,17 +810,14 @@ async fn signals_are_dropped_before_root_compaction() {
             },
         )
         .await;
-        assert!(matches!(
-            read(&mut peer).await,
-            Frame::ServiceComplete { .. }
-        ));
+        assert!(matches!(read(peer).await, Frame::ServiceComplete { .. }));
         signal.send(true).expect("signal live");
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::Signal { access: captured, request: id, aborted: true }
                 if captured == access(1, 1) && id == request(1)
         ));
-        finish_call(&mut peer, 1, Value::Null).await;
+        finish_call(peer, 1, Value::Null).await;
         assert_eq!(signal.receiver_count(), 0);
     })
     .await;
@@ -983,8 +995,8 @@ async fn piped_stderr_rejection_supervises_and_reaps_lingering_child() {
 #[tokio::test(flavor = "current_thread")]
 async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
     let (driver_result, declarations) =
-        run_bootstrap_failure(TransportPolicy::default(), |mut peer| async move {
-            send_hello(&mut peer, 1, "wrong-version").await;
+        run_bootstrap_failure(TransportPolicy::default(), async |peer| {
+            send_hello(peer, 1, "wrong-version").await;
         })
         .await;
     assert!(matches!(
@@ -995,7 +1007,7 @@ async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
     assert!(matches!(driver_result, Err(TransportError::Protocol(_))));
 
     let (driver_result, declarations) =
-        run_bootstrap_failure(TransportPolicy::default(), |mut peer| async move {
+        run_bootstrap_failure(TransportPolicy::default(), async |peer| {
             peer.write_all(&[0, 0, 0, 1, 0xff])
                 .await
                 .expect("malformed bytes");
@@ -1006,9 +1018,9 @@ async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
     assert!(matches!(driver_result, Err(TransportError::Protocol(_))));
 
     let (driver_result, declarations) =
-        run_bootstrap_failure(TransportPolicy::default(), |mut peer| async move {
-            send_hello(&mut peer, 2, "eof").await;
-            let _ = read(&mut peer).await;
+        run_bootstrap_failure(TransportPolicy::default(), async |peer| {
+            send_hello(peer, 2, "eof").await;
+            let _ = read(peer).await;
             peer.shutdown().await.expect("eof");
         })
         .await;
@@ -1022,12 +1034,12 @@ async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
         declarations: 1,
         ..TransportPolicy::default()
     };
-    let (driver_result, declarations) = run_bootstrap_failure(policy, |mut peer| async move {
-        send_hello(&mut peer, 2, "capacity").await;
-        let _ = read(&mut peer).await;
+    let (driver_result, declarations) = run_bootstrap_failure(policy, async |peer| {
+        send_hello(peer, 2, "capacity").await;
+        let _ = read(peer).await;
         for _ in 0..2 {
             send(
-                &mut peer,
+                peer,
                 Frame::Declaration {
                     kind: DeclarationKind::Event,
                     value: json!("session_start"),
@@ -1044,7 +1056,7 @@ async fn bootstrap_failures_preserve_version_protocol_io_and_capacity_causes() {
 #[tokio::test(flavor = "current_thread")]
 async fn pending_dispatch_retains_actual_transport_cause_instead_of_closed() {
     let (driver_result, ticket_result, after_result) =
-        run_pending_dispatch_failure("boom", |mut peer| async move {
+        run_pending_dispatch_failure("boom", async |peer| {
             peer.write_all(&[0, 0, 0, 1, 0xff])
                 .await
                 .expect("malformed");
@@ -1056,7 +1068,7 @@ async fn pending_dispatch_retains_actual_transport_cause_instead_of_closed() {
     assert!(matches!(driver_result, Err(TransportError::Protocol(_))));
 
     let (driver_result, ticket_result, after_result) =
-        run_pending_dispatch_failure("eof", |mut peer| async move {
+        run_pending_dispatch_failure("eof", async |peer| {
             peer.shutdown().await.expect("eof");
         })
         .await;
@@ -1147,10 +1159,10 @@ async fn forged_callback_owner_fails_closed() {
     let result = drive_peer(
         &application,
         TransportPolicy::default(),
-        |mut peer| async move {
-            started_call(&mut peer).await;
+        async |peer| {
+            started_call(peer).await;
             send(
-                &mut peer,
+                peer,
                 Frame::LifecycleCall {
                     access: access(1, 1),
                     request: request(1),
@@ -1162,17 +1174,17 @@ async fn forged_callback_owner_fails_closed() {
                 },
             )
             .await;
-            let _ = read(&mut peer).await;
+            let _ = read(peer).await;
             let Frame::SetupInvoke {
                 mut address,
                 manager,
-            } = read(&mut peer).await
+            } = read(peer).await
             else {
                 panic!("setup");
             };
             address.owner.request = request(2);
             send(
-                &mut peer,
+                peer,
                 Frame::SetupComplete {
                     address,
                     manager,
@@ -1182,8 +1194,8 @@ async fn forged_callback_owner_fails_closed() {
             .await;
             std::future::pending::<()>().await;
         },
-        |endpoint| async move {
-            let _ = ready_command(&endpoint, "replace").await.result().await;
+        async |endpoint| {
+            let _ = ready_command(endpoint, "replace").await.result().await;
             std::future::pending::<()>().await;
         },
     )
@@ -1211,11 +1223,11 @@ async fn one_live_chain_cannot_evade_retained_metadata_quota() {
     let result = drive_peer(
         &application,
         policy,
-        |mut peer| async move {
-            started_call(&mut peer).await;
+        async |peer| {
+            started_call(peer).await;
             for id in 1..=2 {
                 send(
-                    &mut peer,
+                    peer,
                     Frame::ServiceCall {
                         access: access(1, 1),
                         request: request(id),
@@ -1226,11 +1238,11 @@ async fn one_live_chain_cannot_evade_retained_metadata_quota() {
                 )
                 .await;
                 assert!(
-                    matches!(read(&mut peer).await, Frame::ServiceComplete { owner: key, .. } if key.request == request(id))
+                    matches!(read(peer).await, Frame::ServiceComplete { owner: key, .. } if key.request == request(id))
                 );
             }
             send(
-                &mut peer,
+                peer,
                 Frame::ServiceCall {
                     access: access(1, 1),
                     request: request(3),
@@ -1242,8 +1254,8 @@ async fn one_live_chain_cannot_evade_retained_metadata_quota() {
             .await;
             std::future::pending::<()>().await;
         },
-        |endpoint| async move {
-            let _ = ready_command(&endpoint, "metadata").await.result().await;
+        async |endpoint| {
+            let _ = ready_command(endpoint, "metadata").await.result().await;
             std::future::pending::<()>().await;
         },
     )
@@ -1257,14 +1269,14 @@ async fn replay_after_compaction_is_rejected() {
     let result = drive_peer(
         &application,
         TransportPolicy::default(),
-        |mut peer| async move {
-            started_call(&mut peer).await;
-            finish_call(&mut peer, 1, Value::Null).await;
-            send(&mut peer, complete(1, Value::Null)).await;
+        async |peer| {
+            started_call(peer).await;
+            finish_call(peer, 1, Value::Null).await;
+            send(peer, complete(1, Value::Null)).await;
             std::future::pending::<()>().await;
         },
-        |endpoint| async move {
-            command_result(&endpoint, "replay").await;
+        async |endpoint| {
+            command_result(endpoint, "replay").await;
             std::future::pending::<()>().await;
         },
     )
@@ -1382,20 +1394,20 @@ async fn declarations_are_delivered_with_bounded_storage() {
     drive_peer(
         &application,
         TransportPolicy::default(),
-        |mut peer| async move {
-            send_hello(&mut peer, 2, "declarations").await;
-            let _ = read(&mut peer).await;
+        async |peer| {
+            send_hello(peer, 2, "declarations").await;
+            let _ = read(peer).await;
             send(
-                &mut peer,
+                peer,
                 Frame::Declaration {
                     kind: DeclarationKind::Event,
                     value: json!("session_start"),
                 },
             )
             .await;
-            send(&mut peer, Frame::Ready).await;
+            send(peer, Frame::Ready).await;
         },
-        |endpoint| async move {
+        async |endpoint| {
             let declarations = endpoint.declarations().await.expect("declarations");
             assert_eq!(
                 declarations,
@@ -1463,9 +1475,9 @@ async fn generation_advance_denies_fresh_old_scope_work_but_allows_recorded_sett
             })
         }),
     };
-    drive_command(&application, "replace", |mut peer| async move {
+    drive_command(&application, "replace", async |peer| {
         send(
-            &mut peer,
+            peer,
             Frame::LifecycleCall {
                 access: access(1, 1),
                 request: request(1),
@@ -1474,7 +1486,7 @@ async fn generation_advance_denies_fresh_old_scope_work_but_allows_recorded_sett
         )
         .await;
         send(
-            &mut peer,
+            peer,
             Frame::LifecycleCall {
                 access: access(1, 1),
                 request: request(2),
@@ -1487,15 +1499,15 @@ async fn generation_advance_denies_fresh_old_scope_work_but_allows_recorded_sett
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::GenerationAdvanced { current, .. } if current == generation(2)
         ));
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::LifecycleResult { owner: key, .. } if key == owner(1, 2)
         ));
         send(
-            &mut peer,
+            peer,
             Frame::ServiceCall {
                 access: access(1, 1),
                 request: request(3),
@@ -1506,16 +1518,16 @@ async fn generation_advance_denies_fresh_old_scope_work_but_allows_recorded_sett
         )
         .await;
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::ServiceComplete { owner: key, outcome: CallbackOutcome::Error(error), .. }
                 if key == owner(1, 3) && error.code == "stale_context"
         ));
         release.send(()).expect("release");
         assert!(matches!(
-            read(&mut peer).await,
+            read(peer).await,
             Frame::LifecycleResult { owner: key, .. } if key == owner(1, 1)
         ));
-        finish_call(&mut peer, 1, Value::Null).await;
+        finish_call(peer, 1, Value::Null).await;
     })
     .await;
 }

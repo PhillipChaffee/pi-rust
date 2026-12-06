@@ -26,13 +26,14 @@ async fn native_setup_eof_retains_controller_error_before_wire_conversion() {
             Box::pin(std::future::pending())
         }),
     };
-    let _ = drive_peer(
+    let _ = drive_closable_peer(
         &application,
         TransportPolicy::default(),
-        |mut peer| async move {
-            started_call(&mut peer).await;
+        async |peer| {
+            let stream = peer.as_mut().expect("open peer");
+            started_call(stream).await;
             send(
-                &mut peer,
+                stream,
                 Frame::LifecycleCall {
                     access: access(1, 1),
                     request: request(1),
@@ -45,15 +46,15 @@ async fn native_setup_eof_retains_controller_error_before_wire_conversion() {
             )
             .await;
             assert!(matches!(
-                read(&mut peer).await,
+                read(stream).await,
                 Frame::GenerationAdvanced { .. }
             ));
-            assert!(matches!(read(&mut peer).await, Frame::SetupInvoke { .. }));
-            drop(peer);
+            assert!(matches!(read(stream).await, Frame::SetupInvoke { .. }));
+            drop(peer.take());
             std::future::pending::<()>().await;
         },
-        |endpoint| async move {
-            let _ = ready_command(&endpoint, "replace").await.result().await;
+        async |endpoint| {
+            let _ = ready_command(endpoint, "replace").await.result().await;
             std::future::pending::<()>().await;
         },
     )
