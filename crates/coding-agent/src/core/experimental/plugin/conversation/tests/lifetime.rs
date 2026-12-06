@@ -473,7 +473,7 @@ fn keyed_fixture() -> Result<PluginDefinition> {
             let keyed = keyed.clone();
             Box::pin(async move {
                 let runtime = context.runtime();
-                let key = "application-key".repeat(128);
+                let key = "k".repeat(256);
                 let old = runtime
                     .spawn(&spawner, &key, keyed.implementation())
                     .await?;
@@ -507,7 +507,7 @@ async fn acknowledge_keyed_incarnation(peer: &mut Peer, instance: InstanceId) ->
     else {
         return Err(protocol("missing keyed spawn"));
     };
-    assert_eq!(key, "application-key".repeat(128));
+    assert_eq!(key, "k".repeat(256));
     let lease = LeaseId(instance.0 + 100);
     peer.reply(request, Outcome::Spawned { instance, lease })
         .await?;
