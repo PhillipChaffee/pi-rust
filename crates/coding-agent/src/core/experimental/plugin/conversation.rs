@@ -260,6 +260,7 @@ impl Authority {
             && let Some(instance) = self.instances.get_mut(&instance)
         {
             instance.live = false;
+            instance.key = String::new();
         }
         self.owners.insert(owner, Life::Retired);
         self.uses.retain(|(candidate, _)| *candidate != owner);
@@ -938,7 +939,12 @@ impl Conversation {
         subscription: SubscriptionId,
         instances: &[InstanceId],
     ) -> Result<()> {
-        if authority.owners.len() + instances.len() > wire::LIMIT
+        let admitted = authority
+            .owners
+            .values()
+            .filter(|life| **life != Life::Retired)
+            .count();
+        if admitted + instances.len() > wire::LIMIT
             || instances.iter().collect::<BTreeSet<_>>().len() != instances.len()
         {
             return Err(PluginError::Limit);
@@ -2189,7 +2195,7 @@ impl Conversation {
                         Instance {
                             owner: pending.owner,
                             slot,
-                            key,
+                            key: if live { key } else { String::new() },
                             lease: *lease,
                             live,
                         },
