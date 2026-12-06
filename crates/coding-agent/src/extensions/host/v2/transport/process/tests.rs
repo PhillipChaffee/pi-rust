@@ -14,6 +14,7 @@ use tokio::process::{Child, Command};
 
 use super::super::*;
 use crate::extensions::host::v2::RequestId;
+use crate::session_manager::SessionManager;
 
 struct Peer {
     root: TempDir,
@@ -479,4 +480,126 @@ async fn malformed_real_child_releases_pending_call_and_is_reaped() {
     .await
     .expect("malformed child must not retain a pending call");
     assert!(matches!(closed, Err(TransportError::Protocol(_))));
+}
+
+fn pending_callback_peer(manager: Option<ManagerTransfer>) -> Peer {
+    let address = CallbackAddress {
+        owner: owner(),
+        registration: RegistrationId::new(1).expect("registration"),
+        invocation: InvocationId::new(1).expect("invocation"),
+        generation: generation(2),
+    };
+    let mut peer = Peer::new();
+    peer.handshake();
+    peer.expect(dispatch(1, 1, command("cancel")));
+    let setup = manager.is_some();
+    peer.send(Frame::LifecycleCall {
+        access: access(),
+        request: owner().request,
+        action: LifecycleAction::NewSession {
+            parent_session: None,
+            setup: setup.then_some(address.registration),
+            with_session: (!setup).then_some(address.registration),
+        },
+    });
+    peer.expect(Frame::GenerationAdvanced {
+        previous: generation(1),
+        current: generation(2),
+    });
+    peer.expect(manager.map_or_else(
+        || Frame::WithSessionInvoke {
+            address,
+            context: Box::new(ContextSnapshot {
+                cwd: "/callback".into(),
+                model: None,
+                thinking_level: None,
+                session_id: None,
+                session_file: None,
+            }),
+        },
+        |manager| Frame::SetupInvoke { address, manager },
+    ));
+    peer.send(Frame::DispatchUpdate {
+        call: call(1),
+        value: json!("callback owns execution"),
+    });
+    peer.expect(Frame::CancelScope {
+        scope: access().scope,
+    });
+    peer.retired(call(1), RetireReason::Cancelled);
+    peer.shutdown();
+    peer
+}
+
+async fn cancel_native_callback(setup: bool) {
+    let manager = setup.then(|| {
+        ManagerTransfer::take(
+            SessionManager::in_memory(Some("/callback"), None, None).expect("manager"),
+        )
+    });
+    let peer = pending_callback_peer(manager.clone());
+    let application = Application {
+        begin: Box::new(move |request| {
+            let manager = manager.clone();
+            Box::pin(async move {
+                let ApplicationRequest::Lifecycle { context, .. } = request else {
+                    panic!("expected lifecycle");
+                };
+                let applied = context.applied().await.expect("generation advanced");
+                match manager {
+                    Some(manager) => {
+                        let _ = applied.setup(manager).await;
+                    }
+                    None => {
+                        let _ = applied
+                            .with_session(ContextSnapshot {
+                                cwd: "/callback".into(),
+                                model: None,
+                                thinking_level: None,
+                                session_id: None,
+                                session_file: None,
+                            })
+                            .await;
+                    }
+                }
+                panic!("cancelled callback application must not resume");
+            })
+        }),
+    };
+    let Connection { endpoint, driver } =
+        Connection::host(peer.spawn(), TransportPolicy::default(), &application).expect("connect");
+    let work = async {
+        endpoint.ready().await.expect("ready");
+        let mut ticket = endpoint
+            .command("cancel".into(), String::new())
+            .await
+            .expect("command");
+        assert_eq!(
+            ticket.update().await,
+            Some(json!("callback owns execution"))
+        );
+        endpoint.retire();
+        ticket.cancel();
+        assert!(matches!(
+            ticket.result().await,
+            Err(TransportError::Cancelled)
+        ));
+    };
+    let (closed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(driver.run(), work)
+    })
+    .await
+    .expect("callback cancellation cannot wait for completion");
+    assert!(closed.expect("closed").reaped);
+    assert!(peer.finished());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_child_setup_ownership_can_be_cancelled_without_recovery() {
+    cancel_native_callback(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_child_continuation_can_be_cancelled_without_waiting_for_its_return() {
+    cancel_native_callback(false).await;
 }

@@ -9,6 +9,10 @@ use super::{
 };
 
 mod preflight;
+#[cfg(test)]
+mod partial {
+    mod tests;
+}
 
 pub(super) struct Reader {
     input: Box<dyn AsyncRead + Unpin + Send>,
@@ -96,6 +100,7 @@ pub(super) struct Writer {
     output: Option<Box<dyn AsyncWrite + Unpin + Send>>,
     queue: VecDeque<Charged<Vec<u8>>>,
     offset: usize,
+    flushing: bool,
     budget: Budget,
 }
 
@@ -105,6 +110,7 @@ impl Writer {
             output: Some(output),
             queue: VecDeque::new(),
             offset: 0,
+            flushing: false,
             budget,
         }
     }
@@ -129,15 +135,24 @@ impl Writer {
         self.queue.push_back(bytes);
     }
     pub(super) fn pending(&self) -> bool {
-        !self.queue.is_empty()
+        self.flushing || !self.queue.is_empty()
     }
     pub(super) fn close(&mut self) {
         self.output = None;
         self.queue.clear();
+        self.flushing = false;
     }
 
     pub(super) async fn write_one_frame(&mut self) -> Result<(), TransportError> {
         let output = self.output.as_mut().ok_or(TransportError::Closed)?;
+        if self.flushing {
+            output
+                .flush()
+                .await
+                .map_err(|error| TransportError::Io(error.to_string()))?;
+            self.flushing = false;
+            return Ok(());
+        }
         if let Some(frame) = self.queue.front() {
             while self.offset < frame.value.len() {
                 let count = output
@@ -151,11 +166,14 @@ impl Writer {
             }
             self.queue.pop_front();
             self.offset = 0;
+            self.flushing = true;
         }
         output
             .flush()
             .await
-            .map_err(|error| TransportError::Io(error.to_string()))
+            .map_err(|error| TransportError::Io(error.to_string()))?;
+        self.flushing = false;
+        Ok(())
     }
 }
 
