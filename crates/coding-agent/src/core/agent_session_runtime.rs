@@ -7,10 +7,9 @@
 //! `session_shutdown`, invalidates the outgoing extension contexts, then
 //! builds the next runtime through the caller's factory.
 //!
-//! Restatements: the factory and callbacks are Rust closures over boxed
-//! futures; the new-session `setup` callback runs against a cloned manager
-//! that is written back before the session reads it, because the manager sits
-//! behind a `std::sync::Mutex` that cannot be held across an await.
+//! The factory and callbacks use boxed futures. New-session `setup` accesses
+//! the installed replacement through [`crate::session_manager::SetupSessionManager`].
+//! Its synchronous mutations remain visible during awaits and after failure.
 
 use std::sync::Arc;
 
