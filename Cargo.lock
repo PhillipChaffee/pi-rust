@@ -2628,6 +2628,7 @@ dependencies = [
  "notify",
  "pi-agent-core",
  "pi-ai",
+ "pi-chord",
  "pi-protocol",
  "pi-tui",
  "rand 0.9.5",
