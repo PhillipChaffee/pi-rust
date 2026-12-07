@@ -273,3 +273,260 @@ fn fan_in_signals_register_wakers_on_their_leaves_and_ignore_direct_aborts() {
     second.abort_without_reason();
     assert_eq!(poll_wait(&mut wait), Poll::Ready(AbortReason::Aborted));
 }
+
+struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+impl CountingWaker {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::task::Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn abort_between_check_and_register(
+    signal: &AbortSignal,
+    controller: AbortController,
+    reason: &'static str,
+) -> (Poll<AbortReason>, Arc<CountingWaker>) {
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let done = Arc::new(std::sync::Barrier::new(2));
+    let thread = std::thread::spawn({
+        let start = Arc::clone(&start);
+        let done = Arc::clone(&done);
+        move || {
+            start.wait();
+            controller.abort(reason);
+            done.wait();
+        }
+    });
+    let tracker = Arc::new(CountingWaker::new());
+    let waker = Waker::from(Arc::clone(&tracker));
+    let cx = TaskContext::from_waker(&waker);
+    let mut wait = signal.wait();
+    let polled = wait.poll_with(&cx, || {
+        start.wait();
+        done.wait();
+    });
+    drop(waker);
+    assert!(thread.join().is_ok());
+    (polled, tracker)
+}
+
+#[test]
+fn wait_aborted_resolves_when_cross_thread_abort_races_check_and_register() {
+    let owned = AbortController::new();
+    let (polled, tracker) =
+        abort_between_check_and_register(owned.signal(), owned.clone(), "cross-thread");
+    assert_eq!(
+        polled,
+        Poll::Ready(AbortReason::Caller("cross-thread".into()))
+    );
+    assert_eq!(Arc::strong_count(&tracker), 1);
+
+    let first = AbortController::new();
+    let second = AbortController::new();
+    let fan_in = AbortSignal::any(vec![first.signal().clone(), second.signal().clone()]);
+    let (fan_polled, fan_tracker) =
+        abort_between_check_and_register(&fan_in, second, "fan-in-race");
+    assert_eq!(
+        fan_polled,
+        Poll::Ready(AbortReason::Caller("fan-in-race".into()))
+    );
+    assert_eq!(
+        Arc::strong_count(&fan_tracker),
+        1,
+        "fan-in unregisters sibling leaves when another leaf wins the race"
+    );
+    first.abort("later");
+    assert_eq!(fan_tracker.count(), 0);
+}
+
+#[test]
+fn wait_aborted_replaces_moved_waker_and_unregisters_on_drop() {
+    let owned = AbortController::new();
+    let mut wait = owned.signal().wait();
+    let first_tracker = Arc::new(CountingWaker::new());
+    let first_waker = Waker::from(Arc::clone(&first_tracker));
+    let mut first_cx = TaskContext::from_waker(&first_waker);
+    assert_eq!(std::pin::pin!(&mut wait).poll(&mut first_cx), Poll::Pending);
+    drop(first_waker);
+    assert_eq!(Arc::strong_count(&first_tracker), 2);
+
+    let second_tracker = Arc::new(CountingWaker::new());
+    let second_waker = Waker::from(Arc::clone(&second_tracker));
+    let mut second_cx = TaskContext::from_waker(&second_waker);
+    assert_eq!(
+        std::pin::pin!(&mut wait).poll(&mut second_cx),
+        Poll::Pending
+    );
+    assert_eq!(
+        Arc::strong_count(&first_tracker),
+        1,
+        "repoll with a distinct waker releases the previous waker"
+    );
+    assert_eq!(
+        std::pin::pin!(&mut wait).poll(&mut second_cx),
+        Poll::Pending
+    );
+    drop(second_waker);
+    assert_eq!(Arc::strong_count(&second_tracker), 2);
+
+    owned.abort("moved");
+    assert_eq!(first_tracker.count(), 0);
+    assert_eq!(second_tracker.count(), 1);
+    assert_eq!(Arc::strong_count(&second_tracker), 1);
+    assert_eq!(
+        poll_wait(&mut wait),
+        Poll::Ready(AbortReason::Caller("moved".into()))
+    );
+
+    let left = AbortController::new();
+    let right = AbortController::new();
+    let fan_in = AbortSignal::any(vec![left.signal().clone(), right.signal().clone()]);
+    let dropped_tracker = Arc::new(CountingWaker::new());
+    {
+        let mut pending = fan_in.wait();
+        let waker = Waker::from(Arc::clone(&dropped_tracker));
+        let mut cx = TaskContext::from_waker(&waker);
+        assert_eq!(std::pin::pin!(&mut pending).poll(&mut cx), Poll::Pending);
+        drop(waker);
+        assert_eq!(Arc::strong_count(&dropped_tracker), 3);
+    }
+    assert_eq!(
+        Arc::strong_count(&dropped_tracker),
+        1,
+        "dropping WaitAborted releases every leaf registration"
+    );
+    left.abort("after-drop");
+    right.abort("after-drop");
+    assert_eq!(dropped_tracker.count(), 0);
+}
+
+struct DropProbeWaker {
+    signal: AbortSignal,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    wakes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::task::Wake for DropProbeWaker {
+    fn wake(self: Arc<Self>) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for DropProbeWaker {
+    fn drop(&mut self) {
+        assert_signal_mutex_unlocked(&self.signal);
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn assert_signal_mutex_unlocked(signal: &AbortSignal) {
+    let SignalInner::Own(state) = &*signal.0 else {
+        unreachable!("probe expects an owning abort signal");
+    };
+    assert!(
+        state.try_lock().is_ok(),
+        "waker clone and drop must run outside the signal mutex"
+    );
+    assert!(!signal.aborted());
+}
+
+#[test]
+fn register_waker_clones_and_drops_outside_signal_mutex() {
+    let controller = AbortController::new();
+    let signal = controller.signal().clone();
+    let clone_probes = std::sync::atomic::AtomicUsize::new(0);
+    let first_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first_wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_waker = Waker::from(Arc::new(DropProbeWaker {
+        signal: signal.clone(),
+        dropped: Arc::clone(&first_dropped),
+        wakes: Arc::clone(&first_wake_count),
+    }));
+
+    signal.register_waker_with(42, &first_waker, &|waker| {
+        assert_signal_mutex_unlocked(&signal);
+        clone_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        waker.clone()
+    });
+    drop(first_waker);
+    assert_eq!(clone_probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!first_dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+    let second_tracker = Arc::new(CountingWaker::new());
+    let second_waker = Waker::from(Arc::clone(&second_tracker));
+    signal.register_waker_with(42, &second_waker, &|waker| {
+        assert_signal_mutex_unlocked(&signal);
+        clone_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        waker.clone()
+    });
+    drop(second_waker);
+    assert_eq!(clone_probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        first_dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "replacing a waker drops the previous one outside the signal mutex"
+    );
+
+    controller.abort("replaced");
+    assert_eq!(
+        first_wake_count.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(second_tracker.count(), 1);
+}
+
+#[test]
+fn await_with_context_unregisters_wait_immediately_on_success() {
+    let (context, cancel) = with_cancel(&background_context());
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let work = {
+        let ready = Arc::clone(&ready);
+        poll_fn(move |_cx| {
+            if ready.load(std::sync::atomic::Ordering::SeqCst) {
+                Poll::Ready("done")
+            } else {
+                Poll::Pending
+            }
+        })
+    };
+    let mut waiting = await_with_context(work, &context);
+    let tracker = Arc::new(CountingWaker::new());
+    let first_waker = Waker::from(Arc::clone(&tracker));
+    let mut first_cx = TaskContext::from_waker(&first_waker);
+    assert_eq!(Pin::new(&mut waiting).poll(&mut first_cx), Poll::Pending);
+    drop(first_waker);
+    assert_eq!(Arc::strong_count(&tracker), 2);
+
+    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    let second_waker = Waker::from(Arc::clone(&tracker));
+    let mut second_cx = TaskContext::from_waker(&second_waker);
+    assert_eq!(
+        Pin::new(&mut waiting).poll(&mut second_cx),
+        Poll::Ready(Ok("done"))
+    );
+    drop(second_waker);
+    assert_eq!(
+        Arc::strong_count(&tracker),
+        1,
+        "terminal success unregisters its cancellation wait before the future drops"
+    );
+
+    cancel.abort("after-completion");
+    assert_eq!(tracker.count(), 0);
+    drop(waiting);
+}

@@ -10,9 +10,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use super::preparation::{ExecutionDomain, FacetScope, InstanceContract};
+use super::preparation::{
+    ExecutionDomain, FacetRuntime, FacetRuntimeInner, FacetScope, InstanceContract,
+};
 use crate::consumer::create_remote_service_binding;
 use crate::consumer::{RemoteServiceBinding, RemoteServiceBindingOptions};
 use crate::context::background_context;
@@ -25,7 +27,6 @@ use crate::handle::{
 use crate::services::instances::{InstanceDirectory, InstanceDirectoryEntry};
 use crate::services::provider::RemoteServiceProvider;
 use crate::services::state::MutableReplicatedState;
-use crate::services::state::PublishedState;
 use crate::types::{
     FacetDef, KeyedServiceHandler, RemoteServiceSource, RemoteServices, Service,
     ServiceCatalogueEntry, ServiceMode, Unsubscribe,
@@ -78,6 +79,26 @@ enum LifecycleState {
     Dead,
 }
 
+enum ScopeBinding {
+    Host(FacetScope),
+    Checked(FacetScope),
+}
+
+impl ScopeBinding {
+    const fn scope(&self) -> &FacetScope {
+        match self {
+            Self::Host(scope) | Self::Checked(scope) => scope,
+        }
+    }
+
+    fn assert_service_access(&self) -> Result<(), ChordError> {
+        match self {
+            Self::Host(_) => Ok(()),
+            Self::Checked(scope) => scope.assert_live(),
+        }
+    }
+}
+
 struct FacetLifecycle {
     id: String,
     state: Cell<LifecycleState>,
@@ -85,8 +106,67 @@ struct FacetLifecycle {
     effects: RefCell<Vec<Disposal>>,
     observations: RefCell<Vec<Observation>>,
     activate_callbacks: RefCell<Vec<ActivationCallback>>,
-    scope: RefCell<FacetScope>,
+    scope: RefCell<ScopeBinding>,
     publication_owner: Rc<()>,
+    planned_runtime: RefCell<Option<Rc<FacetRuntimeInner>>>,
+}
+
+impl Drop for FacetLifecycle {
+    fn drop(&mut self) {
+        self.retire_on_drop();
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct WeakFacetLifecycle {
+    facet_id: String,
+    lifecycle: Weak<FacetLifecycle>,
+}
+
+impl std::fmt::Debug for WeakFacetLifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WeakFacetLifecycle")
+            .field("facet_id", &self.facet_id)
+            .field("alive", &self.lifecycle.upgrade().is_some())
+            .finish()
+    }
+}
+
+impl WeakFacetLifecycle {
+    pub(super) fn assert_active(&self) -> Result<(), ChordError> {
+        let lifecycle = self.active_lifecycle()?;
+        lifecycle.scope.borrow().scope().assert_live()
+    }
+
+    pub(super) fn own(&self, disposal: Disposal) -> Result<(), ChordError> {
+        let lifecycle = self.active_lifecycle()?;
+        lifecycle.scope.borrow().scope().assert_live()?;
+        lifecycle.own(disposal)
+    }
+
+    fn active_lifecycle(&self) -> Result<Rc<FacetLifecycle>, ChordError> {
+        let Some(lifecycle) = self.lifecycle.upgrade() else {
+            return Err(ChordError::Message(format!(
+                "Facet {} can use runtime resources only while active",
+                self.facet_id
+            )));
+        };
+        lifecycle.assert_active("use runtime resources")?;
+        Ok(lifecycle)
+    }
+}
+
+fn weak_service_access(lifecycle: &Rc<FacetLifecycle>, facet_id: &str) -> AssertAccess {
+    let lifecycle = Rc::downgrade(lifecycle);
+    let facet_id = facet_id.to_string();
+    Rc::new(move || {
+        let Some(lifecycle) = lifecycle.upgrade() else {
+            return Err(ChordError::Message(format!(
+                "Facet {facet_id} service handles cannot be used while dead"
+            )));
+        };
+        lifecycle.assert_service_access()
+    })
 }
 
 /// One deferred keyed-observation start, upstream's observation thunk whose
@@ -122,8 +202,9 @@ impl FacetLifecycle {
             effects: RefCell::new(Vec::new()),
             observations: RefCell::new(Vec::new()),
             activate_callbacks: RefCell::new(Vec::new()),
-            scope: RefCell::new(FacetScope::new(ExecutionDomain::host())),
+            scope: RefCell::new(ScopeBinding::Host(FacetScope::new(ExecutionDomain::host()))),
             publication_owner: Rc::new(()),
+            planned_runtime: RefCell::new(None),
         }
     }
 
@@ -157,11 +238,25 @@ impl FacetLifecycle {
                 state_str(self.state.get())
             )));
         }
-        Ok(())
+        self.scope.borrow().assert_service_access()
+    }
+
+    fn retire_scope(&self) {
+        let scope = self.scope.borrow().scope().clone();
+        scope.retire();
     }
 
     fn revoke(&self) {
         self.service_access.set(false);
+        self.retire_scope();
+    }
+
+    fn retire_on_drop(&self) {
+        self.service_access.set(false);
+        self.state.set(LifecycleState::Dead);
+        let runtime = self.planned_runtime.borrow_mut().take();
+        drop(runtime);
+        self.retire_scope();
     }
 
     fn own(&self, disposal: Disposal) -> Result<(), ChordError> {
@@ -199,7 +294,8 @@ impl FacetLifecycle {
         self.service_access.set(true);
         let starts: Vec<Observation> = self.observations.borrow_mut().drain(..).collect();
         for start in starts {
-            self.effects.borrow_mut().push(start()?);
+            let stop = start()?;
+            self.effects.borrow_mut().push(stop);
         }
         let callbacks: Vec<ActivationCallback> =
             self.activate_callbacks.borrow_mut().drain(..).collect();
@@ -214,7 +310,9 @@ impl FacetLifecycle {
             return Ok(());
         }
         self.state.set(LifecycleState::Disposing);
-        self.scope.borrow().retire();
+        self.retire_scope();
+        let runtime = self.planned_runtime.borrow_mut().take();
+        drop(runtime);
         let mut errors = Vec::new();
         let effects: Vec<Disposal> = self.effects.borrow_mut().drain(..).rev().collect();
         for effect in effects {
@@ -256,32 +354,39 @@ impl std::fmt::Debug for FacetEnvironment {
 }
 
 impl FacetEnvironment {
-    pub(crate) fn runtime_handle(&self) -> Self {
-        self.clone()
+    pub(super) fn weak_lifecycle(&self) -> WeakFacetLifecycle {
+        WeakFacetLifecycle {
+            facet_id: self.runtime.facet_id.clone(),
+            lifecycle: Rc::downgrade(&self.runtime.lifecycle),
+        }
     }
 
-    pub(crate) fn assert_active(&self) -> Result<(), ChordError> {
+    pub(super) fn install_planned_runtime(&self, runtime: Rc<FacetRuntimeInner>) {
+        *self.runtime.lifecycle.planned_runtime.borrow_mut() = Some(runtime);
+    }
+
+    pub(super) fn planned_runtime(&self) -> Result<FacetRuntime, ChordError> {
         self.runtime
             .lifecycle
-            .assert_active("use runtime resources")?;
-        self.runtime.lifecycle.scope.borrow().assert_live()
+            .planned_runtime
+            .borrow()
+            .clone()
+            .map(FacetRuntime::from_inner)
+            .ok_or_else(|| {
+                ChordError::Message(format!(
+                    "Facet {} has no installed planned runtime",
+                    self.runtime.facet_id
+                ))
+            })
     }
 
     pub(crate) fn attach_scope(&self, scope: FacetScope) -> Result<(), ChordError> {
         self.runtime
             .lifecycle
             .assert_setting_up("attach preparation scope")?;
-        scope.assert_live()?;
-        *self.runtime.lifecycle.scope.borrow_mut() = scope;
+        scope.attach()?;
+        *self.runtime.lifecycle.scope.borrow_mut() = ScopeBinding::Checked(scope);
         Ok(())
-    }
-
-    pub(crate) fn own_publication(&self, state: &PublishedState) -> Result<(), ChordError> {
-        state.snapshot()?;
-        state.claim(
-            &self.runtime.lifecycle.scope.borrow(),
-            &self.runtime.lifecycle.publication_owner,
-        )
     }
 
     /// Declares and installs this facet's singleton implementation of a
@@ -299,7 +404,7 @@ impl FacetEnvironment {
             .assert_setting_up("provide services")?;
         implementation.validate_publications()?;
         implementation.claim_states(
-            &self.runtime.lifecycle.scope.borrow(),
+            self.runtime.lifecycle.scope.borrow().scope(),
             &self.runtime.lifecycle.publication_owner,
         )?;
         self.runtime
@@ -341,7 +446,8 @@ impl FacetEnvironment {
                 local: service.local,
             });
         let spawner = Rc::new(StagedServiceSpawner {
-            lifecycle: self.runtime.lifecycle.clone(),
+            facet_id: self.runtime.facet_id.clone(),
+            lifecycle: Rc::downgrade(&self.runtime.lifecycle),
             service: service.clone(),
             instances: Rc::new(RefCell::new(Vec::new())),
             installer: Rc::new(RefCell::new(None)),
@@ -375,9 +481,8 @@ impl FacetEnvironment {
         if let Some(view) = self.runtime.singleton_views.borrow().get(&service.id) {
             return Ok(view.clone());
         }
-        let lifecycle = self.runtime.lifecycle.clone();
         let slot = self.slots.get_singleton(service);
-        let access: AssertAccess = Rc::new(move || lifecycle.assert_service_access());
+        let access = weak_service_access(&self.runtime.lifecycle, &self.runtime.facet_id);
         let view = slot.view(access);
         self.runtime
             .singleton_views
@@ -408,15 +513,20 @@ impl FacetEnvironment {
                 local: service.local,
             });
         let slots = self.slots.clone();
-        let lifecycle = self.runtime.lifecycle.clone();
+        let base_access = weak_service_access(&self.runtime.lifecycle, &self.runtime.facet_id);
         let service = service.clone();
         let observe: Observation = Box::new(move || {
             let stopped = Rc::new(Cell::new(false));
-            let base_access: AssertAccess = {
-                let lifecycle = lifecycle.clone();
-                Rc::new(move || lifecycle.assert_service_access())
+            let gated_handler: crate::types::KeyedViewHandler = {
+                let access = base_access.clone();
+                let stopped = stopped.clone();
+                Rc::new(move |view, context| {
+                    if !stopped.get() && (access)().is_ok() {
+                        handler(view, context);
+                    }
+                })
             };
-            let stop = slots.observe(&service, base_access, handler)?;
+            let stop = slots.observe(&service, base_access, gated_handler)?;
             Ok(sync_disposal(move || {
                 if stopped.get() {
                     return Ok(());
@@ -474,7 +584,8 @@ impl FacetEnvironment {
 /// `StagedServiceSpawner`: instances spawn during activation and connect to
 /// their provider once the host assembles it.
 pub struct StagedServiceSpawner {
-    lifecycle: Rc<FacetLifecycle>,
+    facet_id: String,
+    lifecycle: Weak<FacetLifecycle>,
     service: Service,
     instances: Rc<RefCell<Vec<StagedInstance>>>,
     installer: Rc<RefCell<Option<Installer>>>,
@@ -575,8 +686,14 @@ impl StagedServiceSpawner {
         key: &str,
         implementation: ServiceImplementation,
     ) -> Result<CloseInstance, ChordError> {
-        self.lifecycle.assert_active("spawn service instances")?;
-        self.lifecycle.scope.borrow().assert_live()?;
+        let Some(lifecycle) = self.lifecycle.upgrade() else {
+            return Err(ChordError::Message(format!(
+                "Facet {} can spawn service instances only while active",
+                self.facet_id
+            )));
+        };
+        lifecycle.assert_active("spawn service instances")?;
+        lifecycle.scope.borrow().scope().assert_live()?;
         if let Some(contract) = self.contract.borrow().as_ref() {
             contract.check(&implementation)?;
         }
@@ -599,7 +716,7 @@ impl StagedServiceSpawner {
             )));
         }
         let identity = Rc::new(());
-        implementation.claim_states(&self.lifecycle.scope.borrow(), &identity)?;
+        implementation.claim_states(lifecycle.scope.borrow().scope(), &identity)?;
         let implementation = Rc::new(implementation);
         let release = {
             let installer = self.installer.borrow();
@@ -640,7 +757,15 @@ impl StagedServiceSpawner {
             })
         };
         let close_handle = close.clone();
-        self.lifecycle.own(sync_disposal(move || close_handle()))?;
+        if let Err(error) = lifecycle.own(sync_disposal(move || close_handle())) {
+            return match close() {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(ChordError::Aggregate(
+                    vec![error, cleanup],
+                    "Failed to own and close spawned service instance".into(),
+                )),
+            };
+        }
         Ok(close)
     }
 }
@@ -669,7 +794,7 @@ pub trait KeyedSource {
 /// The registry of process-local keyed services, upstream's
 /// `LocalKeyedServiceRegistry`.
 pub struct LocalKeyedServiceRegistry {
-    registrations: RefCell<Vec<(String, Rc<RefCell<LocalKeyedRegistration>>)>>,
+    registrations: RefCell<Vec<(String, Rc<LocalKeyedRegistration>)>>,
     disposed: Cell<bool>,
 }
 
@@ -682,7 +807,7 @@ impl std::fmt::Debug for LocalKeyedServiceRegistry {
 }
 
 struct LocalKeyedRegistration {
-    generations: HashMap<String, u64>,
+    generations: RefCell<HashMap<String, u64>>,
     directory: InstanceDirectory,
 }
 
@@ -695,10 +820,10 @@ impl LocalKeyedServiceRegistry {
                     .map(|service| {
                         (
                             service.id,
-                            Rc::new(RefCell::new(LocalKeyedRegistration {
-                                generations: HashMap::new(),
+                            Rc::new(LocalKeyedRegistration {
+                                generations: RefCell::new(HashMap::new()),
                                 directory: InstanceDirectory::new(true, on_error.clone()),
-                            })),
+                            }),
                         )
                     })
                     .collect(),
@@ -725,39 +850,31 @@ impl LocalKeyedServiceRegistry {
             ));
         }
         let registration = self.registration(&service.id)?;
-        if registration.borrow().directory.get(key).is_some() {
+        if registration.directory.get(key).is_some() {
             return Err(ChordError::Message(format!(
                 "Local service {} already has a live instance with key {key}",
                 service.id
             )));
         }
-        let generation = registration
-            .borrow()
-            .generations
-            .get(key)
-            .copied()
-            .unwrap_or(0)
-            + 1;
-        registration
-            .borrow_mut()
-            .generations
-            .insert(key.to_string(), generation);
+        let generation = {
+            let mut generations = registration.generations.borrow_mut();
+            let generation = generations.get(key).copied().unwrap_or(0) + 1;
+            generations.insert(key.to_string(), generation);
+            generation
+        };
         let entry = Rc::new(InstanceDirectoryEntry {
             key: key.to_string(),
             generation,
             service: ServiceTarget::Local(Rc::new(implementation)),
             deactivate: Rc::new(|| {}),
         });
-        registration.borrow().directory.insert(entry.clone())?;
+        registration.directory.insert(entry.clone())?;
         Ok(move || {
-            registration.borrow().directory.remove(&entry);
+            registration.directory.remove(&entry);
         })
     }
 
-    fn registration(
-        &self,
-        service_id: &str,
-    ) -> Result<Rc<RefCell<LocalKeyedRegistration>>, ChordError> {
+    fn registration(&self, service_id: &str) -> Result<Rc<LocalKeyedRegistration>, ChordError> {
         self.registrations
             .borrow()
             .iter()
@@ -784,10 +901,10 @@ impl LocalKeyedServiceRegistry {
             return;
         }
         self.disposed.set(true);
-        for (_, registration) in self.registrations.borrow().iter() {
-            registration.borrow().directory.dispose();
+        let registrations: Vec<_> = self.registrations.borrow_mut().drain(..).collect();
+        for (_, registration) in registrations {
+            registration.directory.dispose();
         }
-        self.registrations.borrow_mut().clear();
     }
 }
 
@@ -799,7 +916,7 @@ impl KeyedSource for LocalKeyedServiceRegistry {
     ) -> Result<Unsubscribe, ChordError> {
         self.assert_active()?;
         let registration = self.registration(&service.id)?;
-        registration.borrow().directory.observe(handler)
+        registration.directory.observe(handler)
     }
 }
 
@@ -1004,6 +1121,17 @@ struct KernelCore {
     internal_services: RefCell<Option<Rc<RemoteServiceBinding>>>,
     local_keyed_services: RefCell<Option<Rc<LocalKeyedServiceRegistry>>>,
     phase: Cell<GenerationPhase>,
+}
+
+impl Drop for KernelCore {
+    fn drop(&mut self) {
+        self.phase.set(GenerationPhase::Dead);
+        let records = std::mem::take(self.facets.get_mut());
+        for (_, record) in &records {
+            record.lifecycle.retire_on_drop();
+        }
+        drop(records);
+    }
 }
 
 impl FacetKernel {
@@ -1506,7 +1634,7 @@ impl FacetKernel {
         replaced: &[Rc<RuntimeRecord>],
     ) -> Result<(), ChordError> {
         for previous in replaced {
-            previous.lifecycle.scope.borrow().retire();
+            previous.lifecycle.retire_scope();
         }
         for candidate in candidate_order {
             for provision in candidate.provisions.borrow().iter() {
@@ -1669,8 +1797,15 @@ impl FacetKernel {
             let binding = source.open(crate::types::RemoteServiceSourceOpenOptions {
                 services,
                 assert_access: {
-                    let core = self.core.clone();
-                    Rc::new(move || assert_service_target_access(&core))
+                    let core = Rc::downgrade(&self.core);
+                    Rc::new(move || {
+                        let Some(core) = core.upgrade() else {
+                            return Err(ChordError::Message(
+                                "Facet service targets cannot be used during dead".to_string(),
+                            ));
+                        };
+                        assert_service_target_access(&core)
+                    })
                 },
                 on_error: self.core.on_error.clone(),
             });
@@ -2200,10 +2335,10 @@ fn validate_domain_edges(
     providers: &[(String, Rc<RuntimeRecord>)],
 ) -> Result<(), ChordError> {
     for (consumer_id, consumer) in consumers {
-        let consumer_domain = consumer.lifecycle.scope.borrow().domain();
+        let consumer_domain = consumer.lifecycle.scope.borrow().scope().domain();
         for requirement in consumer.requires.borrow().iter() {
             for (provider_id, provider) in providers {
-                let provider_domain = provider.lifecycle.scope.borrow().domain();
+                let provider_domain = provider.lifecycle.scope.borrow().scope().domain();
                 for provision in provider.provisions.borrow().iter() {
                     if provision.service().id != requirement.service_id {
                         continue;
