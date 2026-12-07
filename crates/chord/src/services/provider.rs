@@ -66,13 +66,6 @@ struct KeyedInstance {
     instance: Rc<ProviderInstance>,
 }
 
-struct QueuedUpdate {
-    subscribers: Vec<Rc<Subscriber>>,
-    update: ServiceProviderUpdate,
-    context: Context,
-    rollback: Option<KeyedInstance>,
-}
-
 struct Subscriber {
     listener: ServiceProviderListener,
     buffer: RefCell<Vec<(ServiceProviderUpdate, Context)>>,
@@ -91,8 +84,6 @@ struct Registration {
     instances: Vec<KeyedInstance>,
     generations: std::collections::HashMap<String, u64>,
     subscribers: Vec<Rc<Subscriber>>,
-    emitting: bool,
-    pending_updates: std::collections::VecDeque<QueuedUpdate>,
 }
 
 struct ProviderCore {
@@ -159,8 +150,6 @@ impl RemoteServiceProvider {
                         instances: Vec::new(),
                         generations: std::collections::HashMap::new(),
                         subscribers: Vec::new(),
-                        emitting: false,
-                        pending_updates: std::collections::VecDeque::new(),
                     })),
                 )
             })
@@ -398,15 +387,13 @@ impl RemoteServiceProvider {
         let entry = KeyedInstance { address, instance };
         registration.borrow_mut().instances.push(entry.clone());
         let close_registration = registration.clone();
-        let close_entry = entry.clone();
-        let close = move || close_keyed_instance(&close_registration, &close_entry);
-        if let Err(spawn_error) = emit_update(
+        let close = move || close_keyed_instance(&close_registration, &entry);
+        if let Err(spawn_error) = emit(
             &registration,
             &ServiceProviderUpdate::Spawned {
                 instance: instance_snapshot,
             },
             None,
-            Some(entry),
         ) {
             return match close() {
                 Ok(()) => Err(spawn_error),
@@ -858,8 +845,10 @@ fn snapshot_members(
 /// Fans one update out to a registration's subscribers: buffering inactive
 /// ones and collecting delivery failures, upstream's `#deliver`.
 ///
-/// Reentrant emissions serialize in FIFO order on the registration so later
-/// subscribers never receive an obsolete outer update after a nested update.
+/// Keyed [`ServiceProviderUpdate::Spawned`] deliveries verify that the exact
+/// key and generation are still registered before each subscriber receives or
+/// buffers the update, so a reentrant close or replacement stops later
+/// subscribers from receiving an obsolete incarnation.
 ///
 /// # Errors
 /// [`ChordError`] aggregating the listener failures, or the first listener
@@ -869,51 +858,28 @@ fn emit(
     update: &ServiceProviderUpdate,
     context: Option<&Context>,
 ) -> Result<(), ChordError> {
-    emit_update(registration, update, context, None)
-}
-
-fn emit_update(
-    registration: &Rc<RefCell<Registration>>,
-    update: &ServiceProviderUpdate,
-    context: Option<&Context>,
-    rollback: Option<KeyedInstance>,
-) -> Result<(), ChordError> {
-    struct EmitGuard<'a>(&'a Rc<RefCell<Registration>>);
-
-    impl Drop for EmitGuard<'_> {
-        fn drop(&mut self) {
-            self.0.borrow_mut().emitting = false;
-        }
+    let subscribers = registration.borrow().subscribers.clone();
+    if subscribers.is_empty() {
+        return Ok(());
     }
-
     let delivery_context = context.map_or_else(service_delivery_context, Clone::clone);
-    let subscribers = {
-        let mut borrowed = registration.borrow_mut();
-        let subscribers = borrowed.subscribers.clone();
-        if subscribers.is_empty() {
-            return Ok(());
+    let mut errors = Vec::new();
+    for subscriber in subscribers {
+        if subscriber.closed.get() {
+            continue;
         }
-        if borrowed.emitting {
-            borrowed.pending_updates.push_back(QueuedUpdate {
-                subscribers,
-                update: update.clone(),
-                context: delivery_context,
-                rollback,
-            });
-            return Ok(());
+        if !is_current_spawn(registration, update) {
+            break;
         }
-        borrowed.emitting = true;
-        subscribers
-    };
-    let _guard = EmitGuard(registration);
-    let mut errors = deliver(&subscribers, update, &delivery_context);
-    while let Some(queued) = registration.borrow_mut().pending_updates.pop_front() {
-        let queued_errors = deliver(&queued.subscribers, &queued.update, &queued.context);
-        if !queued_errors.is_empty() {
-            errors.extend(queued_errors);
-            if let Some(entry) = queued.rollback {
-                let _ = close_keyed_instance(registration, &entry);
-            }
+        if !subscriber.active.get() {
+            subscriber
+                .buffer
+                .borrow_mut()
+                .push((update.clone(), delivery_context.clone()));
+            continue;
+        }
+        if let Err(error) = call_listener(&subscriber.listener, update, &delivery_context) {
+            errors.push(error);
         }
     }
     collect_errors(
@@ -926,28 +892,17 @@ fn emit_update(
     .map_or(Ok(()), Err)
 }
 
-fn deliver(
-    subscribers: &[Rc<Subscriber>],
-    update: &ServiceProviderUpdate,
-    delivery_context: &Context,
-) -> Vec<ChordError> {
-    let mut errors = Vec::new();
-    for subscriber in subscribers {
-        if subscriber.closed.get() {
-            continue;
-        }
-        if !subscriber.active.get() {
-            subscriber
-                .buffer
-                .borrow_mut()
-                .push((update.clone(), delivery_context.clone()));
-            continue;
-        }
-        if let Err(error) = call_listener(&subscriber.listener, update, delivery_context) {
-            errors.push(error);
-        }
-    }
-    errors
+fn is_current_spawn(registration: &RefCell<Registration>, update: &ServiceProviderUpdate) -> bool {
+    let ServiceProviderUpdate::Spawned { instance } = update else {
+        return true;
+    };
+    instance.instance.as_ref().is_some_and(|address| {
+        registration
+            .borrow()
+            .instances
+            .iter()
+            .any(|entry| entry.address == *address)
+    })
 }
 
 /// Validates that a service may be published remotely.
