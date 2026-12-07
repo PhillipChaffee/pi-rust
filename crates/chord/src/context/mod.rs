@@ -162,7 +162,6 @@ impl AbortSignal {
     pub fn wait(&self) -> WaitAborted {
         WaitAborted {
             signal: self.clone(),
-            registered: false,
         }
     }
 
@@ -170,15 +169,18 @@ impl AbortSignal {
         let SignalKind::Own = self.0.kind else {
             return;
         };
-        if let Ok(mut state) = self.0.state.lock() {
+        let wakers = if let Ok(mut state) = self.0.state.lock() {
             if state.aborted {
                 return;
             }
             state.aborted = true;
             state.reason = Some(reason);
-            for waker in state.wakers.drain(..) {
-                waker.wake();
-            }
+            std::mem::take(&mut state.wakers)
+        } else {
+            Vec::new()
+        };
+        for waker in wakers {
+            waker.wake();
         }
     }
 
@@ -211,20 +213,16 @@ impl AbortSignal {
 #[derive(Debug)]
 pub struct WaitAborted {
     signal: AbortSignal,
-    registered: bool,
 }
 
 impl Future for WaitAborted {
     type Output = AbortReason;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         if let Some(reason) = self.signal.reason() {
             return Poll::Ready(reason);
         }
-        if !self.registered {
-            self.signal.register_waker(cx.waker());
-            self.registered = true;
-        }
+        self.signal.register_waker(cx.waker());
         Poll::Pending
     }
 }
@@ -239,6 +237,12 @@ pub struct AbortController {
 }
 
 impl AbortController {
+    pub(crate) fn new() -> Self {
+        Self {
+            signal: AbortSignal::own(),
+        }
+    }
+
     /// Aborts the owned signal with a caller reason.
     pub fn abort(&self, reason: impl Into<String>) {
         self.signal.abort(AbortReason::Caller(reason.into()));
@@ -412,9 +416,7 @@ pub fn without_abort_signal(context: &Context) -> Context {
 /// Derive an independently cancellable child context.
 #[must_use]
 pub fn with_cancel(context: &Context) -> (Context, AbortController) {
-    let controller = AbortController {
-        signal: AbortSignal::own(),
-    };
+    let controller = AbortController::new();
     (
         with_abort_signal(controller.signal.clone(), context),
         controller,

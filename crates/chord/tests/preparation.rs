@@ -19,7 +19,7 @@ use pi_chord::errors::ChordError;
 use pi_chord::facets::host::FacetKernelOptions;
 use pi_chord::facets::preparation::{
     Declaration, ExecutionDomain, FacetPlan, FacetRuntime, FacetScope, InstanceContract,
-    PreparedMemberKind, SpawnerSlot, StateSlot, UseSlot,
+    PreparedMemberKind, SpawnerSlot, StateSlot, UseSlot, WeakFacetRuntime,
 };
 use pi_chord::future::boxed;
 use pi_chord::handle::{
@@ -27,7 +27,7 @@ use pi_chord::handle::{
     sync_disposal, sync_method,
 };
 use pi_chord::services::provider::{RemoteServiceProvider, singleton_definition};
-use pi_chord::services::state::{StatePublication, StateSnapshot};
+use pi_chord::services::state::{PublicationCommit, StatePublication, StateSnapshot};
 use pi_chord::types::{
     FacetDef, JsonValue, Service, ServiceMemberSnapshot, ServiceMode, ServiceProviderUpdate,
 };
@@ -2357,4 +2357,607 @@ fn ordinary_host_reads_cannot_dereference_domain_bindings() {
             .with_value("opaque", |_| ())
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn cutover_retires_attached_scopes_and_fences_handles_before_teardown_drains() {
+    let domain = ExecutionDomain::isolated();
+    let base_service = service("cutover.base");
+    let provider_service = service("cutover.provider");
+    let keyed_service = local("cutover.keyed");
+    let sibling_service = service("cutover.sibling");
+
+    let base_facet = FacetDef {
+        id: "base".into(),
+        setup: pi_chord::types::FacetSetup::new({
+            let base_service = base_service.clone();
+            let keyed_service = keyed_service.clone();
+            move |env| {
+                let mut implementation = method("base");
+                implementation.state("value", env.replicated_state(text("base-state"))?);
+                env.provide(&base_service, implementation)?;
+                let spawner = env.provide_many(&keyed_service)?;
+                env.on_activate(Box::new(move |_| {
+                    let spawner = Rc::clone(&spawner);
+                    boxed(async move {
+                        spawner.spawn("item", method("keyed-item"))?;
+                        Ok(())
+                    })
+                }))?;
+                Ok(())
+            }
+        }),
+    };
+
+    let provider_v1_scope = FacetScope::new(domain.clone());
+    let provider_v1_signal = provider_v1_scope.retirement_signal();
+    let provider_v1_input = provider_v1_scope
+        .incoming_state(initial(1, "p1"), no_error_reporter())
+        .expect("p1 base");
+    let provider_v1_weak: Rc<RefCell<Option<WeakFacetRuntime>>> = Rc::new(RefCell::new(None));
+    let provider_v1_view: Rc<RefCell<Option<pi_chord::handle::ServiceView>>> =
+        Rc::new(RefCell::new(None));
+    let provider_v1_state: Rc<RefCell<Option<pi_chord::handle::StateMemberView>>> =
+        Rc::new(RefCell::new(None));
+    let provider_v1_disposed = Rc::new(Cell::new(false));
+    let provider_v1 = planned(
+        "provider",
+        provider_v1_scope.clone(),
+        vec![
+            Declaration::Use {
+                slot: UseSlot(0),
+                service: base_service.clone(),
+            },
+            Declaration::Provide {
+                service: provider_service.clone(),
+                implementation: state_implementation(provider_v1_input.source()),
+            },
+            Declaration::Deactivate(Box::new({
+                let provider_v1_disposed = Rc::clone(&provider_v1_disposed);
+                move || {
+                    provider_v1_disposed.set(true);
+                    boxed(async { Ok(()) })
+                }
+            })),
+            Declaration::Activate(Box::new({
+                let provider_v1_weak = Rc::clone(&provider_v1_weak);
+                let provider_v1_view = Rc::clone(&provider_v1_view);
+                let provider_v1_state = Rc::clone(&provider_v1_state);
+                move |runtime| {
+                    *provider_v1_weak.borrow_mut() = Some(runtime.downgrade());
+                    let view = runtime.service(UseSlot(0)).expect("base view");
+                    let state = view.state("value").expect("base state view");
+                    *provider_v1_view.borrow_mut() = Some(view);
+                    *provider_v1_state.borrow_mut() = Some(state);
+                    boxed(async { Ok(()) })
+                }
+            })),
+        ],
+    );
+
+    let consumer_v1_scope = FacetScope::new(domain.clone());
+    let consumer_v1_signal = consumer_v1_scope.retirement_signal();
+    let consumer_v1_view: Rc<RefCell<Option<pi_chord::handle::ServiceView>>> =
+        Rc::new(RefCell::new(None));
+    let consumer_v1_observed: Rc<RefCell<Option<pi_chord::handle::ServiceView>>> =
+        Rc::new(RefCell::new(None));
+    let release_teardown = Rc::new(tokio::sync::Notify::new());
+    let teardown_entered = Rc::new(Cell::new(false));
+    let consumer_v1 = planned(
+        "consumer",
+        consumer_v1_scope.clone(),
+        vec![
+            Declaration::Use {
+                slot: UseSlot(0),
+                service: provider_service.clone(),
+            },
+            Declaration::Observe {
+                service: keyed_service.clone(),
+                handler: Rc::new({
+                    let consumer_v1_observed = Rc::clone(&consumer_v1_observed);
+                    move |_, view, _| {
+                        *consumer_v1_observed.borrow_mut() = Some(view);
+                    }
+                }),
+            },
+            Declaration::Deactivate(Box::new({
+                let release_teardown = Rc::clone(&release_teardown);
+                let teardown_entered = Rc::clone(&teardown_entered);
+                move || {
+                    let release_teardown = Rc::clone(&release_teardown);
+                    let teardown_entered = Rc::clone(&teardown_entered);
+                    boxed(async move {
+                        teardown_entered.set(true);
+                        release_teardown.notified().await;
+                        Ok(())
+                    })
+                }
+            })),
+            Declaration::Activate(Box::new({
+                let consumer_v1_view = Rc::clone(&consumer_v1_view);
+                move |runtime| {
+                    *consumer_v1_view.borrow_mut() =
+                        Some(runtime.service(UseSlot(0)).expect("provider view"));
+                    boxed(async { Ok(()) })
+                }
+            })),
+        ],
+    );
+
+    let sibling_scope = FacetScope::new(domain.clone());
+    let sibling_signal = sibling_scope.retirement_signal();
+    let sibling_input = sibling_scope
+        .incoming_state(initial(5, "sib"), no_error_reporter())
+        .expect("sibling base");
+    let sibling_view: Rc<RefCell<Option<pi_chord::handle::ServiceView>>> =
+        Rc::new(RefCell::new(None));
+    let sibling = planned(
+        "sibling",
+        sibling_scope.clone(),
+        vec![
+            Declaration::Use {
+                slot: UseSlot(0),
+                service: base_service.clone(),
+            },
+            Declaration::Provide {
+                service: sibling_service,
+                implementation: state_implementation(sibling_input.source()),
+            },
+            Declaration::Activate(Box::new({
+                let sibling_view = Rc::clone(&sibling_view);
+                move |runtime| {
+                    *sibling_view.borrow_mut() =
+                        Some(runtime.service(UseSlot(0)).expect("sibling base view"));
+                    boxed(async { Ok(()) })
+                }
+            })),
+        ],
+    );
+
+    let host = create_facet_host(options(vec![base_facet, consumer_v1, provider_v1, sibling]))
+        .await
+        .expect("initial host");
+
+    let provider_v2_scope = FacetScope::new(domain.clone());
+    let provider_v2_input = provider_v2_scope
+        .incoming_state(initial(10, "p2"), no_error_reporter())
+        .expect("p2 base");
+    let provider_v2 = planned(
+        "provider",
+        provider_v2_scope,
+        vec![
+            Declaration::Use {
+                slot: UseSlot(0),
+                service: base_service,
+            },
+            Declaration::Provide {
+                service: provider_service.clone(),
+                implementation: state_implementation(provider_v2_input.source()),
+            },
+        ],
+    );
+    let consumer_v2 = planned(
+        "consumer",
+        FacetScope::new(domain),
+        vec![
+            Declaration::Use {
+                slot: UseSlot(0),
+                service: provider_service,
+            },
+            Declaration::Observe {
+                service: keyed_service,
+                handler: Rc::new(|_, _, _| {}),
+            },
+        ],
+    );
+
+    let provider_wait = provider_v1_signal.wait();
+    let reload = boxed({
+        let host = host.clone();
+        async move { host.reload(vec![provider_v2, consumer_v2]).await }
+    });
+    let pending_reload = pi_chord::future::drive_once(reload)
+        .expect_err("reload parks while consumer_v1 awaits teardown");
+    assert!(teardown_entered.get());
+    assert!(
+        !provider_v1_disposed.get(),
+        "provider_v1 has not started disposing yet"
+    );
+
+    // Cutover already retired both replaced scopes and fenced every access path.
+    assert!(provider_v1_scope.is_retired());
+    assert!(consumer_v1_scope.is_retired());
+    assert!(provider_v1_signal.aborted());
+    assert!(consumer_v1_signal.aborted());
+    assert!(
+        pi_chord::future::drive_once(boxed(provider_wait)).is_ok(),
+        "retirement signal resolves immediately at cutover"
+    );
+
+    let old_provider_view = provider_v1_view
+        .borrow()
+        .as_ref()
+        .expect("provider_v1 view")
+        .clone();
+    let error = old_provider_view
+        .call("read", vec![], background_context())
+        .await
+        .expect_err("retired provider scope fences singleton view immediately");
+    assert!(error.to_string().contains("retired"));
+
+    let error = provider_v1_state
+        .borrow()
+        .as_ref()
+        .expect("provider_v1 state view")
+        .value()
+        .expect_err("retired provider scope fences state view immediately");
+    assert!(error.to_string().contains("retired"));
+
+    let old_consumer_view = consumer_v1_view
+        .borrow()
+        .as_ref()
+        .expect("consumer_v1 view")
+        .clone();
+    assert!(
+        old_consumer_view
+            .state("value")
+            .expect_err("retired consumer scope fences singleton view")
+            .to_string()
+            .contains("retired")
+    );
+    let old_observed = consumer_v1_observed
+        .borrow()
+        .as_ref()
+        .expect("consumer_v1 observed view")
+        .clone();
+    assert!(
+        old_observed
+            .call("read", vec![], background_context())
+            .await
+            .expect_err("retired consumer scope fences keyed observation view")
+            .to_string()
+            .contains("retired")
+    );
+
+    let weak = provider_v1_weak
+        .borrow()
+        .as_ref()
+        .expect("provider_v1 weak runtime")
+        .clone();
+    let upgraded = weak
+        .upgrade()
+        .expect("provider_v1 runtime stays installed until its dispose begins");
+    assert!(
+        upgraded
+            .service(UseSlot(0))
+            .expect_err("retired scope fences runtime capabilities during cutover")
+            .to_string()
+            .contains("retired")
+    );
+    drop(upgraded);
+
+    let late_commit = provider_v1_input.accept_with_status(
+        &StatePublication {
+            sequence: 2,
+            ops: vec![Op::Replace(text("late"))],
+        },
+        &background_context(),
+    );
+    assert!(matches!(late_commit, PublicationCommit::Rejected(_)));
+
+    // Unchanged sibling in the same ExecutionDomain stays live during cutover.
+    assert!(!sibling_scope.is_retired());
+    assert!(!sibling_signal.aborted());
+    let sibling_handle = sibling_view
+        .borrow()
+        .as_ref()
+        .expect("sibling view")
+        .clone();
+    assert_eq!(
+        sibling_handle
+            .call("read", vec![], background_context())
+            .await
+            .expect("sibling view remains usable"),
+        Some(text("base"))
+    );
+    assert!(matches!(
+        sibling_input.accept_with_status(
+            &StatePublication {
+                sequence: 6,
+                ops: vec![Op::Replace(text("sib-next"))],
+            },
+            &background_context(),
+        ),
+        PublicationCommit::Accepted {
+            sequence: 6,
+            delivery: Ok(()),
+        }
+    ));
+
+    release_teardown.notify_one();
+    pending_reload.await.expect("reload completes");
+    assert!(provider_v1_disposed.get());
+    assert!(
+        weak.upgrade().is_none(),
+        "replaced facet runtime drops after disposal"
+    );
+    host.dispose().await.expect("dispose");
+}
+
+#[tokio::test]
+async fn setup_state_slot_can_back_first_keyed_instance_and_refuses_second_owner() {
+    let keyed = local("setup.state.keyed");
+    let singleton = service("setup.state.singleton");
+    let observed: Rc<RefCell<Vec<pi_chord::handle::ServiceView>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    let owner = scope();
+    let setup_keyed_input = Rc::new(
+        owner
+            .incoming_state(initial(10, "from-setup"), no_error_reporter())
+            .expect("setup keyed base"),
+    );
+    let setup_singleton_input = Rc::new(
+        owner
+            .incoming_state(initial(20, "singleton-owned"), no_error_reporter())
+            .expect("setup singleton base"),
+    );
+
+    let provider = planned(
+        "provider",
+        owner,
+        vec![
+            Declaration::State {
+                slot: StateSlot(0),
+                state: setup_keyed_input.source(),
+            },
+            Declaration::State {
+                slot: StateSlot(1),
+                state: setup_singleton_input.source(),
+            },
+            Declaration::Provide {
+                service: singleton,
+                implementation: state_implementation(setup_singleton_input.source()),
+            },
+            Declaration::ProvideMany {
+                slot: SpawnerSlot(0),
+                service: keyed.clone(),
+                contract: InstanceContract::new(vec![("value".into(), PreparedMemberKind::State)])
+                    .expect("state shape"),
+            },
+            Declaration::Activate(Box::new({
+                let setup_keyed_input = Rc::clone(&setup_keyed_input);
+                let observed = Rc::clone(&observed);
+                move |runtime| {
+                    let setup_keyed_input = Rc::clone(&setup_keyed_input);
+                    let observed = Rc::clone(&observed);
+                    boxed(async move {
+                        let keyed_state = runtime.state(StateSlot(0))?;
+                        assert_eq!(keyed_state.value(), Some(text("from-setup")));
+
+                        // First keyed instance claims the unclaimed setup state slot.
+                        let lease = runtime.spawn(
+                            SpawnerSlot(0),
+                            "first",
+                            state_implementation(keyed_state.clone()),
+                        )?;
+                        assert_eq!(
+                            observed.borrow()[0].state("value")?.value()?,
+                            Some(text("from-setup"))
+                        );
+                        assert!(matches!(
+                            setup_keyed_input.accept_with_status(
+                                &StatePublication {
+                                    sequence: 11,
+                                    ops: vec![Op::Replace(text("published"))],
+                                },
+                                &background_context(),
+                            ),
+                            PublicationCommit::Accepted {
+                                sequence: 11,
+                                delivery: Ok(()),
+                            }
+                        ));
+                        assert_eq!(
+                            observed.borrow()[0].state("value")?.value()?,
+                            Some(text("published"))
+                        );
+
+                        // A second independently retiring keyed instance is refused.
+                        let second_error = runtime
+                            .spawn(
+                                SpawnerSlot(0),
+                                "second",
+                                state_implementation(keyed_state.clone()),
+                            )
+                            .expect_err("second keyed owner must be refused");
+                        assert!(
+                            second_error
+                                .to_string()
+                                .contains("independently retiring owner")
+                        );
+
+                        // A setup state already claimed by Provide cannot back a keyed instance.
+                        let singleton_state = runtime.state(StateSlot(1))?;
+                        let singleton_conflict = runtime
+                            .spawn(
+                                SpawnerSlot(0),
+                                "singleton-conflict",
+                                state_implementation(singleton_state),
+                            )
+                            .expect_err("singleton-claimed state cannot back keyed instance");
+                        assert!(
+                            singleton_conflict
+                                .to_string()
+                                .contains("independently retiring owner")
+                        );
+
+                        // Closing the first instance retires its publication and refuses reuse.
+                        lease.close()?;
+                        assert!(matches!(
+                            setup_keyed_input.accept_with_status(
+                                &StatePublication {
+                                    sequence: 12,
+                                    ops: vec![Op::Replace(text("late"))],
+                                },
+                                &background_context(),
+                            ),
+                            PublicationCommit::Rejected(_)
+                        ));
+                        assert_eq!(
+                            keyed_state.value(),
+                            Some(text("published")),
+                            "retained read-only value survives instance retirement"
+                        );
+                        assert!(
+                            runtime
+                                .spawn(SpawnerSlot(0), "first", state_implementation(keyed_state))
+                                .is_err(),
+                            "retired setup state cannot be reused by a successor instance"
+                        );
+                        Ok(())
+                    })
+                }
+            })),
+        ],
+    );
+
+    let watcher = planned(
+        "observer",
+        scope(),
+        vec![Declaration::Observe {
+            service: keyed,
+            handler: Rc::new({
+                let observed = Rc::clone(&observed);
+                move |_, view, _| observed.borrow_mut().push(view)
+            }),
+        }],
+    );
+
+    let host = create_facet_host(options(vec![watcher, provider]))
+        .await
+        .expect("setup state backs first keyed instance cleanly");
+    host.dispose().await.expect("dispose");
+}
+
+#[test]
+fn incoming_state_accepted_delivery_failure_preserves_revision_for_next_batch() {
+    let stream = service("incoming.delivery.failure");
+    let owner = scope();
+    let ingress = owner
+        .incoming_state(initial(10, "base"), no_error_reporter())
+        .expect("base");
+    let provider =
+        RemoteServiceProvider::new(vec![singleton_definition(stream.clone())]).expect("provider");
+    provider
+        .provide(&stream, state_implementation(ingress.source()))
+        .expect("provide");
+
+    let healthy_sequences = Rc::new(RefCell::new(Vec::<u64>::new()));
+    let healthy = provider
+        .subscribe(
+            &stream.id,
+            ServiceMode::Singleton,
+            Rc::new({
+                let healthy_sequences = Rc::clone(&healthy_sequences);
+                move |update, _| {
+                    if let ServiceProviderUpdate::State { sequence, .. } = update {
+                        healthy_sequences.borrow_mut().push(*sequence);
+                    }
+                }
+            }),
+        )
+        .expect("healthy subscribe");
+    (healthy.activate)().expect("healthy activate");
+
+    let fail_once = Rc::new(Cell::new(true));
+    #[expect(
+        clippy::panic,
+        reason = "provider subscriber failure is signaled by panic and collected by emit"
+    )]
+    let flaky = provider
+        .subscribe(
+            &stream.id,
+            ServiceMode::Singleton,
+            Rc::new({
+                let fail_once = Rc::clone(&fail_once);
+                move |update, _| {
+                    if matches!(update, ServiceProviderUpdate::State { .. })
+                        && fail_once.replace(false)
+                    {
+                        panic!("subscriber delivery boom");
+                    }
+                }
+            }),
+        )
+        .expect("flaky subscribe");
+    (flaky.activate)().expect("flaky activate");
+
+    let first = ingress.accept_with_status(
+        &StatePublication {
+            sequence: 11,
+            ops: vec![Op::Replace(text("eleven"))],
+        },
+        &background_context(),
+    );
+    assert!(matches!(
+        first,
+        PublicationCommit::Accepted {
+            sequence: 11,
+            delivery: Err(ref error),
+        } if error.to_string().contains("subscriber delivery boom")
+    ));
+    assert_eq!(ingress.source().value(), Some(text("eleven")));
+
+    // Revision 11 committed despite delivery failure, so revision 12 succeeds next.
+    let second = ingress.accept_with_status(
+        &StatePublication {
+            sequence: 12,
+            ops: vec![Op::Replace(text("twelve"))],
+        },
+        &background_context(),
+    );
+    assert!(matches!(
+        second,
+        PublicationCommit::Accepted {
+            sequence: 12,
+            delivery: Ok(()),
+        }
+    ));
+    assert_eq!(ingress.source().value(), Some(text("twelve")));
+    assert_eq!(healthy_sequences.borrow().as_slice(), &[11, 12]);
+
+    // Retrying revision 12 is rejected as a duplicate sequence.
+    let retry = ingress.accept_with_status(
+        &StatePublication {
+            sequence: 12,
+            ops: vec![Op::Replace(text("dup"))],
+        },
+        &background_context(),
+    );
+    assert!(matches!(retry, PublicationCommit::Rejected(_)));
+    provider.dispose().expect("dispose");
+}
+
+#[tokio::test]
+async fn abandonment_marks_scope_attached_and_fires_retirement_signal() {
+    let pending_scope = scope();
+    let signal = pending_scope.retirement_signal();
+    let input = pending_scope
+        .incoming_state(initial(1, "pending"), no_error_reporter())
+        .expect("base");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let pending = pending_cleanup_plan(pending_scope.clone(), input.source(), trace, false);
+    assert!(!pending_scope.is_attached());
+    assert!(!pending_scope.is_retired());
+    assert!(!signal.aborted());
+
+    assert!(
+        create_facet_host(options(vec![failing_setup(), pending]))
+            .await
+            .is_err()
+    );
+    assert!(pending_scope.is_attached());
+    assert!(pending_scope.is_retired());
+    assert!(signal.aborted());
 }

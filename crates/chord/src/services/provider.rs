@@ -316,9 +316,17 @@ impl RemoteServiceProvider {
     /// Spawns one keyed instance and returns the closure that closes it.
     /// Closing is idempotent, and closing a since-replaced key is a no-op.
     ///
+    /// If emitting [`ServiceProviderUpdate::Spawned`] fails, this method
+    /// deactivates and removes only the inserted entry, detaches its state
+    /// listeners, and emits [`ServiceProviderUpdate::Closed`] before returning
+    /// the error. If emitting the close update also fails, both errors
+    /// aggregate. Effects that already ran in earlier subscribers are not
+    /// undone.
+    ///
     /// # Errors
     /// [`ChordError`] when the provider is disposed, the service is local or
-    /// not allowlisted, the key is empty or live, or the mode mismatches.
+    /// not allowlisted, the key is empty or live, the mode mismatches, or
+    /// subscriber delivery fails.
     ///
     /// # Panics
     /// Never for instances [`spawn`](Self::spawn) created: the close closure
@@ -380,46 +388,28 @@ impl RemoteServiceProvider {
             .borrow_mut()
             .instances
             .push((key.to_string(), instance.clone()));
-        emit(
+        let close_registration = registration.clone();
+        let close_instance = instance;
+        let close = move || close_keyed_instance(&close_registration, &close_instance);
+        if let Err(spawn_error) = emit(
             &registration,
             &ServiceProviderUpdate::Spawned {
                 instance: instance_snapshot,
             },
             None,
-        )?;
-        let close_registration = registration;
-        let close_instance = instance;
-        Ok(move || {
-            let mut registration = close_registration.borrow_mut();
-            if !registration
-                .instances
-                .iter()
-                .any(|(_, current)| Rc::ptr_eq(current, &close_instance))
-            {
-                return Ok(());
-            }
-            close_instance.active.set(false);
-            for remove in close_instance.remove_member_listeners.borrow().iter() {
-                remove();
-            }
-            registration
-                .instances
-                .retain(|(_, current)| !Rc::ptr_eq(current, &close_instance));
-            #[allow(
-                clippy::expect_used,
-                reason = "keyed instances always carry the address spawn attached; this closure only closes instances spawn created"
-            )]
-            let address = close_instance
-                .address
-                .clone()
-                .expect("keyed instances carry addresses");
-            drop(registration);
-            emit(
-                &close_registration,
-                &ServiceProviderUpdate::Closed { instance: address },
-                None,
-            )
-        })
+        ) {
+            return match close() {
+                Ok(()) => Err(spawn_error),
+                Err(close_error) => Err(ChordError::Aggregate(
+                    vec![spawn_error, close_error],
+                    format!(
+                        "Failed to publish remote service {} spawn and cleanup",
+                        service.id
+                    ),
+                )),
+            };
+        }
+        Ok(close)
     }
 
     /// Invokes one remote method against the addressed instance.
@@ -567,29 +557,7 @@ impl RemoteServiceProvider {
                 .map(|(_, i)| i.clone())
                 .collect();
             for instance in instances {
-                {
-                    let mut registration = registration.borrow_mut();
-                    instance.active.set(false);
-                    for remove in instance.remove_member_listeners.borrow().iter() {
-                        remove();
-                    }
-                    registration
-                        .instances
-                        .retain(|(_, current)| !Rc::ptr_eq(current, &instance));
-                }
-                #[allow(
-                    clippy::expect_used,
-                    reason = "keyed instances always carry the address spawn attached; dispose only closes instances spawn created"
-                )]
-                let address = instance
-                    .address
-                    .clone()
-                    .expect("keyed instances carry addresses");
-                if let Err(error) = emit(
-                    &registration,
-                    &ServiceProviderUpdate::Closed { instance: address },
-                    None,
-                ) {
+                if let Err(error) = close_keyed_instance(&registration, &instance) {
                     errors.push(error);
                 }
             }
@@ -700,6 +668,47 @@ impl RemoteServiceProvider {
         };
         Ok((method.clone(), call.args))
     }
+}
+
+/// Deactivates, detaches, removes, and announces close for one exact keyed
+/// instance if it is still registered; a replaced or already-closed instance
+/// is a no-op.
+fn close_keyed_instance(
+    registration: &Rc<RefCell<Registration>>,
+    instance: &Rc<ProviderInstance>,
+) -> Result<(), ChordError> {
+    let (removers, address) = {
+        let mut borrowed = registration.borrow_mut();
+        if !borrowed
+            .instances
+            .iter()
+            .any(|(_, current)| Rc::ptr_eq(current, instance))
+        {
+            return Ok(());
+        }
+        instance.active.set(false);
+        let removers = std::mem::take(&mut *instance.remove_member_listeners.borrow_mut());
+        borrowed
+            .instances
+            .retain(|(_, current)| !Rc::ptr_eq(current, instance));
+        #[allow(
+            clippy::expect_used,
+            reason = "keyed instances always carry the address spawn attached; this helper only closes instances spawn created"
+        )]
+        let address = instance
+            .address
+            .clone()
+            .expect("keyed instances carry addresses");
+        (removers, address)
+    };
+    for remove in removers {
+        remove();
+    }
+    emit(
+        registration,
+        &ServiceProviderUpdate::Closed { instance: address },
+        None,
+    )
 }
 
 /// Resolves the live instance one call addresses, keyed instances by
@@ -1153,3 +1162,6 @@ pub fn validate_remote_service_implementation(
 ) -> Result<(), ChordError> {
     validate_remote_implementation(service_id, implementation)
 }
+
+#[cfg(test)]
+mod tests;
