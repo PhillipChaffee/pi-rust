@@ -34,8 +34,7 @@ impl LocalApplication for NativeApplication {
         Box::pin(async move {
             match request {
                 ApplicationRequest::Lifecycle { context, action } => {
-                    let admitted = (action, context.capability.clone());
-                    let result = match admitted {
+                    let result = match (action, context.capability.clone()) {
                         (LifecycleAction::WaitForIdle, Some(ScopeCapability::Command(command))) => {
                             command
                                 .wait_for_idle()
