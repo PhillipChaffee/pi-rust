@@ -2,9 +2,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use crate::context::Context;
+use crate::context::{AbortController, AbortSignal, Context};
 use crate::errors::ChordError;
 use crate::future::LocalBoxFuture;
 use crate::handle::{Disposal, ErrorReporter, ServiceImplementation, ServiceView};
@@ -13,7 +13,7 @@ use crate::services::state::{
 };
 use crate::types::{FacetDef, FacetSetup, FacetSetupKind, JsonValue, Service, ServiceMode};
 
-use super::host::{FacetEnvironment, StagedServiceSpawner, TeardownCallback};
+use super::host::{FacetEnvironment, StagedServiceSpawner, TeardownCallback, WeakFacetLifecycle};
 
 /// Execution locality is object identity, not an adapter-supplied process number.
 #[derive(Clone, Debug)]
@@ -46,8 +46,9 @@ pub struct FacetScope(Rc<ScopeInner>);
 #[derive(Debug)]
 struct ScopeInner {
     domain: ExecutionDomain,
-    retired: Cell<bool>,
+    retirement: AbortController,
     claimed: Cell<bool>,
+    attached: Cell<bool>,
 }
 
 impl FacetScope {
@@ -56,8 +57,9 @@ impl FacetScope {
     pub fn new(domain: ExecutionDomain) -> Self {
         Self(Rc::new(ScopeInner {
             domain,
-            retired: Cell::new(false),
+            retirement: AbortController::new(),
             claimed: Cell::new(false),
+            attached: Cell::new(false),
         }))
     }
 
@@ -74,6 +76,29 @@ impl FacetScope {
         IncomingState::new(self.clone(), initial, reporter)
     }
 
+    /// Whether replay or abandonment has attached this scope to a facet
+    /// environment.
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        self.0.attached.get()
+    }
+
+    /// Whether this scope has retired.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.0.retirement.signal().aborted()
+    }
+
+    /// Read-only signal backed by this scope's single retirement state.
+    ///
+    /// Fires synchronously when cutover, disposal, abandonment, or host abort
+    /// retires the scope so downstream owners can fence before teardown effects
+    /// finish draining.
+    #[must_use]
+    pub fn retirement_signal(&self) -> AbortSignal {
+        self.0.retirement.signal().clone()
+    }
+
     pub(crate) fn domain(&self) -> ExecutionDomain {
         self.0.domain.clone()
     }
@@ -83,7 +108,7 @@ impl FacetScope {
     }
 
     pub(crate) fn assert_live(&self) -> Result<(), ChordError> {
-        if self.0.retired.get() {
+        if self.is_retired() {
             return Err(error("Facet publication scope is retired"));
         }
         Ok(())
@@ -97,8 +122,18 @@ impl FacetScope {
         Ok(())
     }
 
+    pub(crate) fn attach(&self) -> Result<(), ChordError> {
+        self.assert_live()?;
+        if self.0.attached.replace(true) {
+            return Err(error("Facet preparation scope is already attached"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn retire(&self) {
-        self.0.retired.set(true);
+        self.0
+            .retirement
+            .abort("Facet publication scope is retired");
     }
 }
 
@@ -214,7 +249,8 @@ pub enum Declaration {
         /// Receives lifecycle-fenced views, not unrestricted implementations.
         handler: PlannedObservation,
     },
-    /// Attaches an initialized publication, including an otherwise unexposed state.
+    /// Installs a scope-checked read slot for an initialized publication without
+    /// claiming its independently retiring publication owner.
     State {
         /// Runtime read-only state destination.
         slot: StateSlot,
@@ -364,13 +400,8 @@ impl CheckedPlan {
 
     fn replay(self, env: &mut FacetEnvironment) -> Result<(), ChordError> {
         env.attach_scope(self.scope.clone())?;
-        let runtime = FacetRuntime {
-            environment: env.runtime_handle(),
-            scope: self.scope,
-            services: Rc::new(RefCell::new(HashMap::new())),
-            spawners: Rc::new(RefCell::new(HashMap::new())),
-            states: Rc::new(RefCell::new(HashMap::new())),
-        };
+        let runtime = FacetRuntime::new(env.weak_lifecycle(), self.scope);
+        env.install_planned_runtime(runtime.inner());
         let mut declarations = self.declarations.into_iter();
         while let Some(declaration) = declarations.next() {
             let result = (|| {
@@ -386,37 +417,44 @@ impl CheckedPlan {
                     } => {
                         let spawner = env.provide_many(&service)?;
                         *spawner.contract.borrow_mut() = Some(contract);
-                        runtime.spawners.borrow_mut().insert(slot, spawner);
+                        runtime.0.spawners.borrow_mut().insert(slot, spawner);
                     }
                     Declaration::Use { slot, service } => {
                         runtime
+                            .0
                             .services
                             .borrow_mut()
                             .insert(slot, env.use_service(&service)?);
                     }
                     Declaration::Observe { service, handler } => {
-                        let runtime = runtime.clone();
+                        let weak_runtime = runtime.downgrade();
                         env.observe_service(
                             &service,
                             Rc::new(move |view, context| {
-                                handler(runtime.clone(), view, context);
+                                if let Some(runtime) = weak_runtime.upgrade() {
+                                    handler(runtime, view, context);
+                                }
                             }),
                         )?;
                     }
                     Declaration::State { slot, state } => {
-                        env.own_publication(&state)?;
-                        runtime.states.borrow_mut().insert(slot, state);
+                        state.check_scope(&runtime.0.scope)?;
+                        state.snapshot()?;
+                        runtime.0.states.borrow_mut().insert(slot, state);
                     }
                     Declaration::LocalState { slot, initial } => {
                         runtime
+                            .0
                             .states
                             .borrow_mut()
                             .insert(slot, env.replicated_state(initial)?.into());
                     }
                     Declaration::Own(disposal) => env.own(disposal)?,
                     Declaration::Activate(callback) => {
-                        let runtime = runtime.clone();
-                        env.on_activate(Box::new(move |_| callback(runtime.clone())))?;
+                        env.on_activate(Box::new(move |env| match env.planned_runtime() {
+                            Ok(runtime) => callback(runtime),
+                            Err(error) => crate::future::boxed(std::future::ready(Err(error))),
+                        }))?;
                     }
                     Declaration::Deactivate(callback) => env.on_deactivate(callback)?,
                 }
@@ -517,17 +555,66 @@ impl FacetDef {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct FacetRuntimeInner {
+    lifecycle: WeakFacetLifecycle,
+    scope: FacetScope,
+    services: RefCell<HashMap<UseSlot, ServiceView>>,
+    spawners: RefCell<HashMap<SpawnerSlot, Rc<StagedServiceSpawner>>>,
+    states: RefCell<HashMap<StateSlot, PublishedState>>,
+}
+
 /// Restricted active resource capabilities over the same record and lifecycle.
 #[derive(Clone, Debug)]
-pub struct FacetRuntime {
-    environment: FacetEnvironment,
-    scope: FacetScope,
-    services: Rc<RefCell<HashMap<UseSlot, ServiceView>>>,
-    spawners: Rc<RefCell<HashMap<SpawnerSlot, Rc<StagedServiceSpawner>>>>,
-    states: Rc<RefCell<HashMap<StateSlot, PublishedState>>>,
+pub struct FacetRuntime(Rc<FacetRuntimeInner>);
+
+/// Non-owning handle to an installed facet's [`FacetRuntime`].
+///
+/// Retained bridge or proxy objects hold a weak handle so they do not form a
+/// reference cycle back through owned facet disposal effects.
+#[derive(Clone, Debug)]
+pub struct WeakFacetRuntime(Weak<FacetRuntimeInner>);
+
+impl WeakFacetRuntime {
+    /// Upgrades to the active runtime handle while this facet remains installed.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<FacetRuntime> {
+        self.0.upgrade().map(FacetRuntime)
+    }
 }
 
 impl FacetRuntime {
+    fn new(lifecycle: WeakFacetLifecycle, scope: FacetScope) -> Self {
+        Self(Rc::new(FacetRuntimeInner {
+            lifecycle,
+            scope,
+            services: RefCell::new(HashMap::new()),
+            spawners: RefCell::new(HashMap::new()),
+            states: RefCell::new(HashMap::new()),
+        }))
+    }
+
+    pub(super) const fn from_inner(inner: Rc<FacetRuntimeInner>) -> Self {
+        Self(inner)
+    }
+
+    fn inner(&self) -> Rc<FacetRuntimeInner> {
+        Rc::clone(&self.0)
+    }
+
+    /// Creates a non-owning handle that upgrades only while this facet remains
+    /// installed.
+    #[must_use]
+    pub fn downgrade(&self) -> WeakFacetRuntime {
+        WeakFacetRuntime(Rc::downgrade(&self.0))
+    }
+
+    /// Read-only signal backed by this facet's single scope retirement state.
+    #[must_use]
+    pub fn retirement_signal(&self) -> AbortSignal {
+        self.0.scope.retirement_signal()
+    }
+
     /// Uses a real local object only through a matching domain grant.
     ///
     /// # Errors
@@ -538,8 +625,8 @@ impl FacetRuntime {
         member: &str,
         read: impl FnOnce(&dyn std::any::Any) -> R,
     ) -> Result<R, ChordError> {
-        self.environment.assert_active()?;
-        view.with_domain_value(&self.scope.domain(), member, read)
+        self.0.lifecycle.assert_active()?;
+        view.with_domain_value(&self.0.scope.domain(), member, read)
     }
 
     /// Resolves a declared requirement; the view retains its lifecycle gate.
@@ -547,8 +634,9 @@ impl FacetRuntime {
     /// # Errors
     /// Rejects an unknown slot or an inactive facet.
     pub fn service(&self, slot: UseSlot) -> Result<ServiceView, ChordError> {
-        self.environment.assert_active()?;
-        self.services
+        self.0.lifecycle.assert_active()?;
+        self.0
+            .services
             .borrow()
             .get(&slot)
             .cloned()
@@ -560,8 +648,9 @@ impl FacetRuntime {
     /// # Errors
     /// Rejects an unknown slot or an inactive facet.
     pub fn state(&self, slot: StateSlot) -> Result<PublishedState, ChordError> {
-        self.environment.assert_active()?;
-        self.states
+        self.0.lifecycle.assert_active()?;
+        self.0
+            .states
             .borrow()
             .get(&slot)
             .cloned()
@@ -577,8 +666,8 @@ impl FacetRuntime {
         initial: StateSnapshot,
         reporter: ErrorReporter,
     ) -> Result<IncomingState, ChordError> {
-        self.environment.assert_active()?;
-        self.scope.incoming_state(initial, reporter)
+        self.0.lifecycle.assert_active()?;
+        self.0.scope.incoming_state(initial, reporter)
     }
 
     /// Creates a local runtime producer.
@@ -589,8 +678,8 @@ impl FacetRuntime {
         &self,
         initial: JsonValue,
     ) -> Result<MutableReplicatedState, ChordError> {
-        self.environment.assert_active()?;
-        self.environment.clone().replicated_state(initial)
+        self.0.lifecycle.assert_active()?;
+        Ok(MutableReplicatedState::new(initial))
     }
 
     /// Adds a resource to the existing lifecycle effect stack.
@@ -598,8 +687,7 @@ impl FacetRuntime {
     /// # Errors
     /// Rejects inactive facets.
     pub fn own(&self, disposal: Disposal) -> Result<(), ChordError> {
-        self.environment.assert_active()?;
-        self.environment.clone().own(disposal)
+        self.0.lifecycle.own(disposal)
     }
 
     /// Spawns through a declared keyed provision, with exact-instance retirement.
@@ -612,9 +700,10 @@ impl FacetRuntime {
         key: &str,
         implementation: ServiceImplementation,
     ) -> Result<InstanceLease, ChordError> {
-        self.environment.assert_active()?;
-        implementation.check_preparation(&self.scope)?;
+        self.0.lifecycle.assert_active()?;
+        implementation.check_preparation(&self.0.scope)?;
         let spawner = self
+            .0
             .spawners
             .borrow()
             .get(&slot)
@@ -651,3 +740,6 @@ impl InstanceLease {
 fn error(message: &str) -> ChordError {
     ChordError::Message(message.to_string())
 }
+
+#[cfg(test)]
+mod tests;

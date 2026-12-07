@@ -396,6 +396,39 @@ pub struct StatePublication {
     pub ops: Vec<Op>,
 }
 
+/// Outcome of committing one [`StatePublication`] to an [`IncomingState`].
+///
+/// Separates pre-commit rejection (no revision consumed) from an accepted
+/// producer revision whose downstream delivery succeeded or failed.
+#[must_use]
+#[derive(Debug, Clone)]
+pub enum PublicationCommit {
+    /// The source rejected the batch before advancing its revision.
+    Rejected(ChordError),
+    /// The source committed `sequence`. `delivery` reports whether provider
+    /// and value fan-out completed without error.
+    Accepted {
+        /// Producer revision committed on this source.
+        sequence: u64,
+        /// Outcome of delivering the accepted batch to registered listeners.
+        delivery: Result<(), ChordError>,
+    },
+}
+
+impl PublicationCommit {
+    /// Projects this commit outcome to the [`Result`] that
+    /// [`IncomingState::accept`] returns.
+    ///
+    /// # Errors
+    /// Returns the pre-commit rejection error or the downstream delivery error.
+    pub fn into_result(self) -> Result<(), ChordError> {
+        match self {
+            Self::Rejected(error) => Err(error),
+            Self::Accepted { delivery, .. } => delivery,
+        }
+    }
+}
+
 struct IncomingInner {
     scope: FacetScope,
     owner: Option<Rc<()>>,
@@ -476,25 +509,50 @@ impl IncomingState {
         PublishedState(PublicationSource::Incoming(self.0.clone()))
     }
 
-    /// Applies the next batch before forwarding it to provider and value listeners.
-    /// Delivery failures do not undo an accepted producer revision.
+    /// Retires this ingress so later publications and new snapshots reject,
+    /// while preserving retained read-only [`PublishedState::value`] reads.
+    pub fn close(&self) {
+        self.0.borrow_mut().retired = true;
+    }
+
+    /// Applies the next batch and reports commit acceptance separately from
+    /// downstream listener delivery.
     ///
-    /// # Errors
-    /// Rejects retirement, gaps, malformed operations, or reentrant publication.
-    pub fn accept(&self, batch: &StatePublication, context: &Context) -> Result<(), ChordError> {
+    /// Once the producer revision commits, this method returns
+    /// [`PublicationCommit::Accepted`] even if a source listener fails or
+    /// retirement halts remaining fan-out. While the source stays live, the
+    /// next sequential revision remains eligible.
+    pub fn accept_with_status(
+        &self,
+        batch: &StatePublication,
+        context: &Context,
+    ) -> PublicationCommit {
+        struct DeliveryGuard<'a>(&'a RefCell<IncomingInner>);
+
+        impl Drop for DeliveryGuard<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().delivering = false;
+            }
+        }
+
         let source = &self.0;
-        let (value, sources, listeners, reporter) = {
+        let committed = {
             let mut inner = source.borrow_mut();
-            inner.scope.assert_live()?;
+            if let Err(error) = inner.scope.assert_live() {
+                return PublicationCommit::Rejected(error);
+            }
             if inner.retired || inner.delivering {
-                return Err(ChordError::Message(
+                return PublicationCommit::Rejected(ChordError::Message(
                     "Incoming state is retired or delivering a publication".into(),
                 ));
             }
             let IncomingInner {
                 value, sequence, ..
             } = &mut *inner;
-            let value = apply_revision(value, sequence, batch.sequence, &batch.ops)?;
+            let value = match apply_revision(value, sequence, batch.sequence, &batch.ops) {
+                Ok(value) => value,
+                Err(error) => return PublicationCommit::Rejected(error),
+            };
             inner.snapshot_ops = vec![Op::Replace(value.clone())];
             inner.delivering = true;
             (
@@ -514,7 +572,9 @@ impl IncomingState {
                 inner.reporter.clone(),
             )
         };
-        let result = (|| {
+        let _guard = DeliveryGuard(source);
+        let (value, sources, listeners, reporter) = committed;
+        let delivery = (|| {
             for listener in sources {
                 if source.borrow().retired || source.borrow().scope.assert_live().is_err() {
                     break;
@@ -537,8 +597,20 @@ impl IncomingState {
             }
             Ok(())
         })();
-        source.borrow_mut().delivering = false;
-        result
+        PublicationCommit::Accepted {
+            sequence: batch.sequence,
+            delivery,
+        }
+    }
+
+    /// Applies the next batch before forwarding it to provider and value listeners.
+    /// Delivery failures do not undo an accepted producer revision.
+    ///
+    /// # Errors
+    /// Rejects retirement, gaps, malformed operations, reentrant publication,
+    /// or downstream source-listener delivery failure.
+    pub fn accept(&self, batch: &StatePublication, context: &Context) -> Result<(), ChordError> {
+        self.accept_with_status(batch, context).into_result()
     }
 }
 

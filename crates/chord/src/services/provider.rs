@@ -55,10 +55,15 @@ pub const fn singleton_definition(service: Service) -> ServiceProviderDefinition
 }
 
 struct ProviderInstance {
-    address: Option<ServiceInstanceAddress>,
     implementation: Rc<ServiceImplementation>,
     remove_member_listeners: RefCell<Vec<Unsubscribe>>,
     active: Cell<bool>,
+}
+
+#[derive(Clone)]
+struct KeyedInstance {
+    address: ServiceInstanceAddress,
+    instance: Rc<ProviderInstance>,
 }
 
 struct Subscriber {
@@ -76,7 +81,7 @@ struct Registration {
     singleton_shape: Option<Vec<(String, ServiceMemberKind)>>,
     /// Live keyed instances in spawn order, upstream's `Map` insertion
     /// order.
-    instances: Vec<(String, Rc<ProviderInstance>)>,
+    instances: Vec<KeyedInstance>,
     generations: std::collections::HashMap<String, u64>,
     subscribers: Vec<Rc<Subscriber>>,
 }
@@ -316,14 +321,17 @@ impl RemoteServiceProvider {
     /// Spawns one keyed instance and returns the closure that closes it.
     /// Closing is idempotent, and closing a since-replaced key is a no-op.
     ///
+    /// If emitting [`ServiceProviderUpdate::Spawned`] fails, this method
+    /// deactivates and removes only the inserted entry, detaches its state
+    /// listeners, and emits [`ServiceProviderUpdate::Closed`] before returning
+    /// the error. If emitting the close update also fails, both errors
+    /// aggregate. Effects that already ran in earlier subscribers are not
+    /// undone.
+    ///
     /// # Errors
     /// [`ChordError`] when the provider is disposed, the service is local or
-    /// not allowlisted, the key is empty or live, or the mode mismatches.
-    ///
-    /// # Panics
-    /// Never for instances [`spawn`](Self::spawn) created: the close closure
-    /// reads back the address spawn attached; a panic would be a port bug,
-    /// not a runtime condition.
+    /// not allowlisted, the key is empty or live, the mode mismatches, or
+    /// subscriber delivery fails.
     pub fn spawn(
         &self,
         service: &Service,
@@ -343,7 +351,7 @@ impl RemoteServiceProvider {
             .borrow()
             .instances
             .iter()
-            .any(|(live, _)| live == key)
+            .any(|entry| entry.address.key == key)
         {
             return Err(remote_error(
                 RemoteServiceErrorCode::ServiceModeMismatch,
@@ -375,51 +383,30 @@ impl RemoteServiceProvider {
             instance: Some(address.clone()),
             members: member_snapshot,
         };
-        let instance = create_instance(&registration, implementation, Some(address));
-        registration
-            .borrow_mut()
-            .instances
-            .push((key.to_string(), instance.clone()));
-        emit(
+        let instance = create_instance(&registration, implementation, Some(&address));
+        let entry = KeyedInstance { address, instance };
+        registration.borrow_mut().instances.push(entry.clone());
+        let close_registration = registration.clone();
+        let close = move || close_keyed_instance(&close_registration, &entry);
+        if let Err(spawn_error) = emit(
             &registration,
             &ServiceProviderUpdate::Spawned {
                 instance: instance_snapshot,
             },
             None,
-        )?;
-        let close_registration = registration;
-        let close_instance = instance;
-        Ok(move || {
-            let mut registration = close_registration.borrow_mut();
-            if !registration
-                .instances
-                .iter()
-                .any(|(_, current)| Rc::ptr_eq(current, &close_instance))
-            {
-                return Ok(());
-            }
-            close_instance.active.set(false);
-            for remove in close_instance.remove_member_listeners.borrow().iter() {
-                remove();
-            }
-            registration
-                .instances
-                .retain(|(_, current)| !Rc::ptr_eq(current, &close_instance));
-            #[allow(
-                clippy::expect_used,
-                reason = "keyed instances always carry the address spawn attached; this closure only closes instances spawn created"
-            )]
-            let address = close_instance
-                .address
-                .clone()
-                .expect("keyed instances carry addresses");
-            drop(registration);
-            emit(
-                &close_registration,
-                &ServiceProviderUpdate::Closed { instance: address },
-                None,
-            )
-        })
+        ) {
+            return match close() {
+                Ok(()) => Err(spawn_error),
+                Err(close_error) => Err(ChordError::Aggregate(
+                    vec![spawn_error, close_error],
+                    format!(
+                        "Failed to publish remote service {} spawn and cleanup",
+                        service.id
+                    ),
+                )),
+            };
+        }
+        Ok(close)
     }
 
     /// Invokes one remote method against the addressed instance.
@@ -527,11 +514,6 @@ impl RemoteServiceProvider {
     ///
     /// # Errors
     /// [`ChordError`] aggregating the failures collected while emitting.
-    ///
-    /// # Panics
-    /// Never for instances [`spawn`](Self::spawn) created: dispose reads
-    /// back the address spawn attached; a panic would be a port bug, not a
-    /// runtime condition.
     pub fn dispose(&self) -> Result<(), ChordError> {
         if self.0.disposed.get() {
             return Ok(());
@@ -560,36 +542,9 @@ impl RemoteServiceProvider {
                     errors.push(error);
                 }
             }
-            let instances: Vec<Rc<ProviderInstance>> = registration
-                .borrow()
-                .instances
-                .iter()
-                .map(|(_, i)| i.clone())
-                .collect();
+            let instances = registration.borrow().instances.clone();
             for instance in instances {
-                {
-                    let mut registration = registration.borrow_mut();
-                    instance.active.set(false);
-                    for remove in instance.remove_member_listeners.borrow().iter() {
-                        remove();
-                    }
-                    registration
-                        .instances
-                        .retain(|(_, current)| !Rc::ptr_eq(current, &instance));
-                }
-                #[allow(
-                    clippy::expect_used,
-                    reason = "keyed instances always carry the address spawn attached; dispose only closes instances spawn created"
-                )]
-                let address = instance
-                    .address
-                    .clone()
-                    .expect("keyed instances carry addresses");
-                if let Err(error) = emit(
-                    &registration,
-                    &ServiceProviderUpdate::Closed { instance: address },
-                    None,
-                ) {
+                if let Err(error) = close_keyed_instance(&registration, &instance) {
                     errors.push(error);
                 }
             }
@@ -702,6 +657,38 @@ impl RemoteServiceProvider {
     }
 }
 
+fn close_keyed_instance(
+    registration: &Rc<RefCell<Registration>>,
+    entry: &KeyedInstance,
+) -> Result<(), ChordError> {
+    let removers = {
+        let mut borrowed = registration.borrow_mut();
+        if !borrowed
+            .instances
+            .iter()
+            .any(|current| Rc::ptr_eq(&current.instance, &entry.instance))
+        {
+            return Ok(());
+        }
+        entry.instance.active.set(false);
+        let removers = std::mem::take(&mut *entry.instance.remove_member_listeners.borrow_mut());
+        borrowed
+            .instances
+            .retain(|current| !Rc::ptr_eq(&current.instance, &entry.instance));
+        removers
+    };
+    for remove in removers {
+        remove();
+    }
+    emit(
+        registration,
+        &ServiceProviderUpdate::Closed {
+            instance: entry.address.clone(),
+        },
+        None,
+    )
+}
+
 /// Resolves the live instance one call addresses, keyed instances by
 /// address and singletons by absence of one.
 ///
@@ -732,11 +719,10 @@ fn resolve_instance(
             format!("Remote service {} is keyed", registration.service_id),
         ));
     };
-    let instance = registration
+    let entry = registration
         .instances
         .iter()
-        .find(|(key, _)| key == &address.key)
-        .map(|(_, instance)| instance.clone())
+        .find(|entry| entry.address.key == address.key)
         .ok_or_else(|| {
             remote_error(
                 RemoteServiceErrorCode::ServiceInstanceNotFound,
@@ -746,7 +732,7 @@ fn resolve_instance(
                 ),
             )
         })?;
-    if instance.address.as_ref().map(|stored| stored.generation) != Some(address.generation) {
+    if entry.address.generation != address.generation {
         return Err(remote_error(
             RemoteServiceErrorCode::ServiceStaleInstance,
             format!(
@@ -755,7 +741,7 @@ fn resolve_instance(
             ),
         ));
     }
-    Ok(instance)
+    Ok(entry.instance.clone())
 }
 
 /// Flushes the tracked surface of every provided state before a
@@ -776,7 +762,7 @@ fn publish_pending(registration: &Rc<RefCell<Registration>>) -> Result<(), Chord
             .borrow()
             .instances
             .iter()
-            .map(|(_, instance)| instance.clone())
+            .map(|entry| entry.instance.clone())
             .collect(),
     };
     for instance in instances {
@@ -798,25 +784,15 @@ fn snapshot(
         ServiceMode::Singleton => registration
             .singleton
             .as_ref()
-            .map(|singleton| snapshot_instance(singleton).map(|snapshot| vec![snapshot]))
+            .map(|singleton| snapshot_instance(singleton, None).map(|snapshot| vec![snapshot]))
             .transpose()?
             .unwrap_or_default(),
         ServiceMode::Keyed => {
-            let mut instances: Vec<Rc<ProviderInstance>> = registration
-                .instances
-                .iter()
-                .map(|(_, i)| i.clone())
-                .collect();
-            instances.sort_by_key(|instance| {
-                instance
-                    .address
-                    .as_ref()
-                    .map(|address| address.key.clone())
-                    .unwrap_or_default()
-            });
+            let mut instances = registration.instances.clone();
+            instances.sort_by(|left, right| left.address.key.cmp(&right.address.key));
             instances
                 .iter()
-                .map(|instance| snapshot_instance(instance))
+                .map(|entry| snapshot_instance(&entry.instance, Some(entry.address.clone())))
                 .collect::<Result<Vec<_>, _>>()?
         }
     };
@@ -830,9 +806,10 @@ fn snapshot(
 /// Builds one instance's member snapshot, upstream's `snapshotInstance`.
 fn snapshot_instance(
     instance: &ProviderInstance,
+    address: Option<ServiceInstanceAddress>,
 ) -> Result<crate::types::ServiceInstanceSnapshot, ChordError> {
     Ok(crate::types::ServiceInstanceSnapshot {
-        instance: instance.address.clone(),
+        instance: address,
         members: snapshot_members(&instance.implementation)?,
     })
 }
@@ -876,10 +853,7 @@ fn emit(
     update: &ServiceProviderUpdate,
     context: Option<&Context>,
 ) -> Result<(), ChordError> {
-    let subscribers: Vec<Rc<Subscriber>> = {
-        let registration = registration.borrow();
-        registration.subscribers.clone()
-    };
+    let subscribers = registration.borrow().subscribers.clone();
     if subscribers.is_empty() {
         return Ok(());
     }
@@ -888,6 +862,9 @@ fn emit(
     for subscriber in subscribers {
         if subscriber.closed.get() {
             continue;
+        }
+        if !is_current_spawn(registration, update) {
+            break;
         }
         if !subscriber.active.get() {
             subscriber
@@ -910,6 +887,19 @@ fn emit(
     .map_or(Ok(()), Err)
 }
 
+fn is_current_spawn(registration: &RefCell<Registration>, update: &ServiceProviderUpdate) -> bool {
+    let ServiceProviderUpdate::Spawned { instance } = update else {
+        return true;
+    };
+    instance.instance.as_ref().is_some_and(|address| {
+        registration
+            .borrow()
+            .instances
+            .iter()
+            .any(|entry| entry.address == *address)
+    })
+}
+
 /// Validates that a service may be published remotely.
 ///
 /// # Errors
@@ -929,10 +919,9 @@ fn assert_remotable(service: &Service) -> Result<(), ChordError> {
 fn create_instance(
     registration: &Rc<RefCell<Registration>>,
     implementation: Rc<ServiceImplementation>,
-    address: Option<ServiceInstanceAddress>,
+    address: Option<&ServiceInstanceAddress>,
 ) -> Rc<ProviderInstance> {
     let instance = Rc::new(ProviderInstance {
-        address,
         implementation,
         remove_member_listeners: RefCell::new(Vec::new()),
         active: Cell::new(true),
@@ -949,7 +938,7 @@ fn create_instance(
         let listener = {
             let registration = registration.clone();
             let instance = instance.clone();
-            let address = instance.address.clone();
+            let address = address.cloned();
             move |ops: &[Op], sequence: u64, context: &Context| -> Result<(), ChordError> {
                 if !instance.active.get() {
                     return Ok(());
@@ -1153,3 +1142,6 @@ pub fn validate_remote_service_implementation(
 ) -> Result<(), ChordError> {
     validate_remote_implementation(service_id, implementation)
 }
+
+#[cfg(test)]
+mod tests;
