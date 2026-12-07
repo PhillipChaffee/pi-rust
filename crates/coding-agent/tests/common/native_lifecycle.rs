@@ -61,7 +61,8 @@ impl GatedRun {
     }
 
     pub(super) fn release(&self) {
-        if let Some(stream) = self.stream.lock().expect("gated stream").take() {
+        let stream = self.stream.lock().expect("gated stream").take();
+        if let Some(stream) = stream {
             stream.push(pi_ai::types::AssistantMessageEvent::Done {
                 reason: pi_ai::types::StopReason::Stop,
                 message: super::common::sdk_fixture::done_message(),

@@ -230,6 +230,7 @@ async fn native_busy_wait_pumps_context_requests_until_provider_is_released() {
             );
         gate.wait().await;
         assert!(session.is_streaming());
+        drop(session);
         command(&tx);
         let records = pkg.wait("wait_probe_result").await;
         let request = records
