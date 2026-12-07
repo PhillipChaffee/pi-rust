@@ -2560,6 +2560,7 @@ fn build_native_command_cap(
     active: Result<(), &'static str>,
     usage: Result<Option<crate::extensions::runtime::ContextUsage>, &'static str>,
     new_session_err: crate::session_manager::ManagerAccessError,
+    wait_result: Result<(), &'static str>,
 ) -> ScopeCapability {
     use crate::core::agent_session_runtime::AgentSessionRuntimeError;
     use crate::extensions::reasons::ExtensionMode;
@@ -2568,6 +2569,8 @@ fn build_native_command_cap(
     use crate::model_registry::ModelRegistry;
 
     let mut actions = CommandContextActions::no_ops();
+    actions.wait_for_idle =
+        Arc::new(move || Box::pin(async move { wait_result.map_err(str::to_owned) }));
     actions.new_session = Arc::new(move |_| {
         Box::pin(async move { Err(AgentSessionRuntimeError::ManagerAccess(new_session_err)) })
     });
@@ -2646,6 +2649,32 @@ async fn assert_service_err(
     );
 }
 
+async fn assert_wait_outcome(
+    peer: &mut DuplexStream,
+    call_id: u64,
+    req_id: u64,
+    expected: Result<(), &str>,
+) {
+    send(
+        peer,
+        Frame::LifecycleCall {
+            access: access(call_id, 1),
+            request: request(req_id),
+            action: LifecycleAction::WaitForIdle,
+        },
+    )
+    .await;
+    match expected {
+        Ok(()) => assert!(matches!(read(peer).await,
+            Frame::LifecycleResult { owner: key, value: LifecycleValue::Unit }
+                if key == owner(call_id, req_id))),
+        Err(message) => assert!(matches!(read(peer).await,
+            Frame::LifecycleError { owner: key, error }
+                if key == owner(call_id, req_id) && error.code == "runtime_error"
+                    && error.message == message)),
+    }
+}
+
 async fn drive_native_application_peer(peer: &mut DuplexStream) {
     handshake(peer).await;
     assert!(matches!(read(peer).await, Frame::Dispatch { call: c, .. } if c == call(1)));
@@ -2669,13 +2698,14 @@ async fn drive_native_application_peer(peer: &mut DuplexStream) {
         new_session_error_code(peer, 1, 5).await,
         "manager_checked_out"
     );
+    assert_wait_outcome(peer, 1, 6, Ok(())).await;
     finish_call(peer, 1, Value::Null).await;
 
     assert!(matches!(read(peer).await, Frame::Dispatch { call: c, .. } if c == call(2)));
     assert_service_err(
         peer,
         2,
-        6,
+        7,
         Service::Ui,
         "notify",
         "unsupported",
@@ -2685,7 +2715,7 @@ async fn drive_native_application_peer(peer: &mut DuplexStream) {
     assert_service_err(
         peer,
         2,
-        7,
+        8,
         Service::Context,
         "get_context_usage",
         "runtime_error",
@@ -2693,13 +2723,15 @@ async fn drive_native_application_peer(peer: &mut DuplexStream) {
     )
     .await;
     assert_eq!(
-        new_session_error_code(peer, 2, 8).await,
+        new_session_error_code(peer, 2, 9).await,
         "ownership_interrupted"
     );
+    assert_wait_outcome(peer, 2, 10, Err("idle handler failed")).await;
     finish_call(peer, 2, Value::Null).await;
 
     assert!(matches!(read(peer).await, Frame::Dispatch { call: c, .. } if c == call(3)));
-    assert_service_err(peer, 3, 9, Service::Ui, "notify", "stale", "context stale").await;
+    assert_service_err(peer, 3, 11, Service::Ui, "notify", "stale", "context stale").await;
+    assert_wait_outcome(peer, 3, 12, Err("context stale")).await;
     finish_call(peer, 3, Value::Null).await;
 }
 
@@ -2725,6 +2757,7 @@ async fn native_application_dispatches_context_ui_and_maps_manager_access_errors
                     percent: Some(4.2),
                 })),
                 ManagerAccessError::CheckedOut,
+                Ok(()),
             ),
         ),
         (
@@ -2735,6 +2768,7 @@ async fn native_application_dispatches_context_ui_and_maps_manager_access_errors
                 Ok(()),
                 Err("manager checked out"),
                 ManagerAccessError::OwnershipInterrupted,
+                Err("idle handler failed"),
             ),
         ),
         (
@@ -2745,6 +2779,7 @@ async fn native_application_dispatches_context_ui_and_maps_manager_access_errors
                 Err("context stale"),
                 Ok(None),
                 ManagerAccessError::CheckedOut,
+                Err("must not call a stale handler"),
             ),
         ),
     ];

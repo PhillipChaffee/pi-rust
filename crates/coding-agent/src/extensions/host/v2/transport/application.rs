@@ -36,6 +36,15 @@ impl LocalApplication for NativeApplication {
                 ApplicationRequest::Lifecycle { context, action } => {
                     let admitted = (action, context.capability.clone());
                     let result = match admitted {
+                        (LifecycleAction::WaitForIdle, Some(ScopeCapability::Command(command))) => {
+                            command
+                                .wait_for_idle()
+                                .await
+                                .map(|()| LifecycleValue::Unit)
+                                .map_err(|error| {
+                                    runtime_error(&AgentSessionRuntimeError::Message(error))
+                                })
+                        }
                         (
                             LifecycleAction::NewSession {
                                 parent_session,
