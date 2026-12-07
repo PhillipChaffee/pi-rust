@@ -236,7 +236,6 @@ async fn real_child_continuation_keeps_fresh_authority_after_retirement() {
                             signal: None,
                         })
                     }
-                    ApplicationRequest::Message { .. } => panic!("unexpected message"),
                 }
             })
         }),
@@ -417,7 +416,10 @@ async fn malformed_real_child_releases_pending_call_and_is_reaped() {
     let Connection { endpoint, driver } = peer.connect(&application);
     let work = async {
         let ticket = ready_command(&endpoint, "malformed").await;
-        assert!(matches!(ticket.result().await, Err(TransportError::Closed)));
+        assert!(matches!(
+            ticket.result().await,
+            Err(TransportError::Protocol(_))
+        ));
     };
     let closed = run_bounded(
         driver,

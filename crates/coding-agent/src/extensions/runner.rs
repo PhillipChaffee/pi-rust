@@ -254,8 +254,15 @@ impl std::fmt::Debug for SwitchSessionOptions {
 /// The handler `ctx.newSession()` invokes, upstream's `NewSessionHandler`
 /// with its options collapsed to the owned type.
 pub type NewSessionHandler = Arc<
-    dyn Fn(NewSessionOptions) -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>>
-        + Send
+    dyn Fn(
+            super::lifecycle::NewSessionInvocation,
+        ) -> BoxedFuture<
+            'static,
+            Result<
+                SessionReplaceOutcome,
+                crate::core::agent_session_runtime::AgentSessionRuntimeError,
+            >,
+        > + Send
         + Sync,
 >;
 
@@ -337,9 +344,13 @@ impl CommandContextActions {
         let noop =
             Arc::new(|| -> BoxedFuture<'static, Result<(), String>> { Box::pin(async { Ok(()) }) });
         let proceed = Arc::new(
-            |_options: NewSessionOptions| -> BoxedFuture<'static, Result<SessionReplaceOutcome, String>> {
-                Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
-            },
+            |_options: super::lifecycle::NewSessionInvocation| -> BoxedFuture<
+                'static,
+                Result<
+                    SessionReplaceOutcome,
+                    crate::core::agent_session_runtime::AgentSessionRuntimeError,
+                >,
+            > { Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) }) },
         );
         let fork = Arc::new(
             |_id: String,
@@ -436,16 +447,17 @@ pub type SendUserMessageHandler =
     Arc<dyn Fn(UserContent, Option<SendUserMessageOptions>) + Send + Sync>;
 
 /// The appendEntry bind, upstream's `AppendEntryHandler<T>`.
-pub type AppendEntryHandler = Arc<dyn Fn(String, Option<Value>) + Send + Sync>;
+pub type AppendEntryHandler =
+    Arc<dyn Fn(String, Option<Value>) -> Result<(), String> + Send + Sync>;
 
 /// The setSessionName bind, upstream's `SetSessionNameHandler`.
-pub type SetSessionNameHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub type SetSessionNameHandler = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>;
 
 /// The getSessionName bind, upstream's `GetSessionNameHandler`.
-pub type GetSessionNameHandler = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type GetSessionNameHandler = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 
 /// The setLabel bind, upstream's `SetLabelHandler`.
-pub type SetLabelHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+pub type SetLabelHandler = Arc<dyn Fn(String, Option<String>) -> Result<(), String> + Send + Sync>;
 
 /// The getActiveTools bind, upstream's `GetActiveToolsHandler`.
 pub type GetActiveToolsHandler = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -463,13 +475,14 @@ pub type RefreshToolsHandler = Arc<dyn Fn() + Send + Sync>;
 pub type GetCommandsHandler = Arc<dyn Fn() -> Vec<SlashCommandInfo> + Send + Sync>;
 
 /// The setModel bind, upstream's `SetModelHandler` (async ack).
-pub type SetModelHandler = Arc<dyn Fn(Model) -> BoxedFuture<'static, bool> + Send + Sync>;
+pub type SetModelHandler =
+    Arc<dyn Fn(Model) -> BoxedFuture<'static, Result<bool, String>> + Send + Sync>;
 
 /// The getThinkingLevel bind, upstream's `GetThinkingLevelHandler`.
 pub type GetThinkingLevelHandler = Arc<dyn Fn() -> ThinkingLevel + Send + Sync>;
 
 /// The setThinkingLevel bind, upstream's `SetThinkingLevelHandler`.
-pub type SetThinkingLevelHandler = Arc<dyn Fn(ThinkingLevel) + Send + Sync>;
+pub type SetThinkingLevelHandler = Arc<dyn Fn(ThinkingLevel) -> Result<(), String> + Send + Sync>;
 
 /// The post-bind message/entry/session actions the runner dispatches to,
 /// upstream's `ExtensionActions` bundle handed to `bindCore`.
@@ -682,7 +695,7 @@ impl CommandHandlers {
     fn no_ops() -> Self {
         Self {
             wait_for_idle: Arc::new(|| Box::pin(async { Ok(()) })),
-            new_session: Arc::new(|_options: NewSessionOptions| {
+            new_session: Arc::new(|_options| {
                 Box::pin(async { Ok(SessionReplaceOutcome::proceeded()) })
             }),
             fork: Arc::new(|_entry_id: String, _options: ForkOptions| {
@@ -968,8 +981,9 @@ impl ExtensionRunner {
         let listeners = self
             .error_listeners
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for listener in listeners.iter() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for listener in listeners {
             listener(error);
         }
     }
@@ -1311,7 +1325,20 @@ impl ExtensionCommandContext {
         options: NewSessionOptions,
     ) -> Result<SessionReplaceOutcome, String> {
         self.context.assert_active()?;
-        (self.new_session)(options).await
+        (self.new_session)(super::lifecycle::NewSessionInvocation::Inline(options))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn new_session_native(
+        &self,
+        request: super::lifecycle::NativeNewSessionRequest,
+    ) -> Result<SessionReplaceOutcome, crate::core::agent_session_runtime::AgentSessionRuntimeError>
+    {
+        self.context
+            .assert_active()
+            .map_err(crate::core::agent_session_runtime::AgentSessionRuntimeError::Message)?;
+        (self.new_session)(super::lifecycle::NewSessionInvocation::Native(request)).await
     }
 
     /// Fork at or before an entry, upstream's `ctx.fork()`.
@@ -1434,6 +1461,14 @@ impl ExtensionRunner {
     /// returned value and yield no result. Channel handlers nil out to no
     /// result.
     pub async fn emit(&self, event: ExtensionEvent) -> SessionBeforeResult {
+        self.emit_routed(event, None).await
+    }
+
+    pub(crate) async fn emit_routed(
+        &self,
+        event: ExtensionEvent,
+        route: Option<super::lifecycle::NativeLifecycleRoute>,
+    ) -> SessionBeforeResult {
         let merging = is_session_before(&event);
         let mut result: Option<SessionBeforeResult> = None;
         for extension in &self.extensions {
@@ -1447,7 +1482,8 @@ impl ExtensionRunner {
             if handlers.is_empty() {
                 continue;
             }
-            let context = self.context();
+            let mut context = self.context();
+            context.lifecycle_route = route.clone();
             for handler in handlers {
                 let handler_result = (handler)(event.clone(), context.clone()).await;
                 if let Some(resolved) = session_before_result(&handler_result) {
@@ -1459,6 +1495,7 @@ impl ExtensionRunner {
                     }
                 }
             }
+            drop(context);
         }
         result.unwrap_or(SessionBeforeResult::None)
     }
@@ -1506,6 +1543,7 @@ impl ExtensionRunner {
                 current = replacement;
                 results = Some(current.clone());
             }
+            drop(context);
         }
         results
     }
@@ -1571,6 +1609,7 @@ impl ExtensionRunner {
                     modified = true;
                 }
             }
+            drop(context);
         }
         if !modified {
             return None;
@@ -1609,6 +1648,7 @@ impl ExtensionRunner {
                     return result;
                 }
             }
+            drop(context);
         }
         result
     }
@@ -1636,6 +1676,7 @@ impl ExtensionRunner {
                 };
                 return Some(bash_result);
             }
+            drop(context);
         }
         None
     }
@@ -1668,6 +1709,7 @@ impl ExtensionRunner {
                     current = replacement;
                 }
             }
+            drop(context);
         }
         current
     }
@@ -1697,6 +1739,7 @@ impl ExtensionRunner {
                     current = replacement;
                 }
             }
+            drop(context);
         }
         current
     }
@@ -1728,6 +1771,7 @@ impl ExtensionRunner {
                     current = replacement;
                 }
             }
+            drop(context);
         }
         current
     }
@@ -1801,6 +1845,7 @@ impl ExtensionRunner {
                     system_prompt_modified = true;
                 }
             }
+            drop(context);
         }
         if accumulated.is_empty() && !system_prompt_modified {
             return None;
@@ -1863,6 +1908,7 @@ impl ExtensionRunner {
                     }));
                 }
             }
+            drop(context);
         }
         paths
     }
@@ -1915,6 +1961,7 @@ impl ExtensionRunner {
                     InputResult::Continue => {}
                 }
             }
+            drop(context);
         }
         if current_text != text || images_modified {
             InputResult::Transform {

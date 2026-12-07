@@ -21,7 +21,8 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         let weak_usage = weak.clone();
         let weak_compact = weak.clone();
         let weak_prompt = weak.clone();
-        let weak_options = weak;
+        let weak_options = weak.clone();
+        drop(weak);
         ContextActions {
             get_model: Some(Arc::new(move || {
                 weak_model.upgrade().and_then(|session| session.model())
@@ -63,23 +64,33 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     .is_some_and(|session| session.pending_message_count() > 0)
             })),
             shutdown: Some(Arc::new(move || {
-                if let Some(session) = weak_shutdown.upgrade()
-                    && let Some(handler) = lock(&session.extension_shutdown_handler).clone()
-                {
-                    handler();
+                if let Some(session) = weak_shutdown.upgrade() {
+                    let handler = lock(&session.extension_shutdown_handler).clone();
+                    if let Some(handler) = handler {
+                        handler();
+                    }
+                    drop(session);
                 }
             })),
             get_context_usage: Some(Arc::new(move || {
-                weak_usage
-                    .upgrade()
-                    .and_then(|session| session.context_usage())
+                let session = weak_usage.upgrade().ok_or("the session is gone")?;
+                session
+                    .context_usage()
+                    .map_err(|error| session.manager_error("context_usage", error))
             })),
             compact: Some(Arc::new(move |instructions| {
-                if let Some(session) = weak_compact.upgrade() {
-                    tokio::spawn(async move {
-                        let _ = session.compact(instructions).await;
-                    });
-                }
+                weak_compact
+                    .upgrade()
+                    .ok_or_else(|| "the session is gone".to_owned())
+                    .and_then(|session| {
+                        session
+                            .manager_read(|_| ())
+                            .map_err(|error| session.manager_error("compact", error))?;
+                        tokio::spawn(async move {
+                            let _ = session.compact(instructions).await;
+                        });
+                        Ok(())
+                    })
             })),
             get_system_prompt: Some(Arc::new(move || {
                 weak_prompt

@@ -238,11 +238,14 @@ async fn registered_callables_execute_through_the_record() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
         .clone();
-    let command_context = crate::extensions::runner::ExtensionCommandContext::new(
-        dispatch_context().await,
-        crate::extensions::runner::CommandContextActions::no_ops(),
-    );
-    (command.handler)("args".to_string(), command_context).await;
+    (command.handler)(
+        "args".to_string(),
+        crate::extensions::runner::ExtensionCommandContext::new(
+            dispatch_context().await,
+            crate::extensions::runner::CommandContextActions::no_ops(),
+        ),
+    )
+    .await;
 
     let tool = record
         .tools
@@ -676,11 +679,12 @@ fn bound_actions(log: &Arc<Mutex<Vec<String>>>) -> crate::extensions::runner::Ex
                 log.lock()
                     .expect("log")
                     .push(format!("entry:{custom_type}:{data:?}"));
+                Ok(())
             }
         }),
-        set_session_name: Arc::new(|_| {}),
-        get_session_name: Arc::new(|| None),
-        set_label: Arc::new(|_, _| {}),
+        set_session_name: Arc::new(|_| Ok(())),
+        get_session_name: Arc::new(|| Ok(None)),
+        set_label: Arc::new(|_, _| Ok(())),
         get_active_tools: Arc::new({
             let log = Arc::clone(log);
             move || {
@@ -704,9 +708,9 @@ fn bound_actions(log: &Arc<Mutex<Vec<String>>>) -> crate::extensions::runner::Ex
         }),
         refresh_tools: Arc::new(|| {}),
         get_commands: Arc::new(Vec::new),
-        set_model: Arc::new(|_model| Box::pin(async { true })),
+        set_model: Arc::new(|_model| Box::pin(async { Ok(true) })),
         get_thinking_level: Arc::new(|| pi_agent_core::types::ThinkingLevel::Off),
-        set_thinking_level: Arc::new(|_| {}),
+        set_thinking_level: Arc::new(|_| Ok(())),
     }
 }
 

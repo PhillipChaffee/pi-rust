@@ -80,6 +80,8 @@ pub enum NoTools {
 
 /// The factory options, upstream's `CreateAgentSessionOptions`.
 pub struct CreateAgentSessionOptions<S: SettingsStorageKind> {
+    /// Shared ownership notification and cleanup state.
+    pub lifecycle: super::runtime_terminal::RuntimeLifecycle,
     /// Working directory for project-local discovery. Default: the process
     /// cwd, or the supplied session manager's cwd.
     pub cwd: Option<String>,
@@ -145,6 +147,8 @@ impl<S: SettingsStorageKind> std::fmt::Debug for CreateAgentSessionResult<S> {
 /// The factory failure, upstream's thrown errors on the creation path.
 #[derive(Debug)]
 pub enum CreateAgentSessionError {
+    /// The cleanup coordinator could not start.
+    Lifecycle(String),
     /// The session manager failed to open or create.
     SessionManager(SessionManagerError),
     /// The model runtime failed to open its credential store.
@@ -156,8 +160,8 @@ pub enum CreateAgentSessionError {
 impl std::fmt::Display for CreateAgentSessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Lifecycle(error) | Self::ModelRuntime(error) => f.write_str(error),
             Self::SessionManager(error) => write!(f, "{error}"),
-            Self::ModelRuntime(error) => f.write_str(error),
             Self::InitialModel(error) => write!(f, "{error}"),
         }
     }
@@ -299,6 +303,10 @@ pub async fn create_agent_session<S: SettingsStorageKind>(
     options: CreateAgentSessionOptions<S>,
 ) -> Result<CreateAgentSessionResult<S>, CreateAgentSessionError> {
     install_default_stream_fn();
+    options
+        .lifecycle
+        .ensure_started()
+        .map_err(CreateAgentSessionError::Lifecycle)?;
 
     let cwd_source = options
         .cwd
@@ -365,6 +373,7 @@ pub async fn create_agent_session<S: SettingsStorageKind>(
                 ..DefaultResourceLoaderOptions::default()
             },
             settings_manager,
+            options.lifecycle.clone(),
         );
         loader.reload(None).await;
         shared_resource_loader(loader)
@@ -644,6 +653,7 @@ pub async fn create_agent_session<S: SettingsStorageKind>(
     }
 
     let session = AgentSession::new(AgentSessionConfig {
+        lifecycle: options.lifecycle,
         agent,
         session_manager,
         resource_loader,

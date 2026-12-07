@@ -66,6 +66,7 @@ async fn custom_editor_scroll_borders_fit_wide_and_narrow_views() {
     assert_eq!(editor.render(0), editor.editor().render(0));
     editor.handle_input("\x1b[H");
     assert!(!editor.render(80).is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -128,6 +129,7 @@ async fn custom_editor_submit_change_disable_and_shortcut_paths() {
     assert_eq!(*action.borrow(), 1);
     let _ = editor.border_color();
     editor.set_border_color(Rc::new(|text: &str| text.to_owned()));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -184,6 +186,7 @@ async fn login_dialog_display_prompts_cancel_and_signal() {
     assert!(!dialog.is_focused());
     dialog.set_focused(true);
     assert!(dialog.is_focused());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -209,6 +212,7 @@ async fn status_indicator_message_and_indicator_mutators() {
     assert!(!embedded.render_in_border(80).is_empty());
     assert!(!embedded.render_spinner_in_border(10).is_empty());
     indicator.dispose();
+    drop(harness);
 }
 
 #[tokio::test]
@@ -236,6 +240,7 @@ async fn status_diagnostics_identify_the_active_operation() {
     retry.dispose();
     compact.dispose();
     branch.dispose();
+    drop(harness);
 }
 
 #[tokio::test]

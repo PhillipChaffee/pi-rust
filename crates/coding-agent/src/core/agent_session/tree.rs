@@ -38,29 +38,32 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         if self.is_compacting() {
             return Err("Wait for the current compaction or tree navigation to finish before navigating the session tree.".to_owned());
         }
-        let old_leaf_id = lock(&self.session_manager).get_leaf_id().map(str::to_owned);
+        let old_leaf_id = self
+            .leaf_id()
+            .map_err(|error| self.manager_error("navigate_tree", error))?;
         if Some(target_id) == old_leaf_id.as_deref() {
             return Ok(NavigateTreeOutcome {
                 cancelled: false,
                 ..NavigateTreeOutcome::default()
             });
         }
-        let target_entry = lock(&self.session_manager)
-            .get_entry(target_id)
-            .cloned()
+        let target_entry = self
+            .manager_read(|manager| manager.get_entry(target_id).cloned())
+            .map_err(|error| self.manager_error("navigate_tree", error))?
             .ok_or_else(|| format!("Entry {target_id} not found"))?;
         let FileEntry::Entry(target_entry) = target_entry else {
             return Err(format!("Entry {target_id} not found"));
         };
 
-        let collected = {
-            let manager = lock(&self.session_manager);
-            crate::compaction::collect_entries_for_branch_summary(
-                &manager,
-                old_leaf_id.as_deref(),
-                target_id,
-            )
-        };
+        let collected = self
+            .manager_read(|manager| {
+                crate::compaction::collect_entries_for_branch_summary(
+                    manager,
+                    old_leaf_id.as_deref(),
+                    target_id,
+                )
+            })
+            .map_err(|error| self.manager_error("navigate_tree", error))?;
         let mut custom_instructions = options.custom_instructions;
         let mut replace_instructions = options.replace_instructions;
         let mut label = options.label;
@@ -75,7 +78,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             label: label.clone(),
         };
         let token = CancellationToken::new();
-        *lock(&self.branch_summary_abort) = Some(token.clone());
+        self.manager_read(|_| {
+            *lock(&self.branch_summary_abort) = Some(token.clone());
+        })
+        .map_err(|error| self.manager_error("navigate_tree", error))?;
 
         let mut extension_summary = None;
         let mut from_extension = false;
@@ -179,42 +185,54 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
 
         let (new_leaf_id, editor_text) = new_leaf(&target_entry);
         let summarized = summary_text.is_some();
-        let summary_entry = if let Some(summary) = summary_text {
-            let entry_id = lock(&self.session_manager)
-                .branch_with_summary(
-                    new_leaf_id.as_deref(),
-                    &summary,
-                    summary_details,
-                    Some(from_extension),
-                    summary_usage,
-                )
-                .map_err(|error| error.to_string())?;
-            if let Some(label) = label {
-                let _ = lock(&self.session_manager).append_label_change(&entry_id, Some(&label));
-            }
-            lock(&self.session_manager)
-                .get_entry(&entry_id)
-                .and_then(|entry| match entry {
+        let committed = self.manager_update(|manager| -> Result<_, String> {
+            let summary_entry = if let Some(summary) = summary_text {
+                let entry_id = manager
+                    .branch_with_summary(
+                        new_leaf_id.as_deref(),
+                        &summary,
+                        summary_details,
+                        Some(from_extension),
+                        summary_usage,
+                    )
+                    .map_err(|error| error.to_string())?;
+                if let Some(label) = label {
+                    let _ = manager.append_label_change(&entry_id, Some(&label));
+                }
+                manager.get_entry(&entry_id).and_then(|entry| match entry {
                     FileEntry::Entry(SessionEntry::BranchSummary(summary)) => Some(summary.clone()),
                     _ => None,
                 })
-        } else {
-            if new_leaf_id.is_none() {
-                lock(&self.session_manager).reset_leaf();
-            } else if let Some(new_leaf) = &new_leaf_id {
-                lock(&self.session_manager)
-                    .branch(new_leaf)
-                    .map_err(|error| error.to_string())?;
-            }
-            if let Some(label) = label {
-                let _ = lock(&self.session_manager).append_label_change(target_id, Some(&label));
-            }
-            None
-        };
+            } else {
+                if new_leaf_id.is_none() {
+                    manager.reset_leaf();
+                } else if let Some(new_leaf) = &new_leaf_id {
+                    manager
+                        .branch(new_leaf)
+                        .map_err(|error| error.to_string())?;
+                }
+                if let Some(label) = label {
+                    let _ = manager.append_label_change(target_id, Some(&label));
+                }
+                None
+            };
 
-        let context = lock(&self.session_manager).build_session_context();
-        self.agent.set_messages(&context.messages);
-        let new_leaf_id = lock(&self.session_manager).get_leaf_id().map(str::to_owned);
+            let context = manager.build_session_context();
+            self.agent.set_messages(&context.messages);
+            let new_leaf_id = manager.get_leaf_id().map(str::to_owned);
+            Ok((summary_entry, new_leaf_id))
+        });
+        let (summary_entry, new_leaf_id) = match committed {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                self.clear_branch_summary();
+                return Err(error);
+            }
+            Err(error) => {
+                self.clear_branch_summary();
+                return Err(self.manager_error("navigate_tree", error));
+            }
+        };
         runner
             .emit(ExtensionEvent::SessionTree {
                 new_leaf_id,

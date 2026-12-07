@@ -8,44 +8,58 @@ use super::lock;
 use super::types::AgentSessionEvent;
 use crate::extensions::runner::ExtensionRunner;
 use crate::model_resolver::ScopedModel;
+use crate::session_manager::ManagerAccessError;
 use crate::settings_manager::SettingsStorage;
 
 impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     /// The session id.
-    #[must_use]
-    pub fn session_id(&self) -> String {
-        lock(&self.session_manager).session_id().to_owned()
+    ///
+    /// # Errors
+    /// Returns an availability error when native setup owns or has lost the manager.
+    pub fn session_id(&self) -> Result<String, ManagerAccessError> {
+        self.manager_read(|manager| manager.session_id().to_owned())
     }
 
     /// The session file path, absent for in-memory sessions.
-    #[must_use]
-    pub fn session_file(&self) -> Option<String> {
-        lock(&self.session_manager)
-            .session_file()
-            .map(str::to_owned)
+    ///
+    /// # Errors
+    /// Returns an availability error when native setup owns or has lost the manager.
+    pub fn session_file(&self) -> Result<Option<String>, ManagerAccessError> {
+        self.manager_read(|manager| manager.session_file().map(str::to_owned))
     }
 
     /// The session display name.
-    #[must_use]
-    pub fn session_name(&self) -> Option<String> {
-        lock(&self.session_manager).get_session_name()
+    ///
+    /// # Errors
+    /// Returns an availability error when native setup owns or has lost the manager.
+    pub fn session_name(&self) -> Result<Option<String>, ManagerAccessError> {
+        self.manager_read(crate::session_manager::SessionManager::get_session_name)
     }
 
     /// The session header, upstream's `sessionManager.getHeader()`.
-    #[must_use]
-    pub fn session_header(&self) -> Option<crate::session_manager::SessionHeader> {
-        lock(&self.session_manager).get_header().cloned()
+    ///
+    /// # Errors
+    /// Returns an availability error when native setup owns or has lost the manager.
+    pub fn session_header(
+        &self,
+    ) -> Result<Option<crate::session_manager::SessionHeader>, ManagerAccessError> {
+        self.manager_read(|manager| manager.get_header().cloned())
     }
 
     /// The current leaf id, absent before any entry.
-    #[must_use]
-    pub fn leaf_id(&self) -> Option<String> {
-        lock(&self.session_manager).get_leaf_id().map(str::to_owned)
+    ///
+    /// # Errors
+    /// Returns an availability error when native setup owns or has lost the manager.
+    pub fn leaf_id(&self) -> Result<Option<String>, ManagerAccessError> {
+        self.manager_read(|manager| manager.get_leaf_id().map(str::to_owned))
     }
 
     /// Clear the leaf pointer, upstream's `sessionManager.resetLeaf()`.
-    pub fn reset_leaf(&self) {
-        lock(&self.session_manager).reset_leaf();
+    ///
+    /// # Errors
+    /// Returns an availability error without changing the pointer when the manager is unavailable.
+    pub fn reset_leaf(&self) -> Result<(), ManagerAccessError> {
+        self.manager_update(crate::session_manager::SessionManager::reset_leaf)
     }
 
     /// The current model, returning `None` when the underlying agent holds
@@ -90,9 +104,14 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     }
 
     /// Set the session display name.
-    pub fn set_session_name(&self, name: &str) {
-        let _ = lock(&self.session_manager).append_session_info(name);
-        let name = self.session_name();
+    ///
+    /// # Errors
+    /// Returns an availability error without emitting a name change when the manager is unavailable.
+    pub fn set_session_name(&self, name: &str) -> Result<(), ManagerAccessError> {
+        let name = self.manager_update(|manager| {
+            let _ = manager.append_session_info(name);
+            manager.get_session_name()
+        })?;
         self.emit(AgentSessionEvent::SessionInfoChanged { name: name.clone() });
         let runner = self.extension_runner();
         // The emit is fire-and-forget, upstream's `void emit`; a caller
@@ -105,6 +124,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     .await;
             });
         }
+        Ok(())
     }
 
     /// The extension runner.

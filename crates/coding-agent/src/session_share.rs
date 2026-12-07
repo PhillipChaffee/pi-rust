@@ -31,7 +31,10 @@ pub trait ShareSessionSource {
     /// The session manager the share export walks, upstream's
     /// `session.sessionManager`. The port returns a snapshot because the
     /// session owns its manager behind a lock.
-    fn session_manager(&self) -> SessionManager;
+    /// # Errors
+    /// Returns a manager availability error instead of a snapshot while native setup owns or interrupted the manager.
+    fn session_manager(&self)
+    -> Result<SessionManager, crate::session_manager::ManagerAccessError>;
 
     /// The system prompt, upstream's `session.state.systemPrompt`.
     fn system_prompt(&self) -> Option<String>;
@@ -118,7 +121,9 @@ pub fn export_session_for_share(
 ) -> Result<String, SessionManagerError> {
     let system_prompt = session.system_prompt();
     let tools = session.tools();
-    let manager = session.session_manager();
+    let manager = session
+        .session_manager()
+        .map_err(SessionManagerError::ManagerAccess)?;
     export_session_to_jsonl(
         &manager,
         Some(file_path),

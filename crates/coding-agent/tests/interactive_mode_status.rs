@@ -47,6 +47,7 @@ async fn coalesces_immediately_sequential_status_messages() {
     let text = harness.chat_text();
     assert!(text.contains("STATUS_TWO"));
     assert!(!text.contains("STATUS_ONE"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -63,6 +64,7 @@ async fn appends_a_new_status_line_if_something_else_was_added_in_between() {
     harness.frame.show_status("STATUS_TWO");
     assert_eq!(harness.frame.chat_container().children.borrow().len(), 5);
     assert!(harness.chat_text().contains("STATUS_TWO"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -112,6 +114,7 @@ async fn applies_expansion_state_to_the_rendered_summary_rows() {
     let text = harness.chat_text();
     assert!(text.contains("expanded summary"), "{text}");
     assert!(text.contains("Tool output: expanded"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -135,6 +138,7 @@ async fn persists_theme_changes_from_the_extension_context() {
             .as_deref(),
         Some("light")
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -158,6 +162,7 @@ async fn does_not_persist_invalid_theme_names() {
             .as_deref(),
         Some("__missing_theme__")
     );
+    drop(harness);
 }
 
 /// A pass-through provider that contributes one trigger character.
@@ -247,6 +252,7 @@ async fn stores_wrapper_factories_and_rebuilds_autocomplete_immediately() {
             .get_suggestions(&["/thinking no-such-level".to_owned()], 0, 23, &options,)
             .is_none()
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -281,6 +287,7 @@ async fn stacks_wrapper_factories_over_a_fresh_base_provider() {
     let provider = harness.frame.autocomplete_provider().expect("provider");
     assert!(provider.should_trigger_file_completion(&["foo".to_owned()], 0, 3));
     assert_eq!(calls.lock().expect("calls").as_slice(), ["wrap2", "wrap1"]);
+    drop(harness);
 }
 
 /// Records its name when the wrapped provider is asked to trigger.
@@ -358,7 +365,10 @@ async fn matches_model_command_arguments_across_provider_model_order() {
         ..HarnessOptions::default()
     })
     .await;
-    let provider = harness.frame.create_base_autocomplete_provider();
+    let provider = harness
+        .frame
+        .create_base_autocomplete_provider()
+        .expect("manager");
     let line = "/model codexgpt";
     let suggestions = provider
         .get_suggestions(
@@ -383,6 +393,7 @@ async fn matches_model_command_arguments_across_provider_model_order() {
             "github-copilot/gpt-5.2-codex".to_owned()
         ]
     );
+    drop(harness);
 }
 
 #[tokio::test]
@@ -392,7 +403,10 @@ async fn matches_login_command_arguments_by_provider_id_and_name() {
         ..HarnessOptions::default()
     })
     .await;
-    let provider = harness.frame.create_base_autocomplete_provider();
+    let provider = harness
+        .frame
+        .create_base_autocomplete_provider()
+        .expect("manager");
     let line = "/login subscription anthrop";
     let suggestions = provider
         .get_suggestions(
@@ -414,6 +428,7 @@ async fn matches_login_command_arguments_by_provider_id_and_name() {
             description: Some("Anthropic · subscription/API key".to_owned()),
         }]
     );
+    drop(harness);
 }
 
 fn source(
@@ -912,6 +927,7 @@ async fn shows_the_compact_listing_on_a_normal_startup() {
     let text = harness.resources_text();
     assert!(text.contains("[Skills]"), "{text}");
     assert!(text.contains("commit"), "{text}");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -930,6 +946,7 @@ async fn shows_the_full_listing_on_verbose_startup_even_when_tool_output_is_coll
     assert!(text.contains("[Skills]"), "{text}");
     assert!(text.contains("SKILL.md"), "{text}");
     assert!(!text.contains("commit"), "{text}");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -975,6 +992,7 @@ async fn still_shows_diagnostics_on_quiet_startup_when_requested() {
     let text = harness.resources_text();
     assert!(text.contains("[Skill conflicts]"), "{text}");
     assert!(!text.contains("[Skills]"), "{text}");
+    drop(harness);
 }
 
 /// A focusable label that records its inputs and focus state.

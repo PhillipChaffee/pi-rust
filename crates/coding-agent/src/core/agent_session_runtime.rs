@@ -66,6 +66,8 @@ impl<S: crate::settings_manager::SettingsStorageKind> std::fmt::Debug
 
 /// The runtime-factory inputs, upstream's inline factory options.
 pub struct CreateAgentSessionRuntimeOptions {
+    /// Shared by the runtime's initial and replacement services.
+    pub lifecycle: super::runtime_terminal::RuntimeLifecycle,
     /// The effective cwd.
     pub cwd: String,
     /// The global config directory.
@@ -118,8 +120,14 @@ pub type NewSessionSetup = Box<
 >;
 
 /// The rebind callback a replacement runs before `withSession`.
-pub type RebindSession<S> =
-    Arc<dyn Fn(&Arc<AgentSession<S>>) -> BoxedFuture<'static, ()> + Send + Sync>;
+pub type RebindSession<S> = Arc<
+    dyn Fn(
+            &Arc<AgentSession<S>>,
+            Option<crate::extensions::lifecycle::NativeLifecycleRoute>,
+        ) -> BoxedFuture<'static, ()>
+        + Send
+        + Sync,
+>;
 
 /// The error `/import` raises for a missing source file, upstream's
 /// `SessionImportFileNotFoundError`.
@@ -140,6 +148,8 @@ impl std::error::Error for SessionImportFileNotFoundError {}
 /// The runtime operation failure, upstream's thrown errors.
 #[derive(Debug)]
 pub enum AgentSessionRuntimeError {
+    /// Native setup owns the manager or ended without returning it.
+    ManagerAccess(crate::session_manager::ManagerAccessError),
     /// The session manager failed.
     SessionManager(SessionManagerError),
     /// The stored session cwd is gone.
@@ -155,6 +165,7 @@ pub enum AgentSessionRuntimeError {
 impl std::fmt::Display for AgentSessionRuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ManagerAccess(error) => write!(f, "{error}"),
             Self::SessionManager(error) => write!(f, "{error}"),
             Self::MissingSessionCwd(error) => write!(f, "{error}"),
             Self::ImportFileNotFound(error) => write!(f, "{error}"),
@@ -165,6 +176,12 @@ impl std::fmt::Display for AgentSessionRuntimeError {
 }
 
 impl std::error::Error for AgentSessionRuntimeError {}
+
+impl From<crate::session_manager::ManagerAccessError> for AgentSessionRuntimeError {
+    fn from(error: crate::session_manager::ManagerAccessError) -> Self {
+        Self::ManagerAccess(error)
+    }
+}
 
 impl From<SessionManagerError> for AgentSessionRuntimeError {
     fn from(error: SessionManagerError) -> Self {
@@ -277,6 +294,19 @@ impl<S: crate::settings_manager::SettingsStorageKind> std::fmt::Debug for AgentS
 }
 
 impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
+    pub(crate) async fn force_shutdown(&self, reason: super::runtime_terminal::RuntimeStopReason) {
+        let runner = self.session.extension_runner();
+        self.session.lifecycle.begin_forced(reason);
+        if let Err(error) = self.session.lifecycle.finished().await.ensure_reaped() {
+            runner.emit_error(&crate::extensions::runtime::ExtensionError {
+                extension_path: String::new(),
+                event: "shutdown".to_owned(),
+                error,
+                stack: None,
+            });
+        }
+    }
+
     /// The cwd-bound services.
     #[must_use]
     pub const fn services(&self) -> &AgentSessionServices<S> {
@@ -323,14 +353,17 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
 }
 
 impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
-    fn session_manager(&self) -> SessionManager {
-        super::agent_session::lock(&self.session.session_manager).clone()
+    fn session_manager(
+        &self,
+    ) -> Result<SessionManager, crate::session_manager::ManagerAccessError> {
+        self.session.manager_read(Clone::clone)
     }
 
     async fn emit_before_switch(
         &self,
         reason: SessionShutdownReason,
         target_session_file: Option<String>,
+        route: Option<crate::extensions::lifecycle::NativeLifecycleRoute>,
     ) -> bool {
         let runner = self.session.extension_runner();
         if !runner.has_handlers("session_before_switch") {
@@ -338,10 +371,13 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         }
         matches!(
             runner
-                .emit(ExtensionEvent::SessionBeforeSwitch {
-                    reason,
-                    target_session_file,
-                })
+                .emit_routed(
+                    ExtensionEvent::SessionBeforeSwitch {
+                        reason,
+                        target_session_file,
+                    },
+                    route
+                )
                 .await,
             SessionBeforeResult::Switch { cancel: true }
         )
@@ -367,22 +403,30 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         &self,
         reason: SessionShutdownReason,
         target_session_file: Option<String>,
+        route: Option<crate::extensions::lifecycle::NativeLifecycleRoute>,
     ) {
         // Settle the active response first so the aborted turn (tool results
         // included) persists to the outgoing session before replacement.
         self.session.abort().await;
-        emit_session_shutdown_event(
-            &self.session.extension_runner(),
-            ExtensionEvent::SessionShutdown {
-                reason,
-                target_session_file,
-            },
-        )
-        .await;
+        self.session
+            .extension_runner()
+            .emit_routed(
+                ExtensionEvent::SessionShutdown {
+                    reason,
+                    target_session_file,
+                },
+                route,
+            )
+            .await;
         if let Some(before_session_invalidate) = &self.before_session_invalidate {
             before_session_invalidate();
         }
         self.session.dispose();
+        if let Some(loader) = self.session.with_resource_loader(
+            crate::resource_loader::DefaultResourceLoader::default_native_extension_loader,
+        ) {
+            loader.invalidate().await;
+        }
     }
 
     fn apply(&mut self, result: CreateAgentSessionRuntimeResult<S>) {
@@ -395,9 +439,10 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
     async fn finish_session_replacement(
         &self,
         with_session: Option<WithSessionCallback>,
+        route: Option<crate::extensions::lifecycle::NativeLifecycleRoute>,
     ) -> Result<(), AgentSessionRuntimeError> {
         if let Some(rebind_session) = &self.rebind_session {
-            rebind_session(&self.session).await;
+            rebind_session(&self.session, route).await;
         }
         if let Some(with_session) = with_session {
             with_session(self.session.create_replaced_session_context())
@@ -418,36 +463,42 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         options: SwitchSessionOptions,
     ) -> Result<SwitchOutcome, AgentSessionRuntimeError> {
         if self
-            .emit_before_switch(SessionShutdownReason::Resume, Some(session_path.to_owned()))
+            .emit_before_switch(
+                SessionShutdownReason::Resume,
+                Some(session_path.to_owned()),
+                None,
+            )
             .await
         {
             return Ok(SwitchOutcome { cancelled: true });
         }
 
-        let previous_session_file = self.session.session_file();
+        let previous_session_file = self.session.session_file()?;
         let session_manager =
             SessionManager::open(session_path, None, options.cwd_override.as_deref())?;
         assert_session_cwd_exists(&session_manager, self.cwd())?;
         let target_session_file = session_manager.session_file().map(str::to_owned);
-        self.teardown_current(SessionShutdownReason::Resume, target_session_file)
+        self.teardown_current(SessionShutdownReason::Resume, target_session_file, None)
             .await;
         let project_trust_context = options
             .project_trust_context_factory
             .as_ref()
             .and_then(|factory| factory(session_manager.cwd()));
-        let result = (self.create_runtime)(CreateAgentSessionRuntimeOptions {
-            cwd: session_manager.cwd().to_owned(),
-            agent_dir: self.services.agent_dir.clone(),
-            session_manager,
-            session_start_event: Some(SessionStartSeed {
-                reason: crate::extensions::reasons::SessionStartReason::Resume,
-                previous_session_file,
-            }),
-            project_trust_context,
-        })
-        .await?;
-        self.apply(result);
-        self.finish_session_replacement(options.with_session)
+        self.apply(
+            (self.create_runtime)(CreateAgentSessionRuntimeOptions {
+                lifecycle: self.session.lifecycle.clone(),
+                cwd: session_manager.cwd().to_owned(),
+                agent_dir: self.services.agent_dir.clone(),
+                session_manager,
+                session_start_event: Some(SessionStartSeed {
+                    reason: crate::extensions::reasons::SessionStartReason::Resume,
+                    previous_session_file,
+                }),
+                project_trust_context,
+            })
+            .await?,
+        );
+        self.finish_session_replacement(options.with_session, None)
             .await?;
         Ok(SwitchOutcome { cancelled: false })
     }
@@ -461,15 +512,37 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         &mut self,
         options: NewSessionRequest,
     ) -> Result<SwitchOutcome, AgentSessionRuntimeError> {
+        self.execute_new_session(options, None).await
+    }
+
+    pub(crate) async fn new_session_native(
+        &mut self,
+        request: crate::extensions::lifecycle::NativeNewSessionRequest,
+    ) -> Result<SwitchOutcome, AgentSessionRuntimeError> {
+        let options = NewSessionRequest {
+            parent_session: request.parent_session,
+            setup: None,
+            with_session: None,
+        };
+        self.execute_new_session(options, Some((request.route, request.has_setup)))
+            .await
+    }
+
+    async fn execute_new_session(
+        &mut self,
+        options: NewSessionRequest,
+        native: Option<(crate::extensions::lifecycle::NativeLifecycleRoute, bool)>,
+    ) -> Result<SwitchOutcome, AgentSessionRuntimeError> {
+        let route = native.as_ref().map(|(route, _)| route.clone());
         if self
-            .emit_before_switch(SessionShutdownReason::New, None)
+            .emit_before_switch(SessionShutdownReason::New, None, route.clone())
             .await
         {
             return Ok(SwitchOutcome { cancelled: true });
         }
 
-        let previous_session_file = self.session.session_file();
-        let current_manager = self.session_manager();
+        let previous_session_file = self.session.session_file()?;
+        let current_manager = self.session_manager()?;
         let session_dir = current_manager.session_dir().to_owned();
         let mut session_manager = if current_manager.is_persisted() {
             SessionManager::create(self.cwd(), Some(&session_dir), None)?
@@ -484,32 +557,51 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         }
 
         let target_session_file = session_manager.session_file().map(str::to_owned);
-        self.teardown_current(SessionShutdownReason::New, target_session_file)
-            .await;
-        let result = (self.create_runtime)(CreateAgentSessionRuntimeOptions {
-            cwd: self.cwd().to_owned(),
-            agent_dir: self.services.agent_dir.clone(),
-            session_manager,
-            session_start_event: Some(SessionStartSeed {
-                reason: crate::extensions::reasons::SessionStartReason::New,
-                previous_session_file,
-            }),
-            project_trust_context: None,
-        })
-        .await?;
-        self.apply(result);
+        self.teardown_current(
+            SessionShutdownReason::New,
+            target_session_file,
+            route.clone(),
+        )
+        .await;
+        self.apply(
+            (self.create_runtime)(CreateAgentSessionRuntimeOptions {
+                lifecycle: self.session.lifecycle.clone(),
+                cwd: self.cwd().to_owned(),
+                agent_dir: self.services.agent_dir.clone(),
+                session_manager,
+                session_start_event: Some(SessionStartSeed {
+                    reason: crate::extensions::reasons::SessionStartReason::New,
+                    previous_session_file,
+                }),
+                project_trust_context: None,
+            })
+            .await?,
+        );
+        let mut ran_setup = false;
+        if let Some((route, has_setup)) = native {
+            let applied = route.installed().await?;
+            if has_setup {
+                route
+                    .setup(&applied, Arc::clone(&self.session.session_manager))
+                    .await?;
+                ran_setup = true;
+            }
+        }
         if let Some(setup) = options.setup {
             setup(crate::session_manager::SetupSessionManager::new(
                 Arc::clone(&self.session.session_manager),
             ))
             .await
             .map_err(AgentSessionRuntimeError::Message)?;
-            let context = self.session_manager().build_session_context();
+            ran_setup = true;
+        }
+        if ran_setup {
+            let context = self.session_manager()?.build_session_context();
             self.session.agent.set_messages(&context.messages);
         }
-        self.finish_session_replacement(options.with_session)
-            .await?;
-        Ok(SwitchOutcome { cancelled: false })
+        self.finish_session_replacement(options.with_session, route)
+            .await
+            .map(|()| SwitchOutcome { cancelled: false })
     }
 }
 
@@ -537,7 +629,7 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
         }
 
         let selected_entry = self
-            .session_manager()
+            .session_manager()?
             .get_entry(entry_id)
             .cloned()
             .ok_or_else(|| {
@@ -573,10 +665,10 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
             }
         };
 
-        let previous_session_file = self.session.session_file();
-        let current_manager = self.session_manager();
+        let previous_session_file = self.session.session_file()?;
+        let current_manager = self.session_manager()?;
         if current_manager.is_persisted() {
-            let Some(current_session_file) = self.session.session_file() else {
+            let Some(current_session_file) = self.session.session_file()? else {
                 return Err(AgentSessionRuntimeError::Message(
                     "Persisted session is missing a session file".to_owned(),
                 ));
@@ -611,21 +703,23 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
             };
             let target_session_file = session_manager.session_file().map(str::to_owned);
             let cwd = session_manager.cwd().to_owned();
-            self.teardown_current(SessionShutdownReason::Fork, target_session_file)
+            self.teardown_current(SessionShutdownReason::Fork, target_session_file, None)
                 .await;
-            let result = (self.create_runtime)(CreateAgentSessionRuntimeOptions {
-                cwd,
-                agent_dir: self.services.agent_dir.clone(),
-                session_manager,
-                session_start_event: Some(SessionStartSeed {
-                    reason: crate::extensions::reasons::SessionStartReason::Fork,
-                    previous_session_file,
-                }),
-                project_trust_context: None,
-            })
-            .await?;
-            self.apply(result);
-            self.finish_session_replacement(options.with_session)
+            self.apply(
+                (self.create_runtime)(CreateAgentSessionRuntimeOptions {
+                    lifecycle: self.session.lifecycle.clone(),
+                    cwd,
+                    agent_dir: self.services.agent_dir.clone(),
+                    session_manager,
+                    session_start_event: Some(SessionStartSeed {
+                        reason: crate::extensions::reasons::SessionStartReason::Fork,
+                        previous_session_file,
+                    }),
+                    project_trust_context: None,
+                })
+                .await?,
+            );
+            self.finish_session_replacement(options.with_session, None)
                 .await?;
             return Ok(ForkOutcome {
                 cancelled: false,
@@ -635,7 +729,7 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
 
         let mut session_manager = current_manager;
         let target_session_file = session_manager.session_file().map(str::to_owned);
-        self.teardown_current(SessionShutdownReason::Fork, target_session_file)
+        self.teardown_current(SessionShutdownReason::Fork, target_session_file, None)
             .await;
         match &target_leaf_id {
             None => {
@@ -648,19 +742,21 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
                 session_manager.create_branched_session(target_leaf_id)?;
             }
         }
-        let result = (self.create_runtime)(CreateAgentSessionRuntimeOptions {
-            cwd: self.cwd().to_owned(),
-            agent_dir: self.services.agent_dir.clone(),
-            session_manager,
-            session_start_event: Some(SessionStartSeed {
-                reason: crate::extensions::reasons::SessionStartReason::Fork,
-                previous_session_file,
-            }),
-            project_trust_context: None,
-        })
-        .await?;
-        self.apply(result);
-        self.finish_session_replacement(options.with_session)
+        self.apply(
+            (self.create_runtime)(CreateAgentSessionRuntimeOptions {
+                lifecycle: self.session.lifecycle.clone(),
+                cwd: self.cwd().to_owned(),
+                agent_dir: self.services.agent_dir.clone(),
+                session_manager,
+                session_start_event: Some(SessionStartSeed {
+                    reason: crate::extensions::reasons::SessionStartReason::Fork,
+                    previous_session_file,
+                }),
+                project_trust_context: None,
+            })
+            .await?,
+        );
+        self.finish_session_replacement(options.with_session, None)
             .await?;
         Ok(ForkOutcome {
             cancelled: false,
@@ -689,7 +785,7 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
             ));
         }
 
-        let session_dir = self.session_manager().session_dir().to_owned();
+        let session_dir = self.session_manager()?.session_dir().to_owned();
         if !std::path::Path::new(&session_dir).exists() {
             std::fs::create_dir_all(&session_dir)
                 .map_err(|error| AgentSessionRuntimeError::Message(error.to_string()))?;
@@ -711,13 +807,14 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
             .emit_before_switch(
                 SessionShutdownReason::Resume,
                 Some(destination_path.clone()),
+                None,
             )
             .await
         {
             return Ok(SwitchOutcome { cancelled: true });
         }
 
-        let previous_session_file = self.session.session_file();
+        let previous_session_file = self.session.session_file()?;
         if !source_already_stored {
             copy_exclusive(&resolved_path, &destination_path)?;
         }
@@ -726,21 +823,23 @@ impl<S: crate::settings_manager::SettingsStorageKind> AgentSessionRuntime<S> {
             SessionManager::open(&destination_path, Some(&session_dir), cwd_override)?;
         assert_session_cwd_exists(&session_manager, self.cwd())?;
         let target_session_file = session_manager.session_file().map(str::to_owned);
-        self.teardown_current(SessionShutdownReason::Resume, target_session_file)
+        self.teardown_current(SessionShutdownReason::Resume, target_session_file, None)
             .await;
-        let result = (self.create_runtime)(CreateAgentSessionRuntimeOptions {
-            cwd: session_manager.cwd().to_owned(),
-            agent_dir: self.services.agent_dir.clone(),
-            session_manager,
-            session_start_event: Some(SessionStartSeed {
-                reason: crate::extensions::reasons::SessionStartReason::Resume,
-                previous_session_file,
-            }),
-            project_trust_context: None,
-        })
-        .await?;
-        self.apply(result);
-        self.finish_session_replacement(None).await?;
+        self.apply(
+            (self.create_runtime)(CreateAgentSessionRuntimeOptions {
+                lifecycle: self.session.lifecycle.clone(),
+                cwd: session_manager.cwd().to_owned(),
+                agent_dir: self.services.agent_dir.clone(),
+                session_manager,
+                session_start_event: Some(SessionStartSeed {
+                    reason: crate::extensions::reasons::SessionStartReason::Resume,
+                    previous_session_file,
+                }),
+                project_trust_context: None,
+            })
+            .await?,
+        );
+        self.finish_session_replacement(None, None).await?;
         Ok(SwitchOutcome { cancelled: false })
     }
 
@@ -799,6 +898,10 @@ pub async fn create_agent_session_runtime<S: crate::settings_manager::SettingsSt
     create_runtime: CreateAgentSessionRuntimeFactory<S>,
     options: CreateAgentSessionRuntimeOptions,
 ) -> Result<AgentSessionRuntime<S>, AgentSessionRuntimeError> {
+    options
+        .lifecycle
+        .ensure_started()
+        .map_err(AgentSessionRuntimeError::Message)?;
     assert_session_cwd_exists(&options.session_manager, &options.cwd)?;
     let result = create_runtime(options).await?;
     Ok(AgentSessionRuntime {

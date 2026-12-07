@@ -64,6 +64,7 @@ async fn shows_anthropic_thinking_drops_when_cache_miss_notices_are_enabled() {
     assert!(harness.chat_text().contains(
         "Anthropic dropped thinking block: prefix_binding_mismatch at messages.2.content.0"
     ));
+    drop(harness);
 }
 
 #[tokio::test]

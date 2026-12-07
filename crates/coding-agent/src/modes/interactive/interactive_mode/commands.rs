@@ -67,7 +67,14 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Build the combined autocomplete provider, upstream's
     /// `createBaseAutocompleteProvider`.
-    pub fn create_base_autocomplete_provider(&self) -> Arc<dyn AutocompleteProvider> {
+    /// # Errors
+    /// Returns a manager availability error if the session cwd cannot be read during native setup.
+    pub fn create_base_autocomplete_provider(
+        &self,
+    ) -> Result<Arc<dyn AutocompleteProvider>, crate::session_manager::ManagerAccessError> {
+        let cwd = self
+            .session()
+            .manager_read(|manager| manager.cwd().to_owned())?;
         let models: Vec<Model> = {
             let scoped = self.session().scoped_models();
             if scoped.is_empty() {
@@ -181,10 +188,10 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_enable_skill_commands()
         {
-            for skill in self
+            let skills = self
                 .session()
-                .with_resource_loader(|loader| loader.get_skills().skills)
-            {
+                .with_resource_loader(|loader| loader.get_skills().skills);
+            for skill in skills {
                 let name = format!("skill:{}", skill.name);
                 skill_commands.insert(name.clone(), skill.file_path);
                 commands.push(CommandEntry::Slash(SlashCommand {
@@ -196,20 +203,23 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             }
         }
         *self.skill_commands.borrow_mut() = skill_commands;
-        let cwd = crate::core::agent_session::lock(&self.session().session_manager)
-            .cwd()
-            .to_owned();
-        Arc::new(CombinedAutocompleteProvider::new(
+        Ok(Arc::new(CombinedAutocompleteProvider::new(
             commands,
             cwd,
             self.fd_path.borrow().clone(),
-        ))
+        )))
     }
 
     /// Build and install the autocomplete provider, upstream's
     /// `setupAutocompleteProvider`.
     pub fn setup_autocomplete_provider(&self) {
-        let mut provider = self.create_base_autocomplete_provider();
+        let mut provider = match self.create_base_autocomplete_provider() {
+            Ok(provider) => provider,
+            Err(error) => {
+                self.show_manager_access_failure("autocomplete", error);
+                return;
+            }
+        };
         let wrappers: Vec<super::AutocompleteProviderFactory> =
             self.autocomplete_provider_wrappers.borrow().clone();
         let mut trigger_characters: Vec<String> = Vec::new();
@@ -255,26 +265,27 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Cycle the thinking level, upstream's `cycleThinkingLevel`.
     pub fn cycle_thinking_level(&self) {
-        match self
+        let result = self
             .session()
-            .cycle_thinking_level(ModelMutationOptions::default())
-        {
-            Some(level) => {
+            .cycle_thinking_level(ModelMutationOptions::default());
+        match result {
+            Ok(Some(level)) => {
                 self.footer.invalidate();
                 self.update_editor_border_color();
                 self.show_status(&format!("Thinking level: {}", thinking_level_name(level)));
             }
-            None => self.show_status("Current model does not support thinking"),
+            Ok(None) => self.show_status("Current model does not support thinking"),
+            Err(error) => self.show_manager_access_failure("cycle_thinking_level", error),
         }
     }
 
     /// Cycle the model, upstream's `cycleModel`.
     pub async fn cycle_model(&self, direction: crate::core::agent_session::CycleDirection) {
-        match self
+        let result = self
             .session()
-            .cycle_model(direction, ModelMutationOptions::default())
-        {
-            Some(result) => {
+            .cycle_model(direction, ModelMutationOptions::default());
+        match result {
+            Ok(Some(result)) => {
                 self.footer.invalidate();
                 self.update_editor_border_color();
                 let thinking =
@@ -297,7 +308,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 self.maybe_warn_about_anthropic_subscription_auth(Some(&result.model))
                     .await;
             }
-            None => {
+            Ok(None) => {
                 let message = if self.session().scoped_models().is_empty() {
                     "Only one model available"
                 } else {
@@ -305,6 +316,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 };
                 self.show_status(message);
             }
+            Err(error) => self.show_manager_access_failure("cycle_model", error),
         }
     }
 
@@ -520,8 +532,13 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Apply a thinking level.
     pub fn select_thinking_level(&self, level: ThinkingLevel, persist: bool) {
-        self.session()
+        let result = self
+            .session()
             .set_thinking_level(level, ModelMutationOptions { persist });
+        if let Err(error) = result {
+            self.show_manager_access_failure("set_thinking_level", error);
+            return;
+        }
         self.footer.invalidate();
         self.update_editor_border_color();
         self.show_status(&format!(
@@ -717,8 +734,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
         if model.provider.0 != "anthropic" {
             return;
         }
-        let session = self.session();
-        let runtime = session.model_runtime();
+        let runtime = self.session().model_runtime().clone();
         let oauth = runtime
             .check_auth("anthropic", None)
             .await
@@ -875,14 +891,20 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 impl<S: SettingsStorageKind> InteractiveMode<S> {
     /// Show the session-tree selector, upstream's `showTreeSelector`.
     pub async fn show_tree_selector(&self, initial_selected: Option<&str>) {
-        let tree = crate::core::agent_session::lock(&self.session().session_manager).get_tree();
+        let snapshot = self
+            .session()
+            .manager_read(|manager| (manager.get_tree(), manager.get_leaf_id().map(str::to_owned)));
+        let (tree, leaf) = match snapshot {
+            Ok(value) => value,
+            Err(error) => {
+                self.show_manager_access_failure("tree_selector", error);
+                return;
+            }
+        };
         if tree.is_empty() {
             self.show_status("No entries in session");
             return;
         }
-        let leaf = crate::core::agent_session::lock(&self.session().session_manager)
-            .get_leaf_id()
-            .map(str::to_owned);
         let filter_mode = match self
             .settings()
             .lock()
@@ -930,7 +952,14 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Show the user-message fork picker.
     pub fn show_user_message_selector(&self) {
-        let messages = self.session().user_messages_for_forking();
+        let result = self.session().user_messages_for_forking();
+        let messages = match result {
+            Ok(messages) => messages,
+            Err(error) => {
+                self.show_manager_access_failure("fork_selector", error);
+                return;
+            }
+        };
         if messages.is_empty() {
             self.show_status("No messages to fork from");
             return;
@@ -968,15 +997,20 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 impl<S: SettingsStorageKind> InteractiveMode<S> {
     /// Show the session picker, upstream's `showSessionSelector`.
     pub async fn show_session_selector(&self) {
-        let (cwd, session_dir, session_file, uses_default) = {
-            let session = self.session();
-            let manager = crate::core::agent_session::lock(&session.session_manager);
+        let snapshot = self.session().manager_read(|manager| {
             (
                 manager.cwd().to_owned(),
                 manager.session_dir().to_owned(),
                 manager.session_file().map(str::to_owned),
                 manager.uses_default_session_dir(),
             )
+        });
+        let (cwd, session_dir, session_file, uses_default) = match snapshot {
+            Ok(value) => value,
+            Err(error) => {
+                self.show_manager_access_failure("session_selector", error);
+                return;
+            }
         };
         let current = crate::session_manager::SessionManager::list(&cwd, Some(&session_dir), None)
             .await
@@ -1031,9 +1065,16 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Show the project-trust selector.
     pub fn show_trust_selector(&self) {
-        let cwd = crate::core::agent_session::lock(&self.session().session_manager)
-            .cwd()
-            .to_owned();
+        let result = self
+            .session()
+            .manager_read(|manager| manager.cwd().to_owned());
+        let cwd = match result {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                self.show_manager_access_failure("trust_selector", error);
+                return;
+            }
+        };
         let agent_dir = self
             .runtime_host
             .borrow()
@@ -1117,9 +1158,14 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     /// callback: ask about summarization, abort a live response, recheck the
     /// operation guards, then replace the transcript.
     pub async fn navigate_tree(&self, entry_id: &str) {
-        let leaf = crate::core::agent_session::lock(&self.session().session_manager)
-            .get_leaf_id()
-            .map(str::to_owned);
+        let result = self.session().leaf_id();
+        let leaf = match result {
+            Ok(leaf) => leaf,
+            Err(error) => {
+                self.show_manager_access_failure("navigate_tree", error);
+                return;
+            }
+        };
         if leaf.as_deref() == Some(entry_id) {
             self.dispose_active_selector();
             self.show_status("Already at this point");
@@ -1288,9 +1334,14 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Clone the session at its current leaf.
     pub async fn handle_clone_command(&self) {
-        let leaf = crate::core::agent_session::lock(&self.session().session_manager)
-            .get_leaf_id()
-            .map(str::to_owned);
+        let result = self.session().leaf_id();
+        let leaf = match result {
+            Ok(leaf) => leaf,
+            Err(error) => {
+                self.show_manager_access_failure("clone", error);
+                return;
+            }
+        };
         let Some(leaf) = leaf else {
             self.show_status("Nothing to clone yet");
             return;
@@ -1401,12 +1452,16 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     }
 
     /// Save an implicit project-trust decision after reload.
-    pub fn maybe_save_implicit_project_trust_after_reload(&self) -> bool {
-        let cwd = crate::core::agent_session::lock(&self.session().session_manager)
-            .cwd()
-            .to_owned();
+    /// # Errors
+    /// Returns a manager availability error if native setup prevents reading the project cwd.
+    pub fn maybe_save_implicit_project_trust_after_reload(
+        &self,
+    ) -> Result<bool, crate::session_manager::ManagerAccessError> {
+        let cwd = self
+            .session()
+            .manager_read(|manager| manager.cwd().to_owned())?;
         if self.auto_trust_on_reload_cwd.borrow().as_deref() != Some(cwd.as_str()) {
-            return false;
+            return Ok(false);
         }
         let trusted = self
             .settings()
@@ -1414,7 +1469,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_project_trusted();
         if !trusted || !crate::trust_manager::has_trust_requiring_project_resources(&cwd) {
-            return false;
+            return Ok(false);
         }
         let agent_dir = self
             .runtime_host
@@ -1425,18 +1480,18 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
         let store = crate::trust_manager::ProjectTrustStore::new(&agent_dir);
         if store.get(&cwd).ok().flatten().is_some() {
             *self.auto_trust_on_reload_cwd.borrow_mut() = None;
-            return false;
+            return Ok(false);
         }
         match store.set(&cwd, Some(true)) {
             Ok(()) => {
                 *self.auto_trust_on_reload_cwd.borrow_mut() = None;
-                true
+                Ok(true)
             }
             Err(error) => {
                 self.show_warning(&format!(
                     "Could not save project trust after reload: {error}"
                 ));
-                false
+                Ok(false)
             }
         }
     }
@@ -1777,15 +1832,27 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             on_model_thinking_level_change: Rc::new({
                 let bridge = bridge.clone();
                 let session = self.session();
+                let commands = commands.clone();
                 move |provider, model_id, level| {
-                    bridge.with(|settings| {
-                        settings.set_model_thinking_level(provider, model_id, level);
-                    });
+                    if let Err(error) = session.manager_read(|_| {
+                        bridge.with(|settings| {
+                            settings.set_model_thinking_level(provider, model_id, level);
+                        });
+                    }) {
+                        let message = session.manager_error("model_thinking_settings", error);
+                        let _ = commands.send(FrameCommand::ShowError(message));
+                        return;
+                    }
                     if session
                         .model()
                         .is_some_and(|model| model.provider.0 == provider && model.id == model_id)
                     {
-                        session.set_thinking_level(level, ModelMutationOptions::default());
+                        if let Err(error) =
+                            session.set_thinking_level(level, ModelMutationOptions::default())
+                        {
+                            let message = session.manager_error("set_thinking_level", error);
+                            let _ = commands.send(FrameCommand::ShowError(message));
+                        }
                     }
                 }
             }),
@@ -2025,17 +2092,33 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
     pub(crate) fn handle_name_command(&self, text: &str) {
         let name = text.trim_start_matches("/name").trim();
         if name.is_empty() {
-            let current = crate::core::agent_session::lock(&self.session().session_manager)
-                .get_session_name();
+            let result = self.session().session_name();
+            let current = match result {
+                Ok(name) => name,
+                Err(error) => {
+                    self.show_manager_access_failure("session_name", error);
+                    return;
+                }
+            };
             match current {
                 Some(current) => self.show_status(&format!("Session name: {current}")),
                 None => self.show_warning("Usage: /name <name>"),
             }
             return;
         }
-        self.session().set_session_name(name);
-        let actual =
-            crate::core::agent_session::lock(&self.session().session_manager).get_session_name();
+        let result = self.session().set_session_name(name);
+        if let Err(error) = result {
+            self.show_manager_access_failure("set_session_name", error);
+            return;
+        }
+        let result = self.session().session_name();
+        let actual = match result {
+            Ok(name) => name,
+            Err(error) => {
+                self.show_manager_access_failure("session_name", error);
+                return;
+            }
+        };
         if actual.as_deref() != Some(name) {
             self.show_warning(&format!(
                 "Session name was normalized from {name:?} to {:?}",
@@ -2050,7 +2133,13 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
 
     /// Handle `/session`.
     pub(crate) fn handle_session_command(&self) {
-        let info = self.session_info_markdown();
+        let info = match self.session_info_markdown() {
+            Ok(info) => info,
+            Err(error) => {
+                self.show_manager_access_failure("session_info", error);
+                return;
+            }
+        };
         self.chat_container.add_child(Rc::new(Spacer::new()));
         self.chat_container
             .add_child(Rc::new(Text::with_padding(info, 1, 0)));
@@ -2199,8 +2288,11 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
             self.show_warning("Wait for the current response to finish before reloading.");
             return;
         }
+        if let Err(error) = self.session().reload(None).await {
+            self.show_manager_access_failure("reload", error);
+            return;
+        }
         self.reset_extension_ui();
-        self.session().reload(None).await;
         crate::modes::interactive::theme::theme::set_registered_themes(
             super::load_registered_themes(&self.session()),
         )
@@ -2307,8 +2399,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
         use crate::modes::interactive::components::oauth_selector::{
             AuthSelectorMethod, AuthSelectorProvider,
         };
-        let session = self.session();
-        let runtime = session.model_runtime();
+        let runtime = self.session().model_runtime().clone();
         let mut options = Vec::new();
         for provider in runtime.get_providers() {
             let status = runtime.get_provider_auth_status(provider.id());
@@ -2378,8 +2469,7 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                 .list_credentials(None)
                 .await
                 .unwrap_or_default();
-            let session = self.session();
-            let runtime = session.model_runtime();
+            let runtime = self.session().model_runtime().clone();
             credentials
                 .into_iter()
                 .map(|credential| {

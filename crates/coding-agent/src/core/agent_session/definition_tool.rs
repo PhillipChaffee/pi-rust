@@ -35,7 +35,10 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                             std::io::Error::other("the session was dropped"),
                         ));
                     };
-                    let context = SessionToolContext::from_session(&session);
+                    let context = SessionToolContext::from_session(&session).map_err(|error| {
+                        session.report_manager_access_failure("tool_context", error);
+                        pi_agent_core::types::AgentToolError::from(std::io::Error::other(error))
+                    })?;
                     let active_before = session.active_tool_names();
                     let (signal, done) = super::helpers::bridge_signal(token);
                     let adapter = |result: &AgentToolResult,
@@ -91,14 +94,16 @@ struct SessionToolContext {
 }
 
 impl SessionToolContext {
-    fn from_session<S: SettingsStorage + 'static>(session: &super::AgentSession<S>) -> Self {
-        Self {
+    fn from_session<S: SettingsStorage + 'static>(
+        session: &super::AgentSession<S>,
+    ) -> Result<Self, crate::session_manager::ManagerAccessError> {
+        session.manager_read(|manager| Self {
             cwd: session.cwd.clone(),
             model: session.model(),
             thinking_level: Some(session.thinking_level()),
-            session_id: Some(session.session_id()),
-            session_file: session.session_file(),
-        }
+            session_id: Some(manager.session_id().to_owned()),
+            session_file: manager.session_file().map(str::to_owned),
+        })
     }
 }
 

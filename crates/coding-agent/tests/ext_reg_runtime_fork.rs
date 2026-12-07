@@ -52,6 +52,7 @@ async fn in_memory_fork_during_active_tool_turn_drops_the_aborted_turn() {
     let mut runtime = create_agent_session_runtime(
         factory,
         CreateAgentSessionRuntimeOptions {
+            lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
             cwd: cwd.clone(),
             agent_dir,
             session_manager: manager(&cwd),
@@ -104,7 +105,12 @@ async fn in_memory_fork_during_active_tool_turn_drops_the_aborted_turn() {
         .prompt("first prompt".to_owned(), None)
         .await
         .expect("first prompt");
-    let entry_id = runtime.session().user_messages_for_forking()[0].0.clone();
+    let entry_id = runtime
+        .session()
+        .user_messages_for_forking()
+        .expect("manager")[0]
+        .0
+        .clone();
 
     let outgoing_session = Arc::clone(runtime.session());
     let outgoing = tokio::spawn(async move {
@@ -127,7 +133,13 @@ async fn in_memory_fork_during_active_tool_turn_drops_the_aborted_turn() {
     assert!(!fork.cancelled);
     assert_eq!(fork.selected_text.as_deref(), Some("first prompt"));
     assert!(runtime.session().agent().state().messages.is_empty());
-    assert!(runtime.session().user_messages_for_forking().is_empty());
+    assert!(
+        runtime
+            .session()
+            .user_messages_for_forking()
+            .expect("manager")
+            .is_empty()
+    );
 
     let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&captured);
@@ -159,4 +171,5 @@ async fn in_memory_fork_during_active_tool_turn_drops_the_aborted_turn() {
         .expect("next prompt");
 
     assert_eq!(captured.lock().expect("lock").clone(), ["user".to_owned()]);
+    drop(runtime);
 }

@@ -118,7 +118,8 @@ async fn navigates_to_a_user_message_and_puts_text_in_the_editor() {
         .expect("navigate");
     assert!(!outcome.cancelled);
     assert_eq!(outcome.editor_text.as_deref(), Some("First message"));
-    assert!(session.leaf_id().is_none());
+    assert!(session.leaf_id().expect("manager").is_none());
+    drop(session);
 }
 
 #[tokio::test]
@@ -154,7 +155,7 @@ async fn navigates_to_a_non_user_message_without_editor_text() {
     assert!(!outcome.cancelled);
     assert!(outcome.editor_text.is_none());
     assert_eq!(
-        session.leaf_id().as_deref(),
+        session.leaf_id().expect("manager").as_deref(),
         Some(entry_id(&assistant).as_str())
     );
 }
@@ -196,7 +197,10 @@ async fn creates_a_branch_summary_when_navigating_with_summarize() {
     let summary = outcome.summary_entry.expect("summary");
     assert!(!summary.summary.is_empty());
     assert!(summary.base.parent_id.is_none());
-    assert_eq!(session.leaf_id().as_deref(), summary.base.id.as_deref());
+    assert_eq!(
+        session.leaf_id().expect("manager").as_deref(),
+        summary.base.id.as_deref()
+    );
 }
 
 #[tokio::test]
@@ -253,6 +257,7 @@ async fn attaches_the_summary_to_the_correct_parent_for_a_nested_user_message() 
     assert!(children.iter().any(
         |entry| entry.get("type").and_then(serde_json::Value::as_str) == Some("branch_summary")
     ));
+    drop(session);
 }
 
 #[tokio::test]
@@ -295,7 +300,10 @@ async fn attaches_the_summary_to_the_selected_node_for_an_assistant_message() {
     assert!(outcome.editor_text.is_none());
     let summary = outcome.summary_entry.expect("summary");
     assert_eq!(summary.base.parent_id.as_deref(), Some(a1_id.as_str()));
-    assert_eq!(session.leaf_id().as_deref(), summary.base.id.as_deref());
+    assert_eq!(
+        session.leaf_id().expect("manager").as_deref(),
+        summary.base.id.as_deref()
+    );
 }
 
 #[tokio::test]
@@ -319,7 +327,7 @@ async fn handles_an_abort_during_summarization() {
     session.agent().wait_for_idle().await;
 
     let before = exported_entries(&session, root, "before");
-    let leaf_before = session.leaf_id();
+    let leaf_before = session.leaf_id().expect("manager");
     let root_id = root_message_id(&before);
     let navigation = {
         let session = Arc::clone(&session);
@@ -345,7 +353,7 @@ async fn handles_an_abort_during_summarization() {
 
     let after = exported_entries(&session, root, "after");
     assert_eq!(after.len(), before.len());
-    assert_eq!(session.leaf_id(), leaf_before);
+    assert_eq!(session.leaf_id().expect("manager"), leaf_before);
 }
 
 #[tokio::test]
@@ -383,6 +391,7 @@ async fn does_not_create_a_summary_when_navigating_without_summarize() {
     let after = exported_entries(&session, root, "after");
     assert_eq!(after.len(), before.len());
     assert!(summary_entries(&after).is_empty());
+    drop(session);
 }
 
 #[tokio::test]
@@ -400,7 +409,7 @@ async fn handles_navigation_to_the_same_position_as_a_no_op() {
         .expect("prompt");
     session.agent().wait_for_idle().await;
 
-    let leaf_before = session.leaf_id().expect("leaf");
+    let leaf_before = session.leaf_id().expect("manager").expect("leaf");
     let before = exported_entries(&session, root, "before");
     let outcome = session
         .navigate_tree(
@@ -413,9 +422,13 @@ async fn handles_navigation_to_the_same_position_as_a_no_op() {
         .await
         .expect("navigate");
     assert!(!outcome.cancelled);
-    assert_eq!(session.leaf_id().as_deref(), Some(leaf_before.as_str()));
+    assert_eq!(
+        session.leaf_id().expect("manager").as_deref(),
+        Some(leaf_before.as_str())
+    );
     let after = exported_entries(&session, root, "after");
     assert_eq!(after.len(), before.len());
+    drop(session);
 }
 
 #[tokio::test]
@@ -451,6 +464,7 @@ async fn supports_custom_summarization_instructions() {
         .expect("navigate");
     let summary = outcome.summary_entry.expect("summary");
     assert!(summary.summary.contains("MONKEY MONKEY MONKEY"));
+    drop(session);
 }
 
 #[tokio::test]
@@ -514,4 +528,5 @@ async fn navigates_between_branches_correctly() {
     assert_eq!(outcome.editor_text.as_deref(), Some("Main branch continue"));
     let summary = outcome.summary_entry.expect("summary");
     assert!(!summary.summary.is_empty());
+    drop(session);
 }

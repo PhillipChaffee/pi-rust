@@ -18,6 +18,11 @@ use pi_coding_agent::provider_composer::ProviderConfigInput;
 use pi_coding_agent::provider_composer::ProviderModelInput;
 use tempfile::TempDir;
 
+/// Shared child-process peer packaging, reaping, and native runtime helpers.
+#[cfg(unix)]
+#[path = "native_peer.rs"]
+pub mod native_peer;
+
 /// The fixture's model id.
 pub const FAUX_MODEL_ID: &str = "faux-1";
 

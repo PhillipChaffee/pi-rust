@@ -63,6 +63,7 @@ async fn applies_extension_flag_values_and_reports_bad_ones() {
     loader_options.extension_factories = vec![flag_factory()];
     let services = create_agent_session_services::<InMemorySettingsStorage>(
         CreateAgentSessionServicesOptions {
+            lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
             cwd,
             agent_dir: Some(agent_dir),
             settings_manager: None,
@@ -102,6 +103,7 @@ async fn applies_extension_flag_values_and_reports_bad_ones() {
             .message
             .starts_with("Unknown option")
     );
+    drop(services);
 }
 
 fn provider_factory() -> InlineExtension {
@@ -144,6 +146,7 @@ async fn flushes_queued_provider_registrations_into_the_runtime() {
     loader_options.extension_factories = vec![provider_factory()];
     let services = create_agent_session_services::<InMemorySettingsStorage>(
         CreateAgentSessionServicesOptions {
+            lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
             cwd,
             agent_dir: Some(agent_dir),
             settings_manager: None,
@@ -165,4 +168,5 @@ async fn flushes_queued_provider_registrations_into_the_runtime() {
             .is_some()
     );
     assert!(services.diagnostics.is_empty());
+    drop(services);
 }

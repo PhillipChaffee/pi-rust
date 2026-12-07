@@ -32,6 +32,21 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
     /// When the prompt is queued while streaming without a streaming
     /// behavior, or when no model is selected.
     pub async fn prompt(&self, text: String, options: Option<PromptOptions>) -> Result<(), String> {
+        self.prompt_checked(text, options)
+            .await
+            .map_err(|error| match error {
+                super::SessionOperationError::ManagerAccess(error) => {
+                    self.manager_error("prompt", error)
+                }
+                super::SessionOperationError::Operation(error) => error,
+            })
+    }
+
+    pub(super) async fn prompt_checked(
+        &self,
+        text: String,
+        options: Option<PromptOptions>,
+    ) -> Result<(), super::SessionOperationError> {
         let options = options.unwrap_or_default();
         let expand = options.expand_prompt_templates.unwrap_or(true);
         let preflight = options.preflight_result.clone();
@@ -50,7 +65,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         options: PromptOptions,
         expand: bool,
         preflight: Option<&(dyn Fn(bool) + Send + Sync)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::SessionOperationError> {
         if expand && text.starts_with('/') && self.try_execute_extension_command(&text).await {
             notify_preflight(preflight, true);
             return Ok(());
@@ -58,11 +73,11 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         if self.is_compacting() {
             return Err(
                 "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."
-                    .to_owned(),
+                    .to_owned().into(),
             );
         }
         let source = options.source.unwrap_or_default();
-        let Some((text, images)) = self
+        let input = self
             .run_input_handlers(
                 text,
                 options.images,
@@ -73,8 +88,9 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                     None
                 },
             )
-            .await
-        else {
+            .await;
+        self.manager_read(|_| ())?;
+        let Some((text, images)) = input else {
             notify_preflight(preflight, true);
             return Ok(());
         };
@@ -89,22 +105,22 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
 
         if self.is_streaming() {
             let Some(behavior) = options.streaming_behavior else {
-                return Err("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".to_owned());
+                return Err("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".to_owned().into());
             };
             if behavior == StreamingBehavior::FollowUp {
-                self.queue_follow_up(expanded, images);
+                self.queue_follow_up(expanded, images)?;
             } else {
-                self.queue_steer(expanded, images);
+                self.queue_steer(expanded, images)?;
             }
             notify_preflight(preflight, true);
             return Ok(());
         }
 
         if self.model().is_none() {
-            return Err(crate::auth_guidance::format_no_model_selected_message());
+            return Err(crate::auth_guidance::format_no_model_selected_message().into());
         }
-        self.flush_pending_bash_messages();
-        self.flush_pending_custom_messages();
+        self.flush_pending_bash_messages()?;
+        self.flush_pending_custom_messages()?;
 
         let mut content = vec![UserBlock::Text(TextContent {
             text: expanded.clone(),
@@ -117,7 +133,7 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             content: UserContent::Blocks(content),
             timestamp: now_ms(),
         }))];
-        messages.extend(lock(&self.pending_next_turn_messages).drain(..));
+        self.manager_read(|_| messages.extend(lock(&self.pending_next_turn_messages).drain(..)))?;
 
         let base_prompt = lock(&self.base_system_prompt).clone();
         let base_options = lock(&self.base_system_prompt_options).clone();
@@ -138,12 +154,14 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         let override_prompt = before_agent_start
             .as_ref()
             .and_then(|result| result.system_prompt.clone());
-        lock(&self.system_prompt_override).clone_from(&override_prompt);
-        self.agent
-            .set_system_prompt(override_prompt.unwrap_or(base_prompt));
+        self.manager_read(|_| {
+            lock(&self.system_prompt_override).clone_from(&override_prompt);
+            self.agent
+                .set_system_prompt(override_prompt.unwrap_or(base_prompt));
+        })?;
 
         notify_preflight(preflight, true);
-        self.run_agent_prompt(messages).await;
+        self.run_agent_prompt(messages).await?;
         Ok(())
     }
 
@@ -195,34 +213,52 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         Ok(())
     }
 
-    pub(crate) async fn run_agent_prompt(&self, messages: Vec<AgentMessage>) {
-        self.is_agent_run_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) async fn run_agent_prompt(
+        &self,
+        messages: Vec<AgentMessage>,
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        self.manager_read(|_| {
+            self.is_agent_run_active
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        })?;
         let _ = self.agent.prompt(messages).await;
-        while self.handle_post_agent_run().await {
-            let _ = self.agent.continue_run().await;
+        let outcome = async {
+            while self.handle_post_agent_run().await? {
+                self.manager_read(|_| ())?;
+                let _ = self.agent.continue_run().await;
+            }
+            Ok(())
         }
+        .await;
         self.is_agent_run_active
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Err(error) = outcome {
+            self.bump_idle();
+            return Err(error);
+        }
         self.extension_runner()
             .emit(crate::extensions::events::ExtensionEvent::AgentSettled)
             .await;
         self.bump_idle();
-        self.flush_pending_bash_messages();
-        self.flush_pending_custom_messages();
+        self.flush_pending_bash_messages()?;
+        self.flush_pending_custom_messages()?;
         self.emit(AgentSessionEvent::AgentSettled);
+        Ok(())
     }
 
-    async fn handle_post_agent_run(&self) -> bool {
-        let message = lock(&self.last_assistant_message).take();
+    async fn handle_post_agent_run(
+        &self,
+    ) -> Result<bool, crate::session_manager::ManagerAccessError> {
+        let message = self.manager_read(|_| lock(&self.last_assistant_message).take())?;
         let Some(message) = message else {
-            return false;
+            return Ok(false);
         };
-        if self.is_retryable_error(&message) && self.prepare_retry(&message).await {
-            return true;
+        if self.is_retryable_error(&message) && self.prepare_retry(&message).await? {
+            self.manager_read(|_| ())?;
+            return Ok(true);
         }
-        if self.check_compaction(&message, true).await {
-            return true;
+        if self.check_compaction(&message, true).await? {
+            return Ok(true);
         }
         let attempt = self
             .retry_attempt
@@ -233,9 +269,11 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 attempt,
                 final_error: message.error_message.clone(),
             });
-            self.retry_attempt
-                .store(0, std::sync::atomic::Ordering::Relaxed);
+            self.manager_read(|_| {
+                self.retry_attempt
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            })?;
         }
-        self.agent.has_queued_messages()
+        Ok(self.agent.has_queued_messages())
     }
 }

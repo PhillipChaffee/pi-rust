@@ -103,4 +103,6 @@ async fn system_prompt_override_survives_mid_run_tool_changes() {
     assert_eq!(prompts.len(), 2);
     assert!(prompts[0].contains("keep this run override"));
     assert!(prompts[1].contains("keep this run override"));
+    drop(prompts);
+    drop(session);
 }

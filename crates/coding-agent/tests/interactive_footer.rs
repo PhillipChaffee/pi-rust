@@ -47,26 +47,46 @@ impl FooterSession for FakeSession {
         self.thinking_level
     }
 
-    fn context_usage(&self) -> Option<ContextUsage> {
-        self.context_usage.clone()
+    fn context_usage(
+        &self,
+    ) -> Result<Option<ContextUsage>, pi_coding_agent::session_manager::ManagerAccessError> {
+        Ok(self.context_usage.clone())
     }
 
     fn cwd(&self) -> String {
         self.cwd.clone()
     }
 
-    fn session_name(&self) -> Option<String> {
-        self.session_name.clone()
+    fn session_name(
+        &self,
+    ) -> Result<Option<String>, pi_coding_agent::session_manager::ManagerAccessError> {
+        Ok(self.session_name.clone())
     }
 
     fn is_using_subscription(&self, _provider: &str) -> bool {
         self.using_subscription
     }
 
-    fn for_each_entry(&self, visit: &mut dyn FnMut(&FileEntry)) {
+    fn for_each_entry(
+        &self,
+        visit: &mut dyn FnMut(&FileEntry),
+    ) -> Result<(), pi_coding_agent::session_manager::ManagerAccessError> {
         for entry in &self.entries {
             visit(entry);
         }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::panic,
+        reason = "unexpected manager failures must fail this footer fixture"
+    )]
+    fn report_manager_access_failure(
+        &self,
+        operation: &'static str,
+        error: pi_coding_agent::session_manager::ManagerAccessError,
+    ) {
+        panic!("unexpected manager failure in {operation}: {error}");
     }
 }
 

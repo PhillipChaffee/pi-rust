@@ -22,6 +22,8 @@ use crate::session_manager::BranchSummaryEntry;
 /// loader; the port reads the loader's shared manager so both observe the
 /// same writes.
 pub struct AgentSessionConfig<S: crate::settings_manager::SettingsStorage + 'static> {
+    /// Shared cleanup ownership, retained across replacements.
+    pub lifecycle: crate::core::runtime_terminal::RuntimeLifecycle,
     /// The agent the session drives.
     pub agent: pi_agent_core::Agent,
     /// The session manager.
@@ -171,6 +173,8 @@ pub struct SessionStats {
 /// it (#132); the RPC mode's implementation rides it as its concrete type.
 #[derive(Clone, Default)]
 pub struct ExtensionBindings {
+    /// Request-bound event routing for a native replacement.
+    pub lifecycle_route: Option<crate::extensions::lifecycle::NativeLifecycleRoute>,
     /// The run mode.
     pub mode: Option<ExtensionMode>,
     /// The bound `ctx.ui` handle, upstream's `uiContext`.
@@ -193,6 +197,7 @@ impl std::fmt::Debug for ExtensionBindings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExtensionBindings")
             .field("mode", &self.mode)
+            .field("lifecycle_route", &self.lifecycle_route)
             .field("ui_context", &self.ui_context.is_some())
             .field(
                 "command_context_actions",

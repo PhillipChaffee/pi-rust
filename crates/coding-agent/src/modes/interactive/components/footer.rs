@@ -75,17 +75,34 @@ pub trait FooterSession {
     /// The current thinking level, upstream `session.state.thinkingLevel`.
     fn thinking_level(&self) -> ThinkingLevel;
     /// The context usage reading, upstream `session.getContextUsage()`.
-    fn context_usage(&self) -> Option<ContextUsage>;
+    /// # Errors
+    /// Returns a manager availability error while native setup owns or interrupted the manager.
+    fn context_usage(
+        &self,
+    ) -> Result<Option<ContextUsage>, crate::session_manager::ManagerAccessError>;
     /// The working directory, upstream `sessionManager.getCwd()`.
     fn cwd(&self) -> String;
     /// The display name, upstream `sessionManager.getSessionName()`.
-    fn session_name(&self) -> Option<String>;
+    /// # Errors
+    /// Returns a manager availability error while native setup owns or interrupted the manager.
+    fn session_name(&self) -> Result<Option<String>, crate::session_manager::ManagerAccessError>;
     /// Whether the provider bills through a subscription, upstream
     /// `session.modelRuntime.isUsingSubscription(provider)`.
     fn is_using_subscription(&self, provider: &str) -> bool;
     /// Visit every session entry in file order, upstream
     /// `sessionManager.getEntries()`.
-    fn for_each_entry(&self, visit: &mut dyn FnMut(&FileEntry));
+    /// # Errors
+    /// Returns a manager availability error before visiting entries if native setup owns or interrupted the manager.
+    fn for_each_entry(
+        &self,
+        visit: &mut dyn FnMut(&FileEntry),
+    ) -> Result<(), crate::session_manager::ManagerAccessError>;
+    /// Deliver an ownership failure outside manager and listener locks.
+    fn report_manager_access_failure(
+        &self,
+        operation: &'static str,
+        error: crate::session_manager::ManagerAccessError,
+    );
 }
 
 /// The read-only footer data upstream types as
@@ -131,7 +148,9 @@ impl<S: SettingsStorage + 'static> FooterSession for AgentSession<S> {
         AgentSession::thinking_level(self)
     }
 
-    fn context_usage(&self) -> Option<ContextUsage> {
+    fn context_usage(
+        &self,
+    ) -> Result<Option<ContextUsage>, crate::session_manager::ManagerAccessError> {
         AgentSession::context_usage(self)
     }
 
@@ -139,7 +158,7 @@ impl<S: SettingsStorage + 'static> FooterSession for AgentSession<S> {
         AgentSession::cwd(self).to_string()
     }
 
-    fn session_name(&self) -> Option<String> {
+    fn session_name(&self) -> Result<Option<String>, crate::session_manager::ManagerAccessError> {
         AgentSession::session_name(self)
     }
 
@@ -147,11 +166,24 @@ impl<S: SettingsStorage + 'static> FooterSession for AgentSession<S> {
         self.model_runtime().is_using_subscription(provider)
     }
 
-    fn for_each_entry(&self, visit: &mut dyn FnMut(&FileEntry)) {
-        let manager = crate::core::agent_session::lock(&self.session_manager);
-        for entry in manager.entries() {
+    fn for_each_entry(
+        &self,
+        visit: &mut dyn FnMut(&FileEntry),
+    ) -> Result<(), crate::session_manager::ManagerAccessError> {
+        let entries = self
+            .manager_read(|manager| manager.entries().into_iter().cloned().collect::<Vec<_>>())?;
+        for entry in &entries {
             visit(entry);
         }
+        Ok(())
+    }
+
+    fn report_manager_access_failure(
+        &self,
+        operation: &'static str,
+        error: crate::session_manager::ManagerAccessError,
+    ) {
+        AgentSession::report_manager_access_failure(self, operation, error);
     }
 }
 
@@ -306,7 +338,7 @@ impl Component for FooterComponent {
         // messages; the cache hit rate is the latest assistant request's.
         let mut usage_totals = create_usage_totals();
         let mut latest_cache_hit_rate: Option<f64> = None;
-        session.for_each_entry(&mut |entry| match entry {
+        let entries_result = session.for_each_entry(&mut |entry| match entry {
             FileEntry::Entry(SessionEntry::Message(message_entry)) => {
                 let Some(AgentMessage::Standard(message)) = &message_entry.message else {
                     return;
@@ -341,10 +373,20 @@ impl Component for FooterComponent {
             }
             FileEntry::Entry(_) | FileEntry::Session(_) | FileEntry::Other(_) => {}
         });
+        if let Err(error) = entries_result {
+            session.report_manager_access_failure("footer", error);
+            return vec![format!("Session unavailable: {error}")];
+        }
 
         // Context usage comes from the session so compaction is handled;
         // after compaction the percent is unknown until the next response.
-        let context_usage = session.context_usage();
+        let context_usage = match session.context_usage() {
+            Ok(usage) => usage,
+            Err(error) => {
+                session.report_manager_access_failure("footer", error);
+                return vec![format!("Session unavailable: {error}")];
+            }
+        };
         let context_window = context_usage.as_ref().map_or_else(
             || model.as_ref().map_or(0, |model| model.context_window),
             |usage| usage.context_window,
@@ -372,7 +414,14 @@ impl Component for FooterComponent {
         {
             pwd = format!("{pwd} ({branch})");
         }
-        if let Some(name) = session.session_name().filter(|name| !name.is_empty()) {
+        let name = match session.session_name() {
+            Ok(name) => name,
+            Err(error) => {
+                session.report_manager_access_failure("footer", error);
+                return vec![format!("Session unavailable: {error}")];
+            }
+        };
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
             pwd = format!("{pwd} • {name}");
         }
 

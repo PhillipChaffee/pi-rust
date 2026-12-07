@@ -111,12 +111,12 @@ where
         prepare_arguments: None,
         execution_mode: tool.execution_mode,
         execute: Arc::new(move |tool_call_id, params, signal, update, context| {
-            let core = Arc::clone(&execute_core);
             let name = name.clone();
             let tool_call_id = tool_call_id.to_string();
             let params = params.clone();
             let signal = signal.cloned();
-            let snapshot = core.snapshot(context);
+            let snapshot = execute_core.snapshot(context);
+            let core = Arc::clone(&execute_core);
             Box::pin(async move {
                 core.call_tool(
                     &name,

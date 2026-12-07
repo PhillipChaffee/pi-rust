@@ -33,6 +33,7 @@ async fn native_runtime(
     create_agent_session_runtime(
         native_extension_runtime_factory(registry.runtime().clone(), path),
         CreateAgentSessionRuntimeOptions {
+            lifecycle: RuntimeLifecycle::new(),
             cwd: fixture.cwd.clone(),
             agent_dir: fixture.agent_dir.clone(),
             session_manager: SessionManager::in_memory(Some(&fixture.cwd), None, None)
@@ -143,11 +144,16 @@ async fn assert_pids_retired(pids: &[i32]) {
 async fn native_dialogs_round_trip_during_startup_and_replacement_then_rebind() {
     let fixture = Fixture::new();
     let (path, cleanup) = write_peer(std::path::Path::new(&fixture.cwd), true, false, true);
-    let runtime = native_runtime(&fixture, path).await;
-    take_over_stdout();
-    let captured = CapturedStdout::new();
-    let (tx, rx) = mpsc::unbounded_channel();
-    let mode = tokio::spawn(run_rpc_mode(runtime, rx));
+    let captured;
+    let tx;
+    let mode = {
+        let runtime = native_runtime(&fixture, path).await;
+        take_over_stdout();
+        captured = CapturedStdout::new();
+        let (input, rx) = mpsc::unbounded_channel();
+        tx = input;
+        tokio::spawn(run_rpc_mode(runtime, rx))
+    };
     answer_dialog(
         &captured,
         &tx,
@@ -271,11 +277,16 @@ async fn pending_shutdown(
 ) {
     let fixture = Fixture::new();
     let (path, cleanup) = write_peer(std::path::Path::new(&fixture.cwd), startup, true, true);
-    let runtime = native_runtime(&fixture, path).await;
-    take_over_stdout();
-    let captured = CapturedStdout::new();
-    let (tx, rx) = mpsc::unbounded_channel();
-    let mode = tokio::spawn(run_rpc_mode(runtime, rx));
+    let captured;
+    let tx;
+    let mode = {
+        let runtime = native_runtime(&fixture, path).await;
+        take_over_stdout();
+        captured = CapturedStdout::new();
+        let (input, rx) = mpsc::unbounded_channel();
+        tx = input;
+        tokio::spawn(run_rpc_mode(runtime, rx))
+    };
     let title = if startup {
         "Native startup"
     } else {
@@ -426,7 +437,10 @@ async fn native_unbound_ui_reports_absent_and_unsupported() {
             |record| record["method"] == "confirm" && record["answer"]["code"] == "unsupported"
         )
     );
-    let handle = SessionCommandHandle::spawn(runtime, Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let handle =
+        SessionCommandHandle::spawn(runtime, Arc::new(|_, _, _| Box::pin(async { Ok(()) })))
+            .expect("command owner");
     handle.dispose().await;
     assert_retired(&cleanup, 1).await;
+    drop(handle);
 }

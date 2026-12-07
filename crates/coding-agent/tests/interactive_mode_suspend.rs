@@ -35,6 +35,7 @@ async fn shows_a_status_message_and_skips_suspend() {
     assert_eq!(harness.terminal.start_count(), starts);
     assert_eq!(harness.terminal.stop_count(), stops);
     assert!(harness.terminal.progress().is_empty());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -48,6 +49,7 @@ async fn keeps_the_process_and_tui_untouched_instead_of_sending_sigstop() {
     // no temporary SIGINT handler to remove.
     assert!(!harness.frame.tui().is_stopped());
     assert!(harness.chat_text().contains("Suspend to background"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -59,4 +61,5 @@ async fn reports_the_build_restriction_rather_than_the_windows_branch() {
     let text = harness.chat_text();
     assert!(text.contains("not supported in this build"), "{text}");
     assert!(!text.contains("not supported on Windows"), "{text}");
+    drop(harness);
 }

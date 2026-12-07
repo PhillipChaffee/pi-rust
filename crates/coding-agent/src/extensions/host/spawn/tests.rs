@@ -111,6 +111,7 @@ async fn a_local_child_handshakes_registers_and_reuses_one_process() {
 
     loader.invalidate().await;
     assert!(child.marker.exists(), "the child exited after stdin closed");
+    drop(loader);
 }
 
 #[tokio::test]
@@ -139,6 +140,7 @@ async fn retain_shuts_down_the_paths_that_left_the_set() {
 
     loader.invalidate().await;
     assert!(kept.marker.exists());
+    drop(loader);
 }
 
 #[tokio::test]
@@ -160,6 +162,7 @@ async fn a_cwd_change_respawns_every_child() {
         .await;
     assert!(second.errors.is_empty(), "{:?}", second.errors);
     assert_eq!(starts(&child.counter), 2, "a cwd change retires the cache");
+    drop(loader);
 }
 
 #[tokio::test]
@@ -185,6 +188,7 @@ async fn a_handshake_version_drift_fails_closed() {
         "{}",
         outcome.errors[0].error
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -207,6 +211,7 @@ async fn a_silent_child_hits_the_handshake_deadline() {
         "{}",
         outcome.errors[0].error
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -239,6 +244,7 @@ async fn a_child_that_ignores_stdin_end_is_killed_after_the_grace() {
         started.elapsed() < Duration::from_secs(1),
         "the grace expires and the child is killed"
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -259,6 +265,7 @@ async fn a_missing_binary_reports_a_load_error() {
         "{}",
         outcome.errors[0].error
     );
+    drop(loader);
 }
 
 #[tokio::test]
@@ -393,12 +400,14 @@ async fn provider_registrations_queue_into_the_shared_runtime() {
     let pending = outcome.runtime.take_pending_provider_registrations();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].name, "demo-provider");
+    drop(loader);
 }
 
 #[test]
 fn the_spawn_surfaces_render() {
     let loader = ExtensionLoader::new();
     assert!(format!("{loader:?}").contains("ExtensionLoader"));
+    drop(loader);
     let error = SpawnError::new("boom");
     assert_eq!(error.to_string(), "boom");
     let options = SpawnOptions::new(
@@ -415,6 +424,7 @@ fn the_spawn_surfaces_render() {
         },
     );
     assert!(format!("{options:?}").contains("/cwd"));
+    drop(options);
 }
 
 #[test]
@@ -422,7 +432,7 @@ fn the_relay_reports_to_the_latest_bound_listener() {
     let loader = ExtensionLoader::new();
     let seen = Arc::new(Mutex::new(0));
     let counter = Arc::clone(&seen);
-    *lock(&loader.listener) = Some(Arc::new(move |_error: &ExtensionError| {
+    lock(&loader.listener).listener = Some(Arc::new(move |_error: &ExtensionError| {
         *counter.lock().expect("counter") += 1;
     }));
     let relay = loader.relay();
@@ -435,7 +445,162 @@ fn the_relay_reports_to_the_latest_bound_listener() {
     relay(&error);
     assert_eq!(*seen.lock().expect("seen"), 1);
 
-    *lock(&loader.listener) = None;
+    lock(&loader.listener).listener = None;
     relay(&error);
     assert_eq!(*seen.lock().expect("seen"), 1);
+    drop(loader);
+}
+
+#[cfg(unix)]
+fn assert_pid_reaped(pid: i32) {
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::sys::wait::{WaitPidFlag, waitpid};
+    use nix::unistd::Pid;
+
+    let raw = Pid::from_raw(pid);
+    assert_eq!(kill(raw, None), Err(Errno::ESRCH));
+    assert_eq!(waitpid(raw, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v1_lifecycle_supervision_counts_observed_reaping_and_rejects_post_stop_spawn() {
+    use crate::core::runtime_terminal::{RuntimeLifecycle, RuntimeStopReason};
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+    let cwd = root.to_string_lossy().into_owned();
+    let good_hello = root.join("good-hello.bin");
+    let bad_hello = root.join("bad-hello.bin");
+    let ready_path = root.join("ready.bin");
+    std::fs::write(&good_hello, hello(EXTENSION_PROTOCOL_VERSION)).expect("good hello");
+    std::fs::write(&bad_hello, hello(EXTENSION_PROTOCOL_VERSION + 1)).expect("bad hello");
+    std::fs::write(&ready_path, ready()).expect("ready");
+
+    let good_pid = root.join("good.pid");
+    let bad_pid = root.join("bad.pid");
+    let after_stop_marker = root.join("after-stop.started");
+    let good = write_executable(
+        root,
+        "bin/good",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\ncat '{}' '{}'\ncat > /dev/null\n",
+            good_pid.display(),
+            good_hello.display(),
+            ready_path.display(),
+        ),
+    );
+    let bad = write_executable(
+        root,
+        "bin/bad",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\ncat '{}'\ncat > /dev/null\n",
+            bad_pid.display(),
+            bad_hello.display(),
+        ),
+    );
+    let after_stop = write_executable(
+        root,
+        "bin/after-stop",
+        &format!(
+            "#!/bin/sh\nprintf x > '{}'\nexit 0\n",
+            after_stop_marker.display()
+        ),
+    );
+
+    let lifecycle = RuntimeLifecycle::new();
+    lifecycle.ensure_started().expect("coordinator starts");
+    let loader = Arc::new(ExtensionLoader::with_backend_for_lifecycle(
+        NativeExtensionBackend::V1,
+        lifecycle.clone(),
+    ));
+    assert!(loader.belongs_to(&lifecycle));
+    assert!(!loader.belongs_to(&RuntimeLifecycle::new()));
+    lifecycle.register_loader(&loader);
+
+    let outcome = loader
+        .load(
+            &[
+                good.to_string_lossy().into_owned(),
+                bad.to_string_lossy().into_owned(),
+            ],
+            &cwd,
+            None,
+        )
+        .await;
+    assert_eq!(outcome.extensions.len(), 1);
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(outcome.errors[0].error.contains("speaks wire version 2"));
+    let pids: Vec<i32> = [&good_pid, &bad_pid]
+        .into_iter()
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .expect("pid file")
+                .trim()
+                .parse()
+                .expect("pid")
+        })
+        .collect();
+
+    lifecycle.begin_forced(RuntimeStopReason::Requested);
+    let _ = lifecycle.finished().await;
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 2, "{report:?}");
+    assert_eq!(report.reap_failed, 0, "{report:?}");
+    assert_eq!(report.reaping_incomplete, 0, "{report:?}");
+    for pid in pids {
+        assert_pid_reaped(pid);
+    }
+
+    let post_stop = loader
+        .load(&[after_stop.to_string_lossy().into_owned()], &cwd, None)
+        .await;
+    assert!(post_stop.extensions.is_empty());
+    assert_eq!(post_stop.errors.len(), 1);
+    assert!(post_stop.errors[0].error.contains("stopping"));
+    assert!(!after_stop_marker.exists());
+    drop(loader);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inactive_v2_handshake_timeout_rejects_and_reaps_silent_child() {
+    use crate::core::runtime_terminal::RuntimeLifecycle;
+    use crate::extensions::host::v2::transport::NativeHostRuntime;
+
+    let dir = TempDir::new().expect("temp dir");
+    let silent = write_executable(dir.path(), "bin/silent-v2", "#!/bin/sh\nexec sleep 30\n");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let lifecycle = RuntimeLifecycle::new();
+
+    NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| async move {
+            let mut loader =
+                ExtensionLoader::with_backend(NativeExtensionBackend::InactiveV2(client));
+            loader.handshake_timeout = Duration::from_millis(250);
+            let result = loader
+                .load(&[silent.to_string_lossy().into_owned()], &cwd, None)
+                .await;
+            drop(loader);
+            assert!(result.extensions.is_empty());
+            assert_eq!(result.errors.len(), 1);
+            assert!(
+                result.errors[0]
+                    .error
+                    .contains("did not complete its handshake within 250ms"),
+                "{:?}",
+                result.errors
+            );
+        })
+        .await
+        .expect("runtime cleans up timed-out silent child");
+
+    let pids = lifecycle.admitted_pids();
+    assert_eq!(pids.len(), 1, "timed-out child must have been admitted");
+    let report = lifecycle.cleanup_report().expect("cleanup report");
+    assert_eq!(report.reaped, 1, "{report:?}");
+    assert_eq!(report.reap_failed, 0);
+    assert_eq!(report.reaping_incomplete, 0);
+    assert_pid_reaped(pids[0]);
 }

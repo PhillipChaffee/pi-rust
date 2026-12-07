@@ -33,6 +33,7 @@ async fn malformed_dialog_requests_fail_without_mounting_a_dialog() {
     }
     assert!(harness.frame.extension_selector().is_none());
     assert!(harness.frame.extension_editor().is_none());
+    drop(harness);
 }
 
 use std::sync::Arc;
@@ -78,6 +79,7 @@ async fn selects_a_value_and_reports_a_cancel_as_null() {
     harness.frame.drain_ui_requests();
     harness.send_input("\x1b");
     assert_eq!(cancelled.await.expect("cancel"), Value::Null);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -109,6 +111,7 @@ async fn positions_the_selector_before_confirming() {
     harness.frame.drain_ui_requests();
     harness.send_input("\x1b");
     assert_eq!(cancelled.await.expect("cancel"), json!(false));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -140,6 +143,7 @@ async fn reads_text_from_the_input_and_editor_dialogs() {
     harness.frame.drain_ui_requests();
     harness.send_input("\x1b");
     assert_eq!(cancelled.await.expect("cancel"), Value::Null);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -167,6 +171,7 @@ async fn dialog_timeouts_report_the_remaining_seconds_and_cancel_at_zero() {
     assert_eq!(prompt.value(), "typed");
     countdown.tick();
     assert_eq!(input.await.expect("expired input"), Value::Null);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -191,6 +196,7 @@ async fn aborted_dialogs_settle_without_mounting() {
     let input = ui.input_with_signal("Name".to_owned(), None, signal);
     harness.frame.drain_ui_requests();
     assert_eq!(input.await, None);
+    drop(harness);
 }
 
 #[tokio::test]
@@ -227,6 +233,7 @@ async fn notifies_with_every_severity_and_rejects_missing_messages() {
         .await
         .expect_err("missing message");
     assert_eq!(error.code(), "invalid_params");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -250,6 +257,7 @@ async fn sets_and_clears_footer_status_entries() {
         .await
         .expect_err("missing key");
     assert_eq!(error.code(), "invalid_params");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -263,6 +271,7 @@ async fn writes_the_terminal_title() {
         .await
         .expect_err("missing title");
     assert_eq!(error.code(), "invalid_params");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -290,6 +299,7 @@ async fn pastes_and_replaces_the_editor_text() {
         .await
         .expect_err("missing editor text");
     assert_eq!(error.code(), "invalid_params");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -323,6 +333,7 @@ async fn reads_the_editor_text_and_tool_expansion() {
         json!(true)
     );
     assert!(harness.chat_text().contains("Tool output: expanded"));
+    drop(harness);
 }
 
 #[tokio::test]
@@ -370,6 +381,7 @@ async fn applies_theme_settings_and_lists_the_registry() {
     );
     let error = call(&harness, "getTheme", Some(json!({}))).await;
     assert_eq!(error.expect_err("missing theme").code(), "invalid_params");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -430,6 +442,7 @@ async fn sets_widgets_on_both_placements_and_clears_them() {
         .await
         .expect_err("missing key");
     assert_eq!(error.code(), "invalid_params");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -453,6 +466,7 @@ async fn refuses_factory_methods_and_unknown_methods() {
         .await
         .expect_err("unknown");
     assert_eq!(error.code(), "unknown_method");
+    drop(harness);
 }
 
 #[tokio::test]
@@ -504,6 +518,7 @@ async fn extension_shortcuts_fire_and_reset_with_no_registrations() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
     harness.frame.setup_extension_shortcuts();
+    drop(harness);
 }
 
 #[tokio::test]
@@ -527,6 +542,7 @@ async fn reload_hides_every_extension_dialog() {
     assert!(harness.frame.extension_selector().is_none());
     assert!(harness.frame.extension_input().is_none());
     assert!(harness.frame.extension_editor().is_none());
+    drop(harness);
 }
 
 #[tokio::test]
@@ -555,4 +571,5 @@ async fn ui_context_debug_surface() {
     let harness = Harness::new(HarnessOptions::default()).await;
     let ui = harness.frame.ui_context();
     assert!(format!("{ui:?}").contains("InteractiveUiContext"));
+    drop(harness);
 }

@@ -67,6 +67,7 @@ async fn no_builtin_tools_keeps_extension_tools_enabled() {
     );
     assert!(!session.system_prompt().contains("- read:"));
     assert!(!session.system_prompt().contains("- bash:"));
+    drop(session);
 }
 
 /// #3592: `noTools: "all"` still disables every tool.
@@ -84,6 +85,7 @@ async fn no_tools_all_still_disables_every_tool() {
     assert!(session.get_all_tools().is_empty());
     assert!(session.active_tool_names().is_empty());
     assert!(session.system_prompt().contains("Available tools:\n(none)"));
+    drop(session);
 }
 
 /// #3592: the service-based factory propagates `noTools` too.
@@ -100,6 +102,7 @@ async fn no_tools_propagates_through_service_session_creation() {
         SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
     let services = create_agent_session_services::<InMemorySettingsStorage>(
         CreateAgentSessionServicesOptions {
+            lifecycle: pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new(),
             cwd: root.to_owned(),
             agent_dir: Some(agent_dir.clone()),
             settings_manager: Some(settings_manager),

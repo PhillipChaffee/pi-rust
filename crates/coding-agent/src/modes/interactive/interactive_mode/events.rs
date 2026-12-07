@@ -138,14 +138,19 @@ impl<S: SettingsStorageKind> InteractiveMode<S> {
                         self.show_status("Auto-compaction cancelled");
                     }
                 } else if let Some(result) = result {
-                    let entries: Vec<crate::session_manager::FileEntry> = {
-                        let session = self.session();
-                        let manager = crate::core::agent_session::lock(&session.session_manager);
+                    let snapshot = self.session().manager_read(|manager| {
                         manager
                             .build_context_entries()
                             .into_iter()
                             .cloned()
                             .collect()
+                    });
+                    let entries: Vec<crate::session_manager::FileEntry> = match snapshot {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            self.show_manager_access_failure("compaction_render", error);
+                            return;
+                        }
                     };
                     self.chat_container.clear();
                     self.assistant_rows.borrow_mut().clear();

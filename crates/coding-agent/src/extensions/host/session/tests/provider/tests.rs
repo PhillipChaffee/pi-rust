@@ -68,6 +68,62 @@ async fn provider_failures_end_the_stream_with_an_error() {
     );
 }
 
+#[tokio::test]
+async fn malformed_stream_event_fails_closed_with_protocol_cause() {
+    let (mut session, mut child, errors) = provider_session().await;
+    let registration = session
+        .take_provider_registrations()
+        .pop()
+        .expect("one provider");
+    let stream_simple = Arc::clone(
+        registration
+            .config
+            .stream_simple
+            .as_ref()
+            .expect("the proxy is bound"),
+    );
+    let model = support::demo_model();
+    let stream = stream_simple(&model, &pi_ai::types::Context::default(), None);
+    let Some(Frame::CallProvider { call, .. }) = child.read_frame().await.expect("call") else {
+        panic!("the host sends a call provider");
+    };
+    child
+        .write_frame(&Frame::StreamEvent {
+            call,
+            event: serde_json::json!(5),
+        })
+        .await
+        .expect("malformed stream event");
+    assert!(matches!(
+        stream.next().await,
+        Some(AssistantMessageEvent::Error { .. })
+    ));
+    let message = stream
+        .result()
+        .await
+        .error_message
+        .expect("malformed stream event fails the stream");
+    assert!(
+        message.contains("provider stream event is malformed"),
+        "{message}"
+    );
+    assert!(session.is_dead());
+    assert_eq!(errors.lock().expect("errors").len(), 1);
+
+    let after = stream_simple(&model, &pi_ai::types::Context::default(), None);
+    let after_message = after
+        .result()
+        .await
+        .error_message
+        .expect("poisoned session fails subsequent streams without writing");
+    assert!(
+        after_message.contains("provider stream event is malformed"),
+        "{after_message}"
+    );
+    drop(child);
+    drop(session);
+}
+
 async fn dispatch_wire_provider_options(
     session: &mut HostSession<DuplexStream>,
     child: &mut Link<DuplexStream>,

@@ -135,8 +135,14 @@ async fn exposes_session_state_before_custom_bash_spawn_hooks_and_supports_optin
     )
     .await;
     let env = exposed.lock().expect("lock").clone().expect("captured");
-    assert_eq!(env.get("PI_SESSION_ID"), Some(&session.session_id()));
-    assert_eq!(env.get("PI_SESSION_FILE"), session.session_file().as_ref());
+    assert_eq!(
+        env.get("PI_SESSION_ID"),
+        Some(&session.session_id().expect("manager"))
+    );
+    assert_eq!(
+        env.get("PI_SESSION_FILE"),
+        session.session_file().expect("manager").as_ref()
+    );
     assert_eq!(
         env.get("PI_PROVIDER").map(String::as_str),
         Some("anthropic")
@@ -303,6 +309,7 @@ async fn refreshes_the_tool_registry_when_tools_register_after_initialization() 
             .system_prompt()
             .contains("- Use dynamic_tool when the user asks for dynamic behavior tests.")
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -339,6 +346,7 @@ async fn returns_source_metadata_for_sdk_custom_tools() {
             .iter()
             .any(|name| name == "sdk_tool")
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -373,4 +381,5 @@ async fn keeps_custom_tools_active_but_omits_them_from_available_tools_without_a
             .system_prompt()
             .contains("Description should not appear in available tools")
     );
+    drop(session);
 }

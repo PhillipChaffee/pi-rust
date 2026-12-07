@@ -29,9 +29,12 @@ async fn a_crashed_child_fails_the_call_and_later_calls_without_writing() {
     assert_eq!(captured.len(), 1);
     assert!(captured[0].error.contains("extension_exited"));
     let second = handler(&session, "agent_start");
-    let context = test_context(ContextActions::default()).await;
     assert!(matches!(
-        second(ExtensionEvent::AgentStart, context).await,
+        second(
+            ExtensionEvent::AgentStart,
+            test_context(ContextActions::default()).await
+        )
+        .await,
         HandlerResult::None
     ));
     assert_eq!(errors.lock().expect("errors").len(), 1);

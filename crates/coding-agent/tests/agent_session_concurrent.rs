@@ -322,6 +322,7 @@ async fn queues_extension_origin_steering_messages_while_streaming() {
     session.abort().await;
     let _ = first.await.expect("join");
     assert_eq!(saw.load(Ordering::SeqCst), 1);
+    drop(session);
 }
 
 #[tokio::test]
@@ -342,6 +343,7 @@ async fn allows_prompt_after_the_previous_one_completes() {
         .prompt("Second message".to_owned(), None)
         .await
         .expect("second prompt");
+    drop(session);
 }
 
 fn dummy_tool(executed: Arc<AtomicUsize>) -> AgentTool {
@@ -413,13 +415,14 @@ fn capture_extension(
                         Box::pin(async move {
                             let session =
                                 { slot.lock().expect("lock").as_ref().and_then(Weak::upgrade) };
-                            if let Some(session) = session {
-                                let stats = session.session_stats();
+                            if let Some(session) = session.as_ref() {
+                                let stats = session.session_stats().expect("manager");
                                 snapshots
                                     .lock()
                                     .expect("lock")
                                     .push((stats.user_messages, stats.assistant_messages));
                             }
+                            drop(session);
                             HandlerResult::None
                         })
                     }),
@@ -474,6 +477,7 @@ async fn waits_for_queued_agent_events_before_emitting_tool_call() {
         snapshots.lock().expect("lock").clone(),
         vec![(1, 1), (1, 1)]
     );
+    drop(session);
 }
 
 #[tokio::test]
@@ -502,4 +506,5 @@ async fn persists_message_end_events_in_order_with_slow_extension_handlers() {
         persisted_roles(&path),
         vec!["user", "assistant", "toolResult", "assistant"]
     );
+    drop(session);
 }

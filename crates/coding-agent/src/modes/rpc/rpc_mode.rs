@@ -46,7 +46,6 @@ use crate::core::agent_session::CycleDirection;
 use crate::core::agent_session::ExtensionBindings;
 use crate::core::agent_session::ModelMutationOptions;
 use crate::core::agent_session::PromptOptions;
-use crate::core::agent_session::lock;
 use crate::core::agent_session_runtime::AgentSessionRuntime;
 use crate::core::output_guard::flush_raw_stdout;
 use crate::core::output_guard::take_over_stdout;
@@ -143,6 +142,14 @@ struct RpcUiState {
 pub struct RpcUiContext {
     state: Arc<Mutex<RpcUiState>>,
     closed_dialog_cancelled: Arc<Notify>,
+}
+
+struct RpcUiOwner(Arc<RpcUiContext>);
+
+impl Drop for RpcUiOwner {
+    fn drop(&mut self) {
+        let _ = self.0.cancel_pending();
+    }
 }
 
 impl crate::extensions::host::UiCallHandler for RpcUiContext {
@@ -491,6 +498,7 @@ async fn rebind<S>(
     ui: &Arc<RpcUiContext>,
     state: &Arc<Mutex<Subscriptions>>,
     shutdown_requested: &Arc<AtomicBool>,
+    route: Option<crate::extensions::lifecycle::NativeLifecycleRoute>,
 ) -> Result<(), String>
 where
     S: SettingsStorageKind,
@@ -499,6 +507,7 @@ where
     let ui_handle: Arc<dyn crate::extensions::host::UiCallHandler> = ui.clone();
     session
         .bind_extensions(ExtensionBindings {
+            lifecycle_route: route,
             mode: Some(ExtensionMode::Rpc),
             ui_context: Some(ui_handle),
             command_context_actions_factory: Some(handle.command_context_factory(session)),
@@ -610,6 +619,16 @@ where
 {
     take_over_stdout();
     let ui = RpcUiContext::new();
+    let _ui_owner = RpcUiOwner(Arc::clone(&ui));
+    let cancel_ui = Arc::downgrade(&ui);
+    let _dialogs = runtime
+        .session()
+        .lifecycle
+        .register_dialogs(Arc::new(move || {
+            if let Some(ui) = cancel_ui.upgrade() {
+                let _ = ui.cancel_pending();
+            }
+        }));
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let (settled_sender, mut settled_receiver) = mpsc::unbounded_channel();
     let state = Arc::new(Mutex::new(Subscriptions {
@@ -620,19 +639,25 @@ where
     let rebind_state = Arc::clone(&state);
     let rebind_ui = Arc::clone(&ui);
     let rebind_shutdown = Arc::clone(&shutdown_requested);
-    let handle = SessionCommandHandle::spawn(
+    let handle = match SessionCommandHandle::spawn(
         runtime,
-        Arc::new(move |session, handle| {
+        Arc::new(move |session, handle, route| {
             let state = Arc::clone(&rebind_state);
             let ui = Arc::clone(&rebind_ui);
             let shutdown_requested = Arc::clone(&rebind_shutdown);
             let session = Arc::clone(session);
             let handle = handle.clone();
-            Box::pin(
-                async move { rebind(&session, &handle, &ui, &state, &shutdown_requested).await },
-            )
+            Box::pin(async move {
+                rebind(&session, &handle, &ui, &state, &shutdown_requested, route).await
+            })
         }),
-    );
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            report_error(&error);
+            return 1;
+        }
+    };
 
     let (signal_sender, mut signal_receiver) = mpsc::unbounded_channel::<(i32, bool)>();
     let signal_tasks = spawn_signal_tasks(&signal_sender);
@@ -652,6 +677,7 @@ where
                 &worker_ui,
                 &worker_state,
                 &worker_shutdown,
+                None,
             )
             .await
         {
@@ -756,6 +782,7 @@ where
         }
     }
     handle.terminate().await;
+    drop(handle);
     if flush {
         // A disconnected client can leave stdout retrying transient backpressure forever.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), flush_raw_stdout()).await;
@@ -973,9 +1000,15 @@ where
                 is_compacting: session.is_compacting(),
                 steering_mode: session.steering_mode(),
                 follow_up_mode: session.follow_up_mode(),
-                session_file: session.session_file(),
-                session_id: session.session_id(),
-                session_name: session.session_name(),
+                session_file: session
+                    .session_file()
+                    .map_err(|error| session.manager_error("get_state", error))?,
+                session_id: session
+                    .session_id()
+                    .map_err(|error| session.manager_error("get_state", error))?,
+                session_name: session
+                    .session_name()
+                    .map_err(|error| session.manager_error("get_state", error))?,
                 auto_compaction_enabled: session.auto_compaction_enabled(),
                 message_count: session.agent().state().messages.len(),
                 pending_message_count: session.pending_message_count(),
@@ -1002,10 +1035,10 @@ where
             success_response(id, "set_model", Some(to_json(&model)?))
         }
         RpcCommand::CycleModel { id: _ } => {
-            let result = handle
-                .current_session()
-                .await?
-                .cycle_model(CycleDirection::Forward, ModelMutationOptions::default());
+            let session = handle.current_session().await?;
+            let result = session
+                .cycle_model(CycleDirection::Forward, ModelMutationOptions::default())
+                .map_err(|error| session.manager_error("cycle_model", error))?;
             let data = match result {
                 Some(result) => to_json(&result)?,
                 None => Value::Null,
@@ -1024,17 +1057,17 @@ where
             })),
         ),
         RpcCommand::SetThinkingLevel { id: _, level } => {
-            handle
-                .current_session()
-                .await?
-                .set_thinking_level(level, ModelMutationOptions::default());
+            let session = handle.current_session().await?;
+            session
+                .set_thinking_level(level, ModelMutationOptions::default())
+                .map_err(|error| session.manager_error("set_thinking_level", error))?;
             success_response(id, "set_thinking_level", None)
         }
         RpcCommand::CycleThinkingLevel { id: _ } => {
-            let level = handle
-                .current_session()
-                .await?
-                .cycle_thinking_level(ModelMutationOptions::default());
+            let session = handle.current_session().await?;
+            let level = session
+                .cycle_thinking_level(ModelMutationOptions::default())
+                .map_err(|error| session.manager_error("cycle_thinking_level", error))?;
             let data = level.map_or(Value::Null, |level| json!({ "level": level }));
             success_response(id, "cycle_thinking_level", Some(data))
         }
@@ -1109,11 +1142,13 @@ where
             handle.current_session().await?.abort_bash();
             success_response(id, "abort_bash", None)
         }
-        RpcCommand::GetSessionStats { id: _ } => success_response(
-            id,
-            "get_session_stats",
-            Some(to_json(&handle.current_session().await?.session_stats())?),
-        ),
+        RpcCommand::GetSessionStats { id: _ } => {
+            let session = handle.current_session().await?;
+            let stats = session
+                .session_stats()
+                .map_err(|error| session.manager_error("get_session_stats", error))?;
+            success_response(id, "get_session_stats", Some(to_json(&stats)?))
+        }
         RpcCommand::ExportHtml { id: _, output_path } => {
             let path = handle
                 .current_session()
@@ -1148,17 +1183,20 @@ where
         }
         RpcCommand::Clone { id: _ } => {
             let session = handle.current_session().await?;
-            let Some(leaf_id) = session.leaf_id() else {
+            let Some(leaf_id) = session
+                .leaf_id()
+                .map_err(|error| session.manager_error("clone", error))?
+            else {
                 return Err("Cannot clone session: no current entry selected".to_owned());
             };
             let result = handle.fork(leaf_id, Some(ForkPosition::At), None).await?;
             success_response(id, "clone", Some(json!({ "cancelled": result.cancelled })))
         }
         RpcCommand::GetForkMessages { id: _ } => {
-            let messages: Vec<Value> = handle
-                .current_session()
-                .await?
+            let session = handle.current_session().await?;
+            let messages: Vec<Value> = session
                 .user_messages_for_forking()
+                .map_err(|error| session.manager_error("get_fork_messages", error))?
                 .into_iter()
                 .map(|(entry_id, text)| json!({ "entryId": entry_id, "text": text }))
                 .collect();
@@ -1170,7 +1208,9 @@ where
         }
         RpcCommand::GetEntries { id: _, since } => {
             let session = handle.current_session().await?;
-            let manager = lock(&session.session_manager);
+            let manager = session
+                .manager_read(Clone::clone)
+                .map_err(|error| session.manager_error("get_entries", error))?;
             let mut entries = manager.entries();
             if let Some(since) = since {
                 let Some(index) = entries
@@ -1191,7 +1231,9 @@ where
         }
         RpcCommand::GetTree { id: _ } => {
             let session = handle.current_session().await?;
-            let manager = lock(&session.session_manager);
+            let manager = session
+                .manager_read(Clone::clone)
+                .map_err(|error| session.manager_error("get_tree", error))?;
             let tree = to_json(&manager.get_tree())?;
             let leaf_id = manager.get_leaf_id().map(str::to_owned);
             success_response(
@@ -1212,7 +1254,10 @@ where
             if name.is_empty() {
                 return Err("Session name cannot be empty".to_owned());
             }
-            handle.current_session().await?.set_session_name(name);
+            let session = handle.current_session().await?;
+            session
+                .set_session_name(name)
+                .map_err(|error| session.manager_error("set_session_name", error))?;
             success_response(id, "set_session_name", None)
         }
         RpcCommand::GetMessages { id: _ } => success_response(

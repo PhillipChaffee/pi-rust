@@ -19,9 +19,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
+use crate::core::runtime_terminal::RuntimeLifecycle;
 use crate::extensions::api::{ExtensionRuntime, PendingProviderRegistration};
 use crate::extensions::runner::ExtensionErrorListener;
 use crate::extensions::runtime::{Extension, ExtensionError, HandlerContext};
@@ -34,6 +35,7 @@ use crate::source_info::{SyntheticSourceOptions, create_synthetic_source_info};
 
 use super::EXTENSION_PROTOCOL_VERSION;
 use super::session::{ErrorListener, HostConnectOptions, HostSession, SharedContext};
+use super::v2::transport::ProcessHandle;
 
 #[cfg(test)]
 mod tests;
@@ -159,44 +161,79 @@ impl fmt::Debug for SpawnOptions {
 
 /// One live extension child and the session over its stdio.
 struct ExtensionProcess {
-    child: Child,
+    process: ProcessHandle,
     session: ChildSession,
     providers: Vec<PendingProviderRegistration>,
-    grace: Duration,
+}
+
+struct PendingProcess(Option<ProcessHandle>);
+
+impl Drop for PendingProcess {
+    fn drop(&mut self) {
+        if let Some(process) = &self.0 {
+            process.shutdown();
+        }
+    }
+}
+
+impl Drop for ExtensionProcess {
+    fn drop(&mut self) {
+        self.process.shutdown();
+    }
+}
+
+fn spawn_supervised_child(options: &SpawnOptions) -> Result<(ChildIo, ProcessHandle), String> {
+    let mut child = Command::new(&options.connect.resolved_path)
+        .current_dir(&options.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // The child's diagnostics stream through verbatim; the wire
+        // never parses stderr.
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            format!(
+                "failed to spawn extension {}: {error}",
+                options.connect.resolved_path
+            )
+        })?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let process = ProcessHandle::supervise(child, options.shutdown_grace);
+    let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+        process.shutdown();
+        return Err("the extension child exposes no piped stdio".to_owned());
+    };
+    Ok((
+        ChildIo {
+            stdout,
+            stdin: Some(stdin),
+        },
+        process,
+    ))
 }
 
 impl ExtensionProcess {
-    async fn spawn(options: SpawnOptions) -> Result<Self, SpawnError> {
+    async fn spawn(
+        options: SpawnOptions,
+        lifecycle: Option<&RuntimeLifecycle>,
+    ) -> Result<Self, SpawnError> {
         verify_install_receipt(Path::new(&options.connect.resolved_path))?;
-        let mut child = Command::new(&options.connect.resolved_path)
-            .current_dir(&options.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // The child's diagnostics stream through verbatim; the wire
-            // never parses stderr.
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                SpawnError::new(format!(
-                    "failed to spawn extension {}: {error}",
-                    options.connect.resolved_path
-                ))
-            })?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(SpawnError::new(
-                "the extension child exposes no piped stdio",
-            ));
+        let (io, process) = if let Some(lifecycle) = lifecycle {
+            lifecycle
+                .admit_process(|| {
+                    let (io, process) = spawn_supervised_child(&options)?;
+                    Ok(((io, process.clone()), process))
+                })
+                .map_err(SpawnError::new)?
+        } else {
+            spawn_supervised_child(&options).map_err(SpawnError::new)?
         };
+        let mut guard = PendingProcess(Some(process.clone()));
         let mut session = match timeout(
             options.handshake_timeout,
-            HostSession::connect(
-                ChildIo {
-                    stdout,
-                    stdin: Some(stdin),
-                },
-                options.connect,
-            ),
+            HostSession::connect(io, options.connect),
         )
         .await
         {
@@ -210,11 +247,11 @@ impl ExtensionProcess {
             }
         };
         let providers = session.take_provider_registrations();
+        guard.0.take();
         Ok(Self {
-            child,
+            process,
             session,
             providers,
-            grace: options.shutdown_grace,
         })
     }
 
@@ -227,17 +264,20 @@ impl ExtensionProcess {
     }
 
     /// Close stdin (the child sees end of stream), wait out the grace, then
-    /// kill. Drop alone kills immediately.
-    async fn shutdown(&mut self) {
-        if timeout(self.grace, async {
-            let _ = self.session.close().await;
-            let _ = self.child.wait().await;
-        })
-        .await
-        .is_err()
-        {
-            let _ = self.child.start_kill();
-            let _ = self.child.wait().await;
+    /// kill through the independent supervisor. Drop also initiates supervised
+    /// shutdown.
+    async fn shutdown(&self) {
+        self.process.shutdown();
+        let close = self.session.close();
+        let finished = self.process.finished();
+        tokio::pin!(close);
+        tokio::pin!(finished);
+        let mut closed = false;
+        loop {
+            tokio::select! {
+                _ = &mut finished => break,
+                _ = &mut close, if !closed => closed = true,
+            }
         }
     }
 }
@@ -251,6 +291,13 @@ impl ExtensionProcess {
 /// no protocol version, records a different version, or its per-file sha256
 /// map no longer matches the tree.
 fn verify_install_receipt(extension_path: &Path) -> Result<(), SpawnError> {
+    verify_install_receipt_for(extension_path, EXTENSION_PROTOCOL_VERSION)
+}
+
+fn verify_install_receipt_for(
+    extension_path: &Path,
+    expected_version: u64,
+) -> Result<(), SpawnError> {
     let Some(root) = install_root(extension_path) else {
         return Ok(());
     };
@@ -280,9 +327,9 @@ fn verify_install_receipt(extension_path: &Path) -> Result<(), SpawnError> {
             receipt_path.display()
         ))
     })?;
-    if recorded != EXTENSION_PROTOCOL_VERSION {
+    if recorded != expected_version {
         return Err(SpawnError::new(format!(
-            "the install receipt records extension protocol version {recorded}, the host speaks {EXTENSION_PROTOCOL_VERSION}"
+            "the install receipt records extension protocol version {recorded}, the host speaks {expected_version}"
         )));
     }
     let actual = hash_package_files(&root);
@@ -325,11 +372,21 @@ fn install_root(extension_path: &Path) -> Option<PathBuf> {
 
 /// The loader-owned session cache, one live child per resolved path.
 pub struct ExtensionLoader {
+    backend: NativeExtensionBackend,
+    lifecycle: Option<RuntimeLifecycle>,
     context: SharedContext,
-    listener: Arc<Mutex<Option<ErrorListener>>>,
+    listener: Arc<Mutex<RelaySlot>>,
+    #[cfg(test)]
+    pending_notify: Arc<tokio::sync::Notify>,
     cache: Mutex<Cache>,
     handshake_timeout: Duration,
     shutdown_grace: Duration,
+}
+
+#[derive(Default)]
+struct RelaySlot {
+    listener: Option<ErrorListener>,
+    pending: Vec<(String, ExtensionError)>,
 }
 
 #[derive(Default)]
@@ -340,7 +397,59 @@ struct Cache {
 
 struct CachedSession {
     path: String,
-    process: ExtensionProcess,
+    process: CachedProcess,
+}
+
+/// Backend selection is explicit; the production default remains v1.
+#[derive(Clone, Debug, Default)]
+pub enum NativeExtensionBackend {
+    /// Existing production host and receipt version.
+    #[default]
+    V1,
+    /// Inactive lifecycle host, owned before initial resource loading.
+    InactiveV2(super::v2::NativeHostClient),
+}
+
+enum CachedProcess {
+    V1(Box<ExtensionProcess>),
+    V2 {
+        endpoint: super::v2::transport::Endpoint,
+        extension: Arc<Extension>,
+    },
+}
+
+struct PendingNative(Option<super::v2::transport::Endpoint>);
+
+impl Drop for PendingNative {
+    fn drop(&mut self) {
+        if let Some(endpoint) = &self.0 {
+            endpoint.shutdown();
+        }
+    }
+}
+
+impl CachedProcess {
+    fn extension(&self) -> Arc<Extension> {
+        match self {
+            Self::V1(process) => process.extension(),
+            Self::V2 { extension, .. } => extension.clone(),
+        }
+    }
+
+    fn take_providers(&mut self) -> Vec<PendingProviderRegistration> {
+        match self {
+            Self::V1(process) => process.take_providers(),
+            Self::V2 { .. } => Vec::new(),
+        }
+    }
+}
+
+impl Drop for CachedProcess {
+    fn drop(&mut self) {
+        if let Self::V2 { endpoint, .. } = self {
+            endpoint.retire();
+        }
+    }
 }
 
 impl fmt::Debug for ExtensionLoader {
@@ -360,15 +469,45 @@ impl Default for ExtensionLoader {
 }
 
 impl ExtensionLoader {
+    pub(crate) fn belongs_to(&self, lifecycle: &RuntimeLifecycle) -> bool {
+        match &self.backend {
+            NativeExtensionBackend::V1 => self
+                .lifecycle
+                .as_ref()
+                .is_none_or(|attached| attached.same_runtime(lifecycle)),
+            NativeExtensionBackend::InactiveV2(client) => client.belongs_to(lifecycle),
+        }
+    }
+
     /// The empty cache with no bound context and no error listener.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_backend(NativeExtensionBackend::V1)
+    }
+
+    /// Installed children must carry receipts matching the selected backend's wire version.
+    #[must_use]
+    pub fn with_backend(backend: NativeExtensionBackend) -> Self {
         Self {
+            backend,
+            lifecycle: None,
             context: SharedContext::default(),
-            listener: Arc::new(Mutex::new(None)),
+            listener: Arc::new(Mutex::new(RelaySlot::default())),
+            #[cfg(test)]
+            pending_notify: Arc::new(tokio::sync::Notify::new()),
             cache: Mutex::new(Cache::default()),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             shutdown_grace: SHUTDOWN_GRACE,
+        }
+    }
+
+    pub(crate) fn with_backend_for_lifecycle(
+        backend: NativeExtensionBackend,
+        lifecycle: RuntimeLifecycle,
+    ) -> Self {
+        Self {
+            lifecycle: Some(lifecycle),
+            ..Self::with_backend(backend)
         }
     }
 
@@ -395,16 +534,22 @@ impl ExtensionLoader {
             })
             .collect();
 
-        let retired = {
+        let (retired, cwd_changed) = {
             let mut cache = lock(&self.cache);
             if cache.cwd.as_deref() == Some(resolved_cwd.as_str()) {
-                Vec::new()
+                drop(cache);
+                (Vec::new(), false)
             } else {
                 cache.cwd = Some(resolved_cwd.clone());
-                cache.sessions.drain().map(|(_, session)| session).collect()
+                let sessions = cache.sessions.drain().map(|(_, session)| session).collect();
+                drop(cache);
+                (sessions, true)
             }
         };
         self.retire(retired).await;
+        if cwd_changed {
+            lock(&self.listener).pending.clear();
+        }
 
         let mut failures: HashMap<String, String> = HashMap::new();
         for (path, resolved) in &entries {
@@ -463,12 +608,15 @@ impl ExtensionLoader {
     /// Shut down every cached session and drop the cached cwd, the reload
     /// boundary.
     pub async fn invalidate(&self) {
-        let retired = {
+        self.retire({
             let mut cache = lock(&self.cache);
             cache.cwd = None;
-            cache.sessions.drain().map(|(_, session)| session).collect()
-        };
-        self.retire(retired).await;
+            let sessions = std::mem::take(&mut cache.sessions).into_values().collect();
+            drop(cache);
+            sessions
+        })
+        .await;
+        lock(&self.listener).pending.clear();
     }
 
     /// Shut down the sessions whose paths left the final set.
@@ -478,26 +626,47 @@ impl ExtensionLoader {
             .iter()
             .map(|path| resolve_extension_load_path(path, &resolved_cwd))
             .collect();
-        let retired = {
+        let (retired, same_cwd) = {
             let mut cache = lock(&self.cache);
             if cache.cwd.as_deref() == Some(resolved_cwd.as_str()) {
-                cache
+                let sessions = cache
                     .sessions
                     .extract_if(|resolved, _| !wanted.contains(resolved))
                     .map(|(_, session)| session)
-                    .collect()
+                    .collect();
+                drop(cache);
+                (sessions, true)
             } else {
-                Vec::new()
+                drop(cache);
+                (Vec::new(), false)
             }
         };
         self.retire(retired).await;
+        if same_cwd {
+            lock(&self.listener)
+                .pending
+                .retain(|(resolved, _)| wanted.contains(resolved));
+        }
     }
 
     /// Bind the running session's context and dispatch-error listener; the
     /// spawned sessions read both through the shared slots.
     pub fn bind(&self, context: HandlerContext, listener: Option<ExtensionErrorListener>) {
         *lock(&self.context) = Some(context);
-        *lock(&self.listener) = listener;
+        let pending = {
+            let mut slot = lock(&self.listener);
+            slot.listener.clone_from(&listener);
+            if listener.is_some() {
+                std::mem::take(&mut slot.pending)
+            } else {
+                Vec::new()
+            }
+        };
+        if let Some(listener) = listener {
+            for (_, error) in pending {
+                listener(&error);
+            }
+        }
     }
 
     /// The relay the spawned sessions report through: whatever listener the
@@ -505,9 +674,43 @@ impl ExtensionLoader {
     fn relay(&self) -> ErrorListener {
         let slot = Arc::clone(&self.listener);
         Arc::new(move |error: &ExtensionError| {
-            let listener = lock(&slot).clone();
+            let listener = lock(&slot).listener.clone();
             if let Some(listener) = listener {
                 listener(error);
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_diagnostic_paths(&self) -> (Vec<String>, Arc<tokio::sync::Notify>) {
+        let paths = lock(&self.listener)
+            .pending
+            .iter()
+            .map(|(resolved, _)| resolved.clone())
+            .collect();
+        (paths, Arc::clone(&self.pending_notify))
+    }
+
+    fn transport_reporter(&self, resolved: String) -> super::v2::transport::TransportErrorSink {
+        let slot = Arc::clone(&self.listener);
+        #[cfg(test)]
+        let pending_notify = Arc::clone(&self.pending_notify);
+        Arc::new(move |error: ExtensionError| {
+            let listener = {
+                let mut guard = lock(&slot);
+                let existing = guard.listener.clone();
+                if existing.is_none() {
+                    guard.pending.push((resolved.clone(), error));
+                    drop(guard);
+                    #[cfg(test)]
+                    pending_notify.notify_waiters();
+                    return;
+                }
+                drop(guard);
+                existing
+            };
+            if let Some(listener) = listener {
+                listener(&error);
             }
         })
     }
@@ -517,7 +720,53 @@ impl ExtensionLoader {
         path: &str,
         resolved: &str,
         cwd: &str,
-    ) -> Result<ExtensionProcess, SpawnError> {
+    ) -> Result<CachedProcess, SpawnError> {
+        if let NativeExtensionBackend::InactiveV2(client) = &self.backend {
+            verify_install_receipt_for(Path::new(resolved), super::v2::PROTOCOL_VERSION)?;
+            let (endpoint, connection) = client
+                .attach(resolved, cwd)
+                .await
+                .map_err(SpawnError::new)?;
+            let mut guard = PendingNative(Some(endpoint.clone()));
+            let declarations = match timeout(self.handshake_timeout, endpoint.declarations()).await
+            {
+                Ok(Ok(declarations)) => declarations,
+                Ok(Err(error)) => {
+                    endpoint.shutdown();
+                    return Err(SpawnError::new(format!("native handshake failed: {error}")));
+                }
+                Err(_) => {
+                    endpoint.shutdown();
+                    return Err(SpawnError::new(format!(
+                        "native handshake failed: the extension did not complete its handshake within {}ms",
+                        self.handshake_timeout.as_millis()
+                    )));
+                }
+            };
+            let extension = match super::v2::transport::binding::bind(
+                path,
+                resolved,
+                &endpoint,
+                &connection,
+                declarations,
+                &self.relay(),
+            ) {
+                Ok(extension) => extension,
+                Err(error) => {
+                    endpoint.shutdown();
+                    return Err(SpawnError::new(error));
+                }
+            };
+            endpoint.bind_error_reporter(
+                path.to_owned(),
+                self.transport_reporter(resolved.to_owned()),
+            );
+            guard.0.take();
+            return Ok(CachedProcess::V2 {
+                endpoint,
+                extension,
+            });
+        }
         let mut options = SpawnOptions::new(
             cwd.to_string(),
             HostConnectOptions {
@@ -536,12 +785,18 @@ impl ExtensionLoader {
         );
         options.handshake_timeout = self.handshake_timeout;
         options.shutdown_grace = self.shutdown_grace;
-        ExtensionProcess::spawn(options).await
+        ExtensionProcess::spawn(options, self.lifecycle.as_ref())
+            .await
+            .map(Box::new)
+            .map(CachedProcess::V1)
     }
 
     async fn retire(&self, sessions: Vec<CachedSession>) {
-        futures_util::future::join_all(sessions.into_iter().map(|mut cached| async move {
-            cached.process.shutdown().await;
+        futures_util::future::join_all(sessions.into_iter().map(|cached| async move {
+            match &cached.process {
+                CachedProcess::V1(process) => process.shutdown().await,
+                CachedProcess::V2 { endpoint, .. } => endpoint.retire(),
+            }
         }))
         .await;
     }

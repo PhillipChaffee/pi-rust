@@ -52,17 +52,26 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
         }
     }
 
-    pub(crate) async fn prepare_retry(&self, message: &AssistantMessage) -> bool {
-        let settings = lock(&self.settings_manager).get_retry_settings();
+    pub(crate) async fn prepare_retry(
+        &self,
+        message: &AssistantMessage,
+    ) -> Result<bool, crate::session_manager::ManagerAccessError> {
+        let settings = self.manager_read(|_| lock(&self.settings_manager).get_retry_settings())?;
         if !settings.enabled {
-            return false;
+            return Ok(false);
         }
-        let attempt = self.retry_attempt.fetch_add(1, Ordering::Relaxed) + 1;
         let max_retries = usize::try_from(settings.max_retries.max(0)).unwrap_or(0);
-        if attempt > max_retries {
-            self.retry_attempt.store(attempt - 1, Ordering::Relaxed);
-            return false;
-        }
+        let attempt = self.manager_read(|_| {
+            let previous = self.retry_attempt.load(Ordering::Relaxed);
+            if previous >= max_retries {
+                return None;
+            }
+            self.retry_attempt.store(previous + 1, Ordering::Relaxed);
+            Some(previous + 1)
+        })?;
+        let Some(attempt) = attempt else {
+            return Ok(false);
+        };
         let policy = pi_ai::utils::retry::RetryPolicy {
             enabled: settings.enabled,
             max_retries: u32::try_from(settings.max_retries.max(0)).unwrap_or(0),
@@ -85,7 +94,8 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
                 .unwrap_or_else(|| "Unknown error".to_owned()),
         });
 
-        {
+        let token = CancellationToken::new();
+        self.manager_read(|_| {
             let mut state = self.agent.state();
             if matches!(
                 state.messages.last(),
@@ -95,21 +105,20 @@ impl<S: SettingsStorage + 'static> super::AgentSession<S> {
             ) {
                 state.messages.pop();
             }
-        }
-
-        let token = CancellationToken::new();
-        *lock(&self.retry_abort) = Some(token.clone());
+            drop(state);
+            *lock(&self.retry_abort) = Some(token.clone());
+        })?;
         let slept = crate::utils::sleep::sleep(delay_ms, Some(&token)).await;
         *lock(&self.retry_abort) = None;
         if slept.is_err() {
-            let attempt = self.retry_attempt.swap(0, Ordering::Relaxed);
+            let attempt = self.manager_read(|_| self.retry_attempt.swap(0, Ordering::Relaxed))?;
             self.emit(AgentSessionEvent::AutoRetryEnd {
                 success: false,
                 attempt,
                 final_error: Some("Retry cancelled".to_owned()),
             });
-            return false;
+            return Ok(false);
         }
-        true
+        self.manager_read(|_| true)
     }
 }

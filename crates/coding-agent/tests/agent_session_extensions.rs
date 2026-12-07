@@ -49,6 +49,7 @@ async fn build_session(
     });
     let settings =
         SettingsManager::in_memory(&Settings::new(), SettingsManagerCreateOptions::default());
+    let lifecycle = pi_coding_agent::core::runtime_terminal::RuntimeLifecycle::new();
     let loader = DefaultResourceLoader::new(
         DefaultResourceLoaderOptions {
             cwd: root.to_owned(),
@@ -56,9 +57,11 @@ async fn build_session(
             ..DefaultResourceLoaderOptions::default()
         },
         settings,
+        lifecycle.clone(),
     );
     let manager = SessionManager::in_memory(Some(root), None, None).expect("session");
     AgentSession::new(AgentSessionConfig {
+        lifecycle,
         agent,
         session_manager: manager,
         resource_loader: pi_coding_agent::resource_loader::shared_resource_loader(loader),
@@ -79,9 +82,12 @@ fn command_actions() -> CommandContextActions {
     let noop =
         Arc::new(|| -> BoxedFuture<'static, Result<(), String>> { Box::pin(async { Ok(()) }) });
     let proceed = Arc::new(
-        |_options: pi_coding_agent::extensions::runner::NewSessionOptions| -> BoxedFuture<
+        |_options: pi_coding_agent::extensions::lifecycle::NewSessionInvocation| -> BoxedFuture<
             'static,
-            Result<pi_coding_agent::extensions::runner::SessionReplaceOutcome, String>,
+            Result<
+                pi_coding_agent::extensions::runner::SessionReplaceOutcome,
+                pi_coding_agent::core::agent_session_runtime::AgentSessionRuntimeError,
+            >,
         > {
             Box::pin(async {
                 Ok(pi_coding_agent::extensions::runner::SessionReplaceOutcome::proceeded())
@@ -147,6 +153,7 @@ async fn bound_actions_drive_the_session() {
     let error_sink = Arc::clone(&errors);
     session
         .bind_extensions(ExtensionBindings {
+            lifecycle_route: None,
             mode: Some(ExtensionMode::Rpc),
             ui_context: None,
             command_context_actions: Some(command_actions()),
@@ -164,18 +171,25 @@ async fn bound_actions_drive_the_session() {
     assert!(!(actions.get_active_tools)().is_empty());
     assert!(!(actions.get_all_tools)().is_empty());
     let _ = (actions.get_commands)();
-    (actions.set_session_name)("bound".to_owned());
-    assert_eq!((actions.get_session_name)().as_deref(), Some("bound"));
-    (actions.append_entry)("note".to_owned(), None);
+    (actions.set_session_name)("bound".to_owned()).expect("set name");
+    assert_eq!(
+        (actions.get_session_name)().expect("get name").as_deref(),
+        Some("bound")
+    );
+    (actions.append_entry)("note".to_owned(), None).expect("append");
     (actions.set_active_tools)(vec!["read".to_owned()]);
     assert_eq!((actions.get_active_tools)(), ["read".to_owned()]);
     (actions.refresh_tools)();
-    (actions.set_thinking_level)(pi_agent_core::types::ThinkingLevel::Off);
+    (actions.set_thinking_level)(pi_agent_core::types::ThinkingLevel::Off).expect("thinking");
     assert_eq!(
         (actions.get_thinking_level)(),
         pi_agent_core::types::ThinkingLevel::Off
     );
-    assert!((actions.set_model)(common::model_layer::model("openai", "gpt-test")).await);
+    assert!(
+        (actions.set_model)(common::model_layer::model("openai", "gpt-test"))
+            .await
+            .expect("model")
+    );
     (actions.send_message)(
         pi_coding_agent::extensions::reasons::CustomMessagePayload {
             custom_type: "note".to_owned(),
@@ -208,4 +222,6 @@ async fn bound_actions_drive_the_session() {
     let _ = context.compact(None);
     let _ = context.shutdown();
     assert_eq!(errors.load(Ordering::SeqCst), 0);
+    drop(context);
+    drop(session);
 }
