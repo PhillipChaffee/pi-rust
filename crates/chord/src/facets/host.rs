@@ -79,6 +79,30 @@ enum LifecycleState {
     Dead,
 }
 
+enum ScopeBinding {
+    Host(FacetScope),
+    Checked(FacetScope),
+}
+
+impl ScopeBinding {
+    const fn scope(&self) -> &FacetScope {
+        match self {
+            Self::Host(scope) | Self::Checked(scope) => scope,
+        }
+    }
+
+    fn assert_service_access(&self) -> Result<(), ChordError> {
+        match self {
+            Self::Host(_) => Ok(()),
+            Self::Checked(scope) => scope.assert_live(),
+        }
+    }
+
+    fn retire(&self) {
+        self.scope().retire();
+    }
+}
+
 struct FacetLifecycle {
     id: String,
     state: Cell<LifecycleState>,
@@ -86,9 +110,16 @@ struct FacetLifecycle {
     effects: RefCell<Vec<Disposal>>,
     observations: RefCell<Vec<Observation>>,
     activate_callbacks: RefCell<Vec<ActivationCallback>>,
-    scope: RefCell<FacetScope>,
+    scope: RefCell<ScopeBinding>,
     publication_owner: Rc<()>,
     planned_runtime: RefCell<Option<Rc<FacetRuntimeInner>>>,
+}
+
+impl Drop for FacetLifecycle {
+    fn drop(&mut self) {
+        self.revoke();
+        self.state.set(LifecycleState::Dead);
+    }
 }
 
 #[derive(Clone)]
@@ -109,12 +140,12 @@ impl std::fmt::Debug for WeakFacetLifecycle {
 impl WeakFacetLifecycle {
     pub(super) fn assert_active(&self) -> Result<(), ChordError> {
         let lifecycle = self.active_lifecycle()?;
-        lifecycle.scope.borrow().assert_live()
+        lifecycle.scope.borrow().scope().assert_live()
     }
 
     pub(super) fn own(&self, disposal: Disposal) -> Result<(), ChordError> {
         let lifecycle = self.active_lifecycle()?;
-        lifecycle.scope.borrow().assert_live()?;
+        lifecycle.scope.borrow().scope().assert_live()?;
         lifecycle.own(disposal)
     }
 
@@ -176,7 +207,7 @@ impl FacetLifecycle {
             effects: RefCell::new(Vec::new()),
             observations: RefCell::new(Vec::new()),
             activate_callbacks: RefCell::new(Vec::new()),
-            scope: RefCell::new(FacetScope::new(ExecutionDomain::host())),
+            scope: RefCell::new(ScopeBinding::Host(FacetScope::new(ExecutionDomain::host()))),
             publication_owner: Rc::new(()),
             planned_runtime: RefCell::new(None),
         }
@@ -212,14 +243,7 @@ impl FacetLifecycle {
                 state_str(self.state.get())
             )));
         }
-        // Ordinary in-process facets keep service access through teardown effects;
-        // attached checked scopes fence immediately upon retirement, including
-        // during cutover before replaced records finish draining.
-        let scope = self.scope.borrow();
-        if scope.is_attached() {
-            scope.assert_live()?;
-        }
-        Ok(())
+        self.scope.borrow().assert_service_access()
     }
 
     fn revoke(&self) {
@@ -262,7 +286,8 @@ impl FacetLifecycle {
         self.service_access.set(true);
         let starts: Vec<Observation> = self.observations.borrow_mut().drain(..).collect();
         for start in starts {
-            self.effects.borrow_mut().push(start()?);
+            let stop = start()?;
+            self.effects.borrow_mut().push(stop);
         }
         let callbacks: Vec<ActivationCallback> =
             self.activate_callbacks.borrow_mut().drain(..).collect();
@@ -351,7 +376,7 @@ impl FacetEnvironment {
             .lifecycle
             .assert_setting_up("attach preparation scope")?;
         scope.attach()?;
-        *self.runtime.lifecycle.scope.borrow_mut() = scope;
+        *self.runtime.lifecycle.scope.borrow_mut() = ScopeBinding::Checked(scope);
         Ok(())
     }
 
@@ -370,7 +395,7 @@ impl FacetEnvironment {
             .assert_setting_up("provide services")?;
         implementation.validate_publications()?;
         implementation.claim_states(
-            &self.runtime.lifecycle.scope.borrow(),
+            self.runtime.lifecycle.scope.borrow().scope(),
             &self.runtime.lifecycle.publication_owner,
         )?;
         self.runtime
@@ -479,11 +504,20 @@ impl FacetEnvironment {
                 local: service.local,
             });
         let slots = self.slots.clone();
+        let lifecycle = self.weak_lifecycle();
         let base_access = weak_service_access(&self.runtime.lifecycle, &self.runtime.facet_id);
         let service = service.clone();
         let observe: Observation = Box::new(move || {
+            let gated_handler: crate::types::KeyedViewHandler = {
+                let lifecycle = lifecycle.clone();
+                Rc::new(move |view, context| {
+                    if lifecycle.assert_active().is_ok() {
+                        handler(view, context);
+                    }
+                })
+            };
             let stopped = Rc::new(Cell::new(false));
-            let stop = slots.observe(&service, base_access, handler)?;
+            let stop = slots.observe(&service, base_access, gated_handler)?;
             Ok(sync_disposal(move || {
                 if stopped.get() {
                     return Ok(());
@@ -650,7 +684,7 @@ impl StagedServiceSpawner {
             )));
         };
         lifecycle.assert_active("spawn service instances")?;
-        lifecycle.scope.borrow().assert_live()?;
+        lifecycle.scope.borrow().scope().assert_live()?;
         if let Some(contract) = self.contract.borrow().as_ref() {
             contract.check(&implementation)?;
         }
@@ -673,7 +707,7 @@ impl StagedServiceSpawner {
             )));
         }
         let identity = Rc::new(());
-        implementation.claim_states(&lifecycle.scope.borrow(), &identity)?;
+        implementation.claim_states(lifecycle.scope.borrow().scope(), &identity)?;
         let implementation = Rc::new(implementation);
         let release = {
             let installer = self.installer.borrow();
@@ -1743,8 +1777,15 @@ impl FacetKernel {
             let binding = source.open(crate::types::RemoteServiceSourceOpenOptions {
                 services,
                 assert_access: {
-                    let core = self.core.clone();
-                    Rc::new(move || assert_service_target_access(&core))
+                    let core = Rc::downgrade(&self.core);
+                    Rc::new(move || {
+                        let Some(core) = core.upgrade() else {
+                            return Err(ChordError::Message(
+                                "Facet service targets cannot be used during dead".to_string(),
+                            ));
+                        };
+                        assert_service_target_access(&core)
+                    })
                 },
                 on_error: self.core.on_error.clone(),
             });
@@ -2274,10 +2315,10 @@ fn validate_domain_edges(
     providers: &[(String, Rc<RuntimeRecord>)],
 ) -> Result<(), ChordError> {
     for (consumer_id, consumer) in consumers {
-        let consumer_domain = consumer.lifecycle.scope.borrow().domain();
+        let consumer_domain = consumer.lifecycle.scope.borrow().scope().domain();
         for requirement in consumer.requires.borrow().iter() {
             for (provider_id, provider) in providers {
-                let provider_domain = provider.lifecycle.scope.borrow().domain();
+                let provider_domain = provider.lifecycle.scope.borrow().scope().domain();
                 for provision in provider.provisions.borrow().iter() {
                     if provision.service().id != requirement.service_id {
                         continue;

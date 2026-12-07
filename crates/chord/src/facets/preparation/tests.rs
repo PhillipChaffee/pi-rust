@@ -13,7 +13,7 @@ use crate::handle::{
     ServiceImplementation, ServiceView, StateMemberView, no_error_reporter, sync_disposal,
     sync_method,
 };
-use crate::services::state::StateSnapshot;
+use crate::services::state::{PublicationCommit, StatePublication, StateSnapshot};
 use crate::test_support::{js, ok, some};
 use crate::types::{
     KeyedViewHandler, RemoteServiceSource, RemoteServiceSourceOpenOptions, RemoteServices,
@@ -37,7 +37,6 @@ struct WakerCell(std::sync::atomic::AtomicBool, AbortSignal);
 
 impl Wake for WakerCell {
     fn wake(self: Arc<Self>) {
-        // Verifies AbortSignal drops its lock before waking registered wakers.
         self.0
             .store(self.1.aborted(), std::sync::atomic::Ordering::SeqCst);
     }
@@ -112,6 +111,44 @@ struct WeakRuntimeFixture {
     weak_runtime: WeakFacetRuntime,
     strong_runtime: Option<FacetRuntime>,
     retained_view: ServiceView,
+    setup_input: IncomingState,
+    runtime_input: IncomingState,
+    external_provider: Option<crate::services::provider::RemoteServiceProvider>,
+    external_binding_view: Option<ServiceView>,
+}
+
+struct LoopbackExternalSource {
+    provider: crate::services::provider::RemoteServiceProvider,
+    opened: Rc<RefCell<Option<crate::consumer::RemoteServiceBinding>>>,
+}
+
+impl RemoteServiceSource for LoopbackExternalSource {
+    fn accepts_unavailable_services(&self) -> bool {
+        false
+    }
+
+    fn catalogue(
+        &self,
+        _context: Context,
+    ) -> LocalBoxFuture<Result<Vec<ServiceCatalogueEntry>, ChordError>> {
+        boxed(std::future::ready(Ok(self.provider.catalogue().to_vec())))
+    }
+
+    fn open(&self, options: RemoteServiceSourceOpenOptions) -> Rc<dyn RemoteServices> {
+        let binding = ok(crate::consumer::create_remote_service_binding(
+            crate::consumer::RemoteServiceBindingOptions {
+                services: options.services,
+                transport: crate::services::loopback::create_loopback_service_transport(
+                    &self.provider,
+                ),
+                bound: true,
+                on_error: options.on_error,
+                assert_access: Some(options.assert_access),
+            },
+        ));
+        *self.opened.borrow_mut() = Some(binding.clone());
+        Rc::new(binding)
+    }
 }
 
 fn base_provider_facet(service: Service) -> FacetDef {
@@ -144,10 +181,135 @@ fn install_proxy_handles(
     view
 }
 
-async fn setup_weak_runtime_fixture(keep_strong: bool) -> WeakRuntimeFixture {
+struct ExternalBindingSetup {
+    service: Service,
+    provider: crate::services::provider::RemoteServiceProvider,
+    source: Rc<dyn RemoteServiceSource>,
+    opened: Rc<RefCell<Option<crate::consumer::RemoteServiceBinding>>>,
+}
+
+fn setup_external_binding() -> ExternalBindingSetup {
+    let service = ok(define_service("test.weak.external"));
+    let provider = ok(crate::services::provider::RemoteServiceProvider::new(vec![
+        crate::services::provider::singleton_definition(service.clone()),
+    ]));
+    ok(provider.provide(&service, read_impl("external-ok")));
+    let opened = Rc::new(RefCell::new(None));
+    let source = Rc::new(LoopbackExternalSource {
+        provider: provider.clone(),
+        opened: Rc::clone(&opened),
+    });
+    ExternalBindingSetup {
+        service,
+        provider,
+        source,
+        opened,
+    }
+}
+
+struct ProxyFixtureSlots {
+    weak: Rc<RefCell<Option<WeakFacetRuntime>>>,
+    strong: Rc<RefCell<Option<FacetRuntime>>>,
+    view: Rc<RefCell<Option<ServiceView>>>,
+    runtime_input: Rc<RefCell<Option<IncomingState>>>,
+}
+
+struct ProxyFacetSpec {
+    base_service: Service,
+    keyed_service: Service,
+    external_service: Option<Service>,
+    setup_state: PublishedState,
+    keep_strong: bool,
+}
+
+fn build_proxy_facet(
+    proxy: &Rc<OwnedProxy>,
+    spec: ProxyFacetSpec,
+    slots: &ProxyFixtureSlots,
+) -> FacetDef {
+    let weak_proxy = Rc::downgrade(proxy);
+    let keep_strong = spec.keep_strong;
+    let mut declarations = vec![
+        Declaration::Own(sync_disposal({
+            let proxy = Rc::clone(proxy);
+            move || {
+                let _keep_owned = &proxy;
+                Ok(())
+            }
+        })),
+        Declaration::Use {
+            slot: UseSlot(0),
+            service: spec.base_service,
+        },
+        Declaration::State {
+            slot: StateSlot(0),
+            state: spec.setup_state,
+        },
+        Declaration::ProvideMany {
+            slot: SpawnerSlot(0),
+            service: spec.keyed_service.clone(),
+            contract: ok(InstanceContract::new(vec![(
+                "read".into(),
+                PreparedMemberKind::Method,
+            )])),
+        },
+        Declaration::Observe {
+            service: spec.keyed_service,
+            handler: Rc::new({
+                let weak_proxy = weak_proxy.clone();
+                move |_runtime, view, _context| {
+                    if let Some(proxy) = weak_proxy.upgrade() {
+                        proxy.state.borrow_mut().observed_view = Some(view);
+                    }
+                }
+            }),
+        },
+        Declaration::Activate(Box::new({
+            let weak_slot = Rc::clone(&slots.weak);
+            let strong_slot = Rc::clone(&slots.strong);
+            let view_slot = Rc::clone(&slots.view);
+            let runtime_input_slot = Rc::clone(&slots.runtime_input);
+            move |runtime| {
+                let weak = runtime.downgrade();
+                assert!(!runtime.retirement_signal().aborted());
+                assert!(format!("{weak:?}").starts_with("WeakFacetRuntime"));
+                assert!(format!("{runtime:?}").contains("WeakFacetLifecycle"));
+                *weak_slot.borrow_mut() = Some(weak.clone());
+                if keep_strong {
+                    *strong_slot.borrow_mut() = Some(runtime.clone());
+                }
+                *runtime_input_slot.borrow_mut() = Some(ok(
+                    runtime.incoming_state(base_snapshot(10, "runtime"), no_error_reporter())
+                ));
+                if let Some(proxy) = weak_proxy.upgrade() {
+                    *view_slot.borrow_mut() = Some(install_proxy_handles(&proxy, &runtime, weak));
+                }
+                boxed(async { Ok(()) })
+            }
+        })),
+    ];
+    if let Some(service) = spec.external_service {
+        declarations.push(Declaration::Use {
+            slot: UseSlot(1),
+            service,
+        });
+    }
+    ok(FacetDef::planned(
+        "proxy-facet",
+        proxy.scope.clone(),
+        FacetPlan::new(declarations),
+    ))
+}
+
+async fn setup_weak_runtime_fixture(keep_strong: bool, with_external: bool) -> WeakRuntimeFixture {
     let base_service = ok(define_service("test.weak.base"));
     let keyed_service = ok(define_local_service("test.weak.keyed"));
     let base_provider = base_provider_facet(base_service.clone());
+    let external = with_external.then(setup_external_binding);
+    let service_sources = external
+        .as_ref()
+        .map(|setup| vec![Rc::clone(&setup.source)])
+        .unwrap_or_default();
 
     let scope = FacetScope::new(ExecutionDomain::isolated());
     let signal = scope.retirement_signal();
@@ -159,77 +321,29 @@ async fn setup_weak_runtime_fixture(keep_strong: bool) -> WeakRuntimeFixture {
         signal: signal.clone(),
         state: RefCell::new(ProxyState::default()),
     });
-    let weak_proxy = Rc::downgrade(&proxy);
-    let weak_slot: Rc<RefCell<Option<WeakFacetRuntime>>> = Rc::new(RefCell::new(None));
-    let strong_slot: Rc<RefCell<Option<FacetRuntime>>> = Rc::new(RefCell::new(None));
-    let view_slot: Rc<RefCell<Option<ServiceView>>> = Rc::new(RefCell::new(None));
-
-    let planned = ok(FacetDef::planned(
-        "proxy-facet",
-        scope.clone(),
-        FacetPlan::new(vec![
-            Declaration::Own(sync_disposal({
-                let proxy = Rc::clone(&proxy);
-                move || {
-                    let _keep_owned = &proxy;
-                    Ok(())
-                }
-            })),
-            Declaration::Use {
-                slot: UseSlot(0),
-                service: base_service,
-            },
-            Declaration::State {
-                slot: StateSlot(0),
-                state: setup_input.source(),
-            },
-            Declaration::ProvideMany {
-                slot: SpawnerSlot(0),
-                service: keyed_service.clone(),
-                contract: ok(InstanceContract::new(vec![(
-                    "read".into(),
-                    PreparedMemberKind::Method,
-                )])),
-            },
-            Declaration::Observe {
-                service: keyed_service,
-                handler: Rc::new({
-                    let weak_proxy = weak_proxy.clone();
-                    move |_runtime, view, _context| {
-                        if let Some(proxy) = weak_proxy.upgrade() {
-                            proxy.state.borrow_mut().observed_view = Some(view);
-                        }
-                    }
-                }),
-            },
-            Declaration::Activate(Box::new({
-                let weak_slot = Rc::clone(&weak_slot);
-                let strong_slot = Rc::clone(&strong_slot);
-                let view_slot = Rc::clone(&view_slot);
-                move |runtime| {
-                    let weak = runtime.downgrade();
-                    assert!(!runtime.retirement_signal().aborted());
-                    assert!(format!("{weak:?}").starts_with("WeakFacetRuntime"));
-                    assert!(format!("{runtime:?}").contains("WeakFacetLifecycle"));
-                    *weak_slot.borrow_mut() = Some(weak.clone());
-                    if keep_strong {
-                        *strong_slot.borrow_mut() = Some(runtime.clone());
-                    }
-                    if let Some(proxy) = weak_proxy.upgrade() {
-                        *view_slot.borrow_mut() =
-                            Some(install_proxy_handles(&proxy, &runtime, weak));
-                    }
-                    boxed(async { Ok(()) })
-                }
-            })),
-        ]),
-    ));
+    let slots = ProxyFixtureSlots {
+        weak: Rc::new(RefCell::new(None)),
+        strong: Rc::new(RefCell::new(None)),
+        view: Rc::new(RefCell::new(None)),
+        runtime_input: Rc::new(RefCell::new(None)),
+    };
+    let planned = build_proxy_facet(
+        &proxy,
+        ProxyFacetSpec {
+            base_service,
+            keyed_service,
+            external_service: external.as_ref().map(|setup| setup.service.clone()),
+            setup_state: setup_input.source(),
+            keep_strong,
+        },
+        &slots,
+    );
     assert!(!scope.is_attached());
     drop(proxy);
 
     let host = ok(create_facet_host(FacetKernelOptions {
         facets: vec![base_provider, planned],
-        service_sources: vec![],
+        service_sources,
         on_error: no_error_reporter(),
     })
     .await);
@@ -237,20 +351,123 @@ async fn setup_weak_runtime_fixture(keep_strong: bool) -> WeakRuntimeFixture {
     assert!(!scope.is_retired());
     assert!(!dropped.get());
 
+    let (external_provider, external_binding_view) = match external {
+        Some(setup) => {
+            let binding = some(setup.opened.borrow_mut().take());
+            (
+                Some(setup.provider),
+                Some(ok(binding.use_service(&setup.service))),
+            )
+        }
+        None => (None, None),
+    };
+
     WeakRuntimeFixture {
         host,
         scope,
         signal,
         dropped,
-        weak_runtime: some(weak_slot.borrow_mut().take()),
-        strong_runtime: strong_slot.borrow_mut().take(),
-        retained_view: some(view_slot.borrow_mut().take()),
+        weak_runtime: some(slots.weak.borrow_mut().take()),
+        strong_runtime: slots.strong.borrow_mut().take(),
+        retained_view: some(slots.view.borrow_mut().take()),
+        setup_input,
+        runtime_input: some(slots.runtime_input.borrow_mut().take()),
+        external_provider,
+        external_binding_view,
+    }
+}
+
+async fn assert_host_drop_retires_scope_and_fences_handles(fixture: WeakRuntimeFixture) {
+    let WeakRuntimeFixture {
+        host,
+        scope,
+        signal,
+        dropped,
+        weak_runtime,
+        retained_view,
+        setup_input,
+        runtime_input,
+        external_provider,
+        external_binding_view,
+        ..
+    } = fixture;
+
+    let mut wait = signal.wait();
+    let tracker = Arc::new(WakerCell(
+        std::sync::atomic::AtomicBool::new(false),
+        signal.clone(),
+    ));
+    let waker = Waker::from(Arc::clone(&tracker));
+    let mut cx = TaskContext::from_waker(&waker);
+    assert_eq!(std::pin::pin!(&mut wait).poll(&mut cx), Poll::Pending);
+
+    drop(host);
+    assert!(
+        dropped.get(),
+        "dropping host releases owned proxy without reference cycles"
+    );
+    assert!(weak_runtime.upgrade().is_none());
+    assert!(scope.is_retired());
+    assert!(signal.aborted());
+    assert!(
+        tracker.0.load(std::sync::atomic::Ordering::SeqCst),
+        "dropping host synchronously wakes retirement signal waiters"
+    );
+    assert_eq!(
+        std::pin::pin!(&mut wait).poll(&mut cx),
+        Poll::Ready(AbortReason::Caller(
+            "Facet publication scope is retired".into()
+        ))
+    );
+    assert!(matches!(
+        setup_input.accept_with_status(
+            &StatePublication {
+                sequence: 2,
+                ops: vec![Op::Replace(js("late-setup"))],
+            },
+            &background_context(),
+        ),
+        PublicationCommit::Rejected(_)
+    ));
+    assert!(matches!(
+        runtime_input.accept_with_status(
+            &StatePublication {
+                sequence: 11,
+                ops: vec![Op::Replace(js("late-runtime"))],
+            },
+            &background_context(),
+        ),
+        PublicationCommit::Rejected(_)
+    ));
+    let Err(error) = retained_view
+        .call("read", vec![], background_context())
+        .await
+    else {
+        unreachable!("retained view rejects after host drop")
+    };
+    assert!(error.to_string().contains("cannot be used while dead"));
+
+    if let Some(external_view) = external_binding_view {
+        let Err(error) = external_view
+            .call("read", vec![], background_context())
+            .await
+        else {
+            unreachable!("external binding access guard rejects after host drop")
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("Facet service targets cannot be used during dead")
+        );
+    }
+    if let Some(provider) = external_provider {
+        ok(provider.dispose());
     }
 }
 
 #[tokio::test]
 async fn weak_facet_runtime_drops_without_cycles_on_host_drop() {
-    let fixture = setup_weak_runtime_fixture(false).await;
+    let fixture = setup_weak_runtime_fixture(false, false).await;
     let upgraded = some(fixture.weak_runtime.upgrade());
     assert_eq!(ok(upgraded.state(StateSlot(0))).value(), Some(js("setup")));
     let active_view = ok(upgraded.service(UseSlot(0)));
@@ -261,25 +478,25 @@ async fn weak_facet_runtime_drops_without_cycles_on_host_drop() {
     drop(active_view);
     drop(upgraded);
 
-    drop(fixture.host);
-    assert!(
-        fixture.dropped.get(),
-        "dropping host releases owned proxy without reference cycles"
+    assert_host_drop_retires_scope_and_fences_handles(fixture).await;
+}
+
+#[tokio::test]
+async fn host_drop_with_external_binding_retires_scope_and_fences_external_access() {
+    let fixture = setup_weak_runtime_fixture(false, true).await;
+    let external_view = some(fixture.external_binding_view.as_ref());
+    assert_eq!(
+        ok(external_view
+            .call("read", vec![], background_context())
+            .await),
+        Some(js("external-ok"))
     );
-    assert!(fixture.weak_runtime.upgrade().is_none());
-    let Err(error) = fixture
-        .retained_view
-        .call("read", vec![], background_context())
-        .await
-    else {
-        unreachable!("retained view rejects after host drop")
-    };
-    assert!(error.to_string().contains("cannot be used while dead"));
+    assert_host_drop_retires_scope_and_fences_handles(fixture).await;
 }
 
 #[tokio::test]
 async fn weak_facet_runtime_clears_and_strong_runtime_rejects_after_dispose() {
-    let mut fixture = setup_weak_runtime_fixture(true).await;
+    let mut fixture = setup_weak_runtime_fixture(true, false).await;
     ok(fixture.host.dispose().await);
     assert!(fixture.scope.is_retired());
     assert!(fixture.signal.aborted());
@@ -377,18 +594,28 @@ async fn stale_observer_callback_after_disposal_skips_dropped_runtime() {
         captured: Rc::clone(&captured),
     });
     let invocations = Rc::new(Cell::new(0_u32));
+    let strong_runtime: Rc<RefCell<Option<FacetRuntime>>> = Rc::new(RefCell::new(None));
     let facet = ok(FacetDef::planned(
         "observer",
         FacetScope::new(ExecutionDomain::isolated()),
-        FacetPlan::new(vec![Declaration::Observe {
-            service: keyed.clone(),
-            handler: Rc::new({
-                let invocations = Rc::clone(&invocations);
-                move |_runtime, _view, _context| {
-                    invocations.set(invocations.get() + 1);
+        FacetPlan::new(vec![
+            Declaration::Observe {
+                service: keyed.clone(),
+                handler: Rc::new({
+                    let invocations = Rc::clone(&invocations);
+                    move |_runtime, _view, _context| {
+                        invocations.set(invocations.get() + 1);
+                    }
+                }),
+            },
+            Declaration::Activate(Box::new({
+                let strong_runtime = Rc::clone(&strong_runtime);
+                move |runtime| {
+                    *strong_runtime.borrow_mut() = Some(runtime);
+                    boxed(async { Ok(()) })
                 }
-            }),
-        }]),
+            })),
+        ]),
     ));
     let host = ok(create_facet_host(FacetKernelOptions {
         facets: vec![facet],
@@ -396,6 +623,7 @@ async fn stale_observer_callback_after_disposal_skips_dropped_runtime() {
         on_error: no_error_reporter(),
     })
     .await);
+    let retained_runtime = some(strong_runtime.borrow_mut().take());
     ok(host.dispose().await);
 
     let handler = some(captured.borrow_mut().take());
@@ -407,6 +635,230 @@ async fn stale_observer_callback_after_disposal_skips_dropped_runtime() {
     assert_eq!(
         invocations.get(),
         0,
+        "retained strong runtime must not admit observer delivery after disposal"
+    );
+
+    drop(retained_runtime);
+    handler(
+        slot.view(crate::handle::allow_access()),
+        background_context(),
+    );
+    assert_eq!(
+        invocations.get(),
+        0,
         "dropped weak runtime skips late observer delivery"
     );
+}
+
+fn cutover_replacement_pair(dep: &Service, keyed: &Service) -> Vec<FacetDef> {
+    let observer_v2 = ok(FacetDef::planned(
+        "observer",
+        FacetScope::new(ExecutionDomain::isolated()),
+        FacetPlan::new(vec![
+            Declaration::Provide {
+                service: dep.clone(),
+                implementation: read_impl("dep-v2"),
+            },
+            Declaration::Observe {
+                service: keyed.clone(),
+                handler: Rc::new(|_, _, _| {}),
+            },
+        ]),
+    ));
+    let blocker_v2 = ok(FacetDef::planned(
+        "blocker",
+        FacetScope::new(ExecutionDomain::isolated()),
+        FacetPlan::new(vec![Declaration::Use {
+            slot: UseSlot(0),
+            service: dep.clone(),
+        }]),
+    ));
+    vec![observer_v2, blocker_v2]
+}
+
+fn blocking_teardown_facet(
+    dep: &Service,
+    release_teardown: &Rc<tokio::sync::Notify>,
+    teardown_entered: &Rc<Cell<bool>>,
+) -> FacetDef {
+    ok(FacetDef::planned(
+        "blocker",
+        FacetScope::new(ExecutionDomain::isolated()),
+        FacetPlan::new(vec![
+            Declaration::Use {
+                slot: UseSlot(0),
+                service: dep.clone(),
+            },
+            Declaration::Deactivate(Box::new({
+                let release_teardown = Rc::clone(release_teardown);
+                let teardown_entered = Rc::clone(teardown_entered);
+                move || {
+                    let release_teardown = Rc::clone(&release_teardown);
+                    let teardown_entered = Rc::clone(&teardown_entered);
+                    boxed(async move {
+                        teardown_entered.set(true);
+                        release_teardown.notified().await;
+                        Ok(())
+                    })
+                }
+            })),
+        ]),
+    ))
+}
+
+#[tokio::test]
+async fn cutover_retired_observer_skips_late_callback_before_teardown_drains() {
+    let keyed = ok(define_service("test.cutover.stale.keyed"));
+    let dep = ok(define_service("test.cutover.stale.dep"));
+    let captured = Rc::new(RefCell::new(None));
+    let source = Rc::new(StaleObserverSource {
+        service: keyed.clone(),
+        captured: Rc::clone(&captured),
+    });
+
+    let observer_v1_scope = FacetScope::new(ExecutionDomain::isolated());
+    let observer_v1_weak: Rc<RefCell<Option<WeakFacetRuntime>>> = Rc::new(RefCell::new(None));
+    let observer_v1_disposed = Rc::new(Cell::new(false));
+    let invocations = Rc::new(Cell::new(0_u32));
+    let observer_v1 = ok(FacetDef::planned(
+        "observer",
+        observer_v1_scope.clone(),
+        FacetPlan::new(vec![
+            Declaration::Provide {
+                service: dep.clone(),
+                implementation: read_impl("dep-v1"),
+            },
+            Declaration::Observe {
+                service: keyed.clone(),
+                handler: Rc::new({
+                    let invocations = Rc::clone(&invocations);
+                    move |_runtime, _view, _context| {
+                        invocations.set(invocations.get() + 1);
+                    }
+                }),
+            },
+            Declaration::Activate(Box::new({
+                let observer_v1_weak = Rc::clone(&observer_v1_weak);
+                move |runtime| {
+                    *observer_v1_weak.borrow_mut() = Some(runtime.downgrade());
+                    boxed(async { Ok(()) })
+                }
+            })),
+            Declaration::Deactivate(Box::new({
+                let observer_v1_disposed = Rc::clone(&observer_v1_disposed);
+                move || {
+                    observer_v1_disposed.set(true);
+                    boxed(async { Ok(()) })
+                }
+            })),
+        ]),
+    ));
+
+    let release_teardown = Rc::new(tokio::sync::Notify::new());
+    let teardown_entered = Rc::new(Cell::new(false));
+    let blocker_v1 = blocking_teardown_facet(&dep, &release_teardown, &teardown_entered);
+
+    let host = ok(create_facet_host(FacetKernelOptions {
+        facets: vec![blocker_v1, observer_v1],
+        service_sources: vec![source],
+        on_error: no_error_reporter(),
+    })
+    .await);
+    let observer_v1_handler = some(captured.borrow_mut().take());
+
+    let reload = boxed({
+        let host = host.clone();
+        let replacements = cutover_replacement_pair(&dep, &keyed);
+        async move { host.reload(replacements).await }
+    });
+    let Err(pending_reload) = crate::future::drive_once(reload) else {
+        unreachable!("reload parks while blocker_v1 awaits teardown")
+    };
+    assert!(teardown_entered.get());
+    assert!(!observer_v1_disposed.get());
+    assert!(observer_v1_scope.is_retired());
+    assert!(some(observer_v1_weak.borrow().as_ref()).upgrade().is_some());
+
+    let slot = crate::handle::ServiceSlot::new(&keyed.id);
+    observer_v1_handler(
+        slot.view(crate::handle::allow_access()),
+        background_context(),
+    );
+    assert_eq!(
+        invocations.get(),
+        0,
+        "cutover-retired lifecycle must fence observation callbacks before draining starts"
+    );
+
+    release_teardown.notify_one();
+    ok(pending_reload.await);
+    assert!(observer_v1_disposed.get());
+    ok(host.dispose().await);
+}
+
+#[tokio::test]
+async fn immediately_ready_keyed_observer_can_own_cleanup_once() {
+    let keyed = ok(define_local_service("test.ready.observer.own"));
+    let reported_errors = Rc::new(RefCell::new(Vec::<ChordError>::new()));
+    let observed = Rc::new(Cell::new(0_u32));
+    let cleanups = Rc::new(Cell::new(0_u32));
+
+    let provider = ok(FacetDef::planned(
+        "provider",
+        FacetScope::new(ExecutionDomain::isolated()),
+        FacetPlan::new(vec![
+            Declaration::ProvideMany {
+                slot: SpawnerSlot(0),
+                service: keyed.clone(),
+                contract: ok(InstanceContract::new(vec![(
+                    "read".into(),
+                    PreparedMemberKind::Method,
+                )])),
+            },
+            Declaration::Activate(Box::new(|runtime| {
+                let _lease = ok(runtime.spawn(SpawnerSlot(0), "existing", read_impl("ready")));
+                boxed(async { Ok(()) })
+            })),
+        ]),
+    ));
+
+    let watcher = ok(FacetDef::planned(
+        "observer",
+        FacetScope::new(ExecutionDomain::isolated()),
+        FacetPlan::new(vec![Declaration::Observe {
+            service: keyed,
+            handler: Rc::new({
+                let observed = Rc::clone(&observed);
+                let cleanups = Rc::clone(&cleanups);
+                move |runtime, _view, _context| {
+                    observed.set(observed.get() + 1);
+                    let cleanups = Rc::clone(&cleanups);
+                    ok(runtime.own(sync_disposal(move || {
+                        cleanups.set(cleanups.get() + 1);
+                        Ok(())
+                    })));
+                }
+            }),
+        }]),
+    ));
+
+    let host = ok(create_facet_host(FacetKernelOptions {
+        facets: vec![watcher, provider],
+        service_sources: vec![],
+        on_error: Rc::new({
+            let reported_errors = Rc::clone(&reported_errors);
+            move |error| reported_errors.borrow_mut().push(error.clone())
+        }),
+    })
+    .await);
+    assert!(
+        reported_errors.borrow().is_empty(),
+        "immediately ready observer must not panic on RefCell reborrow: {:?}",
+        reported_errors.borrow()
+    );
+    assert_eq!(observed.get(), 1);
+    assert_eq!(cleanups.get(), 0);
+
+    ok(host.dispose().await);
+    assert_eq!(cleanups.get(), 1);
 }

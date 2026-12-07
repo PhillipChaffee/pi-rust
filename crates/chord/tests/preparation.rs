@@ -2564,7 +2564,6 @@ async fn cutover_retires_attached_scopes_and_fences_handles_before_teardown_drai
         "provider_v1 has not started disposing yet"
     );
 
-    // Cutover already retired both replaced scopes and fenced every access path.
     assert!(provider_v1_scope.is_retired());
     assert!(consumer_v1_scope.is_retired());
     assert!(provider_v1_signal.aborted());
@@ -2645,7 +2644,6 @@ async fn cutover_retires_attached_scopes_and_fences_handles_before_teardown_drai
     );
     assert!(matches!(late_commit, PublicationCommit::Rejected(_)));
 
-    // Unchanged sibling in the same ExecutionDomain stays live during cutover.
     assert!(!sibling_scope.is_retired());
     assert!(!sibling_signal.aborted());
     let sibling_handle = sibling_view
@@ -2735,7 +2733,6 @@ async fn setup_state_slot_can_back_first_keyed_instance_and_refuses_second_owner
                         let keyed_state = runtime.state(StateSlot(0))?;
                         assert_eq!(keyed_state.value(), Some(text("from-setup")));
 
-                        // First keyed instance claims the unclaimed setup state slot.
                         let lease = runtime.spawn(
                             SpawnerSlot(0),
                             "first",
@@ -2763,7 +2760,6 @@ async fn setup_state_slot_can_back_first_keyed_instance_and_refuses_second_owner
                             Some(text("published"))
                         );
 
-                        // A second independently retiring keyed instance is refused.
                         let second_error = runtime
                             .spawn(
                                 SpawnerSlot(0),
@@ -2777,7 +2773,6 @@ async fn setup_state_slot_can_back_first_keyed_instance_and_refuses_second_owner
                                 .contains("independently retiring owner")
                         );
 
-                        // A setup state already claimed by Provide cannot back a keyed instance.
                         let singleton_state = runtime.state(StateSlot(1))?;
                         let singleton_conflict = runtime
                             .spawn(
@@ -2792,7 +2787,6 @@ async fn setup_state_slot_can_back_first_keyed_instance_and_refuses_second_owner
                                 .contains("independently retiring owner")
                         );
 
-                        // Closing the first instance retires its publication and refuses reuse.
                         lease.close()?;
                         assert!(matches!(
                             setup_keyed_input.accept_with_status(
@@ -2909,7 +2903,6 @@ fn incoming_state_accepted_delivery_failure_preserves_revision_for_next_batch() 
     ));
     assert_eq!(ingress.source().value(), Some(text("eleven")));
 
-    // Revision 11 committed despite delivery failure, so revision 12 succeeds next.
     let second = ingress.accept_with_status(
         &StatePublication {
             sequence: 12,
@@ -2927,7 +2920,6 @@ fn incoming_state_accepted_delivery_failure_preserves_revision_for_next_batch() 
     assert_eq!(ingress.source().value(), Some(text("twelve")));
     assert_eq!(healthy_sequences.borrow().as_slice(), &[11, 12]);
 
-    // Retrying revision 12 is rejected as a duplicate sequence.
     let retry = ingress.accept_with_status(
         &StatePublication {
             sequence: 12,

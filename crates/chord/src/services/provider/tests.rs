@@ -198,25 +198,22 @@ fn spawn_emission_failure_aggregates_close_error_without_orphaning_key() {
     ok(provider.dispose());
 }
 
-#[test]
-fn spawn_emission_failure_preserves_reentrant_replacement_for_same_key() {
-    let service = ok(define_service("test.spawn.reentrant"));
-    let provider = keyed_provider(&service);
-    let registration = ok(provider.registration(&service.id, ServiceMode::Keyed));
-    let observed = Rc::new(RefCell::new(Vec::<ServiceProviderUpdate>::new()));
-    let replacement_close: Rc<RefCell<Option<CloseFn>>> = Rc::new(RefCell::new(None));
-
-    // Subscriber 1 closes generation 1 during its Spawned delivery and spawns a
-    // generation-2 replacement under the same key before Subscriber 2 fails.
-    let replacer = ok(provider.subscribe(
+fn subscribe_reentrant_replacer(
+    provider: &RemoteServiceProvider,
+    service: &Service,
+    registration: &Rc<RefCell<Registration>>,
+    observed: &Rc<RefCell<Vec<ServiceProviderUpdate>>>,
+    replacement_close: &Rc<RefCell<Option<CloseFn>>>,
+) -> ServiceSubscription {
+    let sub = ok(provider.subscribe(
         &service.id,
         ServiceMode::Keyed,
         Rc::new({
             let provider = provider.clone();
             let service = service.clone();
-            let registration = Rc::clone(&registration);
-            let observed = Rc::clone(&observed);
-            let replacement_close = Rc::clone(&replacement_close);
+            let registration = Rc::clone(registration);
+            let observed = Rc::clone(observed);
+            let replacement_close = Rc::clone(replacement_close);
             move |update, _| {
                 observed.borrow_mut().push(update.clone());
                 if let ServiceProviderUpdate::Spawned { instance } = update
@@ -225,28 +222,74 @@ fn spawn_emission_failure_preserves_reentrant_replacement_for_same_key() {
                             key: "same".into(),
                             generation: 1,
                         })
-                {
-                    let gen1 = registration
+                    && let Some(gen1) = registration
                         .borrow()
                         .instances
                         .iter()
-                        .find(|(k, _)| k == "same")
-                        .map(|(_, entry)| Rc::clone(entry));
-                    if let Some(gen1) = gen1 {
-                        ok(close_keyed_instance(&registration, &gen1));
-                        let state = replicated_state(js("replacement"));
-                        let close = ok(provider.spawn(
-                            &service,
-                            "same",
-                            stateful_instance("replacement", &state),
-                        ));
-                        *replacement_close.borrow_mut() = Some(Box::new(close));
-                    }
+                        .find(|entry| entry.address.key == "same")
+                        .cloned()
+                {
+                    ok(close_keyed_instance(&registration, &gen1));
+                    let state = replicated_state(js("replacement"));
+                    let close = ok(provider.spawn(
+                        &service,
+                        "same",
+                        stateful_instance("replacement", &state),
+                    ));
+                    *replacement_close.borrow_mut() = Some(Box::new(close));
                 }
             }
         }),
     ));
-    ok((replacer.activate)());
+    ok((sub.activate)());
+    sub
+}
+
+async fn attach_loopback_observer(
+    provider: &RemoteServiceProvider,
+    service: &Service,
+) -> (
+    crate::consumer::RemoteServiceBinding,
+    Unsubscribe,
+    Rc<RefCell<Vec<(crate::handle::ServiceView, Context)>>>,
+) {
+    let binding = ok(crate::consumer::create_remote_service_binding(
+        crate::consumer::RemoteServiceBindingOptions {
+            services: vec![service.clone()],
+            transport: crate::services::loopback::create_loopback_service_transport(provider),
+            bound: true,
+            on_error: crate::handle::no_error_reporter(),
+            assert_access: None,
+        },
+    ));
+    let views: Rc<RefCell<Vec<(crate::handle::ServiceView, Context)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let stop = ok(binding.observe(
+        service,
+        Rc::new({
+            let views = Rc::clone(&views);
+            move |view, context| views.borrow_mut().push((view, context))
+        }),
+    ));
+    ok(binding.ready(background_context()).await);
+    (binding, stop, views)
+}
+
+#[tokio::test]
+async fn spawn_emission_failure_preserves_reentrant_replacement_for_same_key() {
+    let service = ok(define_service("test.spawn.reentrant"));
+    let provider = keyed_provider(&service);
+    let registration = ok(provider.registration(&service.id, ServiceMode::Keyed));
+    let observed = Rc::new(RefCell::new(Vec::<ServiceProviderUpdate>::new()));
+    let replacement_close: Rc<RefCell<Option<CloseFn>>> = Rc::new(RefCell::new(None));
+
+    let _replacer = subscribe_reentrant_replacer(
+        &provider,
+        &service,
+        &registration,
+        &observed,
+        &replacement_close,
+    );
 
     #[expect(
         clippy::panic,
@@ -269,6 +312,9 @@ fn spawn_emission_failure_preserves_reentrant_replacement_for_same_key() {
     ));
     ok((failing.activate)());
 
+    let (binding, stop_loopback, loopback_views) =
+        attach_loopback_observer(&provider, &service).await;
+
     let gen1_state = replicated_state(js("gen1"));
     let Err(error) = provider.spawn(&service, "same", stateful_instance("gen1", &gen1_state))
     else {
@@ -289,8 +335,98 @@ fn spawn_emission_failure_preserves_reentrant_replacement_for_same_key() {
         Some(js("replacement"))
     );
 
+    let views = loopback_views.borrow().clone();
+    assert_eq!(
+        views.len(),
+        2,
+        "loopback observer sees gen-1 then replacement gen-2 in causal order"
+    );
+    assert!(
+        views[0]
+            .1
+            .abort_signal()
+            .is_some_and(|signal| signal.aborted()),
+        "generation 1 view is closed before generation 2 installs"
+    );
+    assert!(
+        !views[1]
+            .1
+            .abort_signal()
+            .is_some_and(|signal| signal.aborted()),
+        "generation 2 view remains live on the loopback consumer"
+    );
+    assert_eq!(
+        ok(views[1].0.call("read", vec![], background_context()).await),
+        Some(js("replacement"))
+    );
+
+    stop_loopback();
+    ok(binding.dispose(background_context()).await);
     if let Some(close) = replacement_close.borrow_mut().take() {
         ok(close());
     }
+    ok(provider.dispose());
+}
+
+#[tokio::test]
+async fn queued_reentrant_spawn_failure_rolls_back_replacement_in_order() {
+    let service = ok(define_service("test.spawn.reentrant.rollback"));
+    let provider = keyed_provider(&service);
+    let registration = ok(provider.registration(&service.id, ServiceMode::Keyed));
+    let observed = Rc::new(RefCell::new(Vec::<ServiceProviderUpdate>::new()));
+    let replacement_close: Rc<RefCell<Option<CloseFn>>> = Rc::new(RefCell::new(None));
+
+    let _replacer = subscribe_reentrant_replacer(
+        &provider,
+        &service,
+        &registration,
+        &observed,
+        &replacement_close,
+    );
+
+    #[expect(
+        clippy::panic,
+        reason = "provider subscribers fail via panics caught by emit; this fails only queued generation 2"
+    )]
+    let failing = ok(provider.subscribe(
+        &service.id,
+        ServiceMode::Keyed,
+        Rc::new(|update, _| {
+            if let ServiceProviderUpdate::Spawned { instance } = update
+                && instance.instance
+                    == Some(ServiceInstanceAddress {
+                        key: "same".into(),
+                        generation: 2,
+                    })
+            {
+                panic!("gen2 spawn failed");
+            }
+        }),
+    ));
+    ok((failing.activate)());
+
+    let (binding, stop_loopback, loopback_views) =
+        attach_loopback_observer(&provider, &service).await;
+
+    let gen1_state = replicated_state(js("gen1"));
+    let Err(error) = provider.spawn(&service, "same", stateful_instance("gen1", &gen1_state))
+    else {
+        unreachable!("queued gen2 spawn failure surfaces from outer spawn")
+    };
+    assert!(error.to_string().contains("gen2 spawn failed"));
+
+    let Err(ChordError::Remote(remote)) = invoke_read(&provider, &service, "same", 2) else {
+        unreachable!("failed queued replacement is rolled back")
+    };
+    assert_eq!(remote.code, RemoteServiceErrorCode::ServiceInstanceNotFound);
+    assert_eq!(loopback_views.borrow().len(), 2);
+    assert!(loopback_views.borrow().iter().all(|(_, context)| {
+        context
+            .abort_signal()
+            .is_some_and(|signal| signal.aborted())
+    }));
+
+    stop_loopback();
+    ok(binding.dispose(background_context()).await);
     ok(provider.dispose());
 }

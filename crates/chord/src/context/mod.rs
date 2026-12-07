@@ -53,6 +53,13 @@ fn next_token() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+fn next_waiter_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The reserved key cancellation helpers route through.
 const ABORT_SIGNAL_TOKEN: u64 = 0;
 
@@ -82,14 +89,9 @@ impl std::error::Error for AbortReason {}
 #[derive(Clone)]
 pub struct AbortSignal(Arc<SignalInner>);
 
-struct SignalInner {
-    kind: SignalKind,
-    state: Mutex<SignalState>,
-}
-
-enum SignalKind {
+enum SignalInner {
     /// A signal a controller owns and aborts.
-    Own,
+    Own(Mutex<SignalState>),
     /// The `AbortSignal.any` fan-in: aborted when any input is.
     Any(Vec<AbortSignal>),
 }
@@ -97,7 +99,7 @@ enum SignalKind {
 struct SignalState {
     aborted: bool,
     reason: Option<AbortReason>,
-    wakers: Vec<Waker>,
+    wakers: Vec<(u64, Waker)>,
 }
 
 impl std::fmt::Debug for AbortSignal {
@@ -110,49 +112,34 @@ impl std::fmt::Debug for AbortSignal {
 
 impl AbortSignal {
     fn own() -> Self {
-        Self(Arc::new(SignalInner {
-            kind: SignalKind::Own,
-            state: Mutex::new(SignalState {
-                aborted: false,
-                reason: None,
-                wakers: Vec::new(),
-            }),
-        }))
+        Self(Arc::new(SignalInner::Own(Mutex::new(SignalState {
+            aborted: false,
+            reason: None,
+            wakers: Vec::new(),
+        }))))
     }
 
     /// The `AbortSignal.any` fan-in: the signal aborts when any input does.
     #[must_use]
     pub fn any(signals: Vec<Self>) -> Self {
-        Self(Arc::new(SignalInner {
-            kind: SignalKind::Any(signals),
-            state: Mutex::new(SignalState {
-                aborted: false,
-                reason: None,
-                wakers: Vec::new(),
-            }),
-        }))
+        Self(Arc::new(SignalInner::Any(signals)))
     }
 
     /// Whether the signal has fired.
     #[must_use]
     pub fn aborted(&self) -> bool {
-        match &self.0.kind {
-            SignalKind::Own => self.0.state.lock().is_ok_and(|state| state.aborted),
-            SignalKind::Any(signals) => signals.iter().any(Self::aborted),
+        match &*self.0 {
+            SignalInner::Own(state) => state.lock().is_ok_and(|state| state.aborted),
+            SignalInner::Any(signals) => signals.iter().any(Self::aborted),
         }
     }
 
     /// The first abort reason among this signal's inputs, or its own reason.
     #[must_use]
     pub fn reason(&self) -> Option<AbortReason> {
-        match &self.0.kind {
-            SignalKind::Own => self
-                .0
-                .state
-                .lock()
-                .ok()
-                .and_then(|state| state.reason.clone()),
-            SignalKind::Any(signals) => signals.iter().find_map(Self::reason),
+        match &*self.0 {
+            SignalInner::Own(state) => state.lock().ok().and_then(|state| state.reason.clone()),
+            SignalInner::Any(signals) => signals.iter().find_map(Self::reason),
         }
     }
 
@@ -162,14 +149,15 @@ impl AbortSignal {
     pub fn wait(&self) -> WaitAborted {
         WaitAborted {
             signal: self.clone(),
+            registration: None,
         }
     }
 
     fn abort(&self, reason: AbortReason) {
-        let SignalKind::Own = self.0.kind else {
+        let SignalInner::Own(state) = &*self.0 else {
             return;
         };
-        let wakers = if let Ok(mut state) = self.0.state.lock() {
+        let wakers = if let Ok(mut state) = state.lock() {
             if state.aborted {
                 return;
             }
@@ -179,31 +167,59 @@ impl AbortSignal {
         } else {
             Vec::new()
         };
-        for waker in wakers {
+        for (_, waker) in wakers {
             waker.wake();
         }
     }
 
-    /// Registers `waker` with every owning signal this one derives from, so
-    /// the first abort anywhere wakes the waiter. A fan-in has no state of
-    /// its own; only leaves carry wakers.
-    fn register_waker(&self, waker: &Waker) {
-        match &self.0.kind {
-            SignalKind::Any(signals) => {
+    /// Registers or replaces `waiter_id`'s waker with every owning signal this
+    /// one derives from, so the first abort anywhere wakes the waiter. A fan-in
+    /// has no state of its own; only leaves carry wakers.
+    fn register_waker(&self, waiter_id: u64, waker: &Waker) {
+        match &*self.0 {
+            SignalInner::Any(signals) => {
                 for signal in signals {
-                    signal.register_waker(waker);
+                    signal.register_waker(waiter_id, waker);
                 }
             }
-            SignalKind::Own => {
-                if let Ok(mut state) = self.0.state.lock()
-                    && !state.aborted
-                    && !state
+            SignalInner::Own(state) => {
+                let replaced = state.lock().ok().and_then(|mut state| {
+                    if state.aborted {
+                        None
+                    } else if let Some((_, existing)) =
+                        state.wakers.iter_mut().find(|(id, _)| *id == waiter_id)
+                    {
+                        if existing.will_wake(waker) {
+                            None
+                        } else {
+                            Some(std::mem::replace(existing, waker.clone()))
+                        }
+                    } else {
+                        state.wakers.push((waiter_id, waker.clone()));
+                        None
+                    }
+                });
+                drop(replaced);
+            }
+        }
+    }
+
+    fn unregister_waker(&self, waiter_id: u64) {
+        match &*self.0 {
+            SignalInner::Any(signals) => {
+                for signal in signals {
+                    signal.unregister_waker(waiter_id);
+                }
+            }
+            SignalInner::Own(state) => {
+                let removed = state.lock().ok().and_then(|mut state| {
+                    state
                         .wakers
                         .iter()
-                        .any(|registered| registered.will_wake(waker))
-                {
-                    state.wakers.push(waker.clone());
-                }
+                        .position(|(id, _)| *id == waiter_id)
+                        .map(|index| state.wakers.remove(index).1)
+                });
+                drop(removed);
             }
         }
     }
@@ -213,17 +229,47 @@ impl AbortSignal {
 #[derive(Debug)]
 pub struct WaitAborted {
     signal: AbortSignal,
+    registration: Option<u64>,
+}
+
+impl WaitAborted {
+    fn poll_with(
+        &mut self,
+        cx: &TaskContext<'_>,
+        before_register: impl FnOnce(),
+    ) -> Poll<AbortReason> {
+        if let Some(reason) = self.signal.reason() {
+            self.unregister();
+            return Poll::Ready(reason);
+        }
+        before_register();
+        let id = *self.registration.get_or_insert_with(next_waiter_id);
+        self.signal.register_waker(id, cx.waker());
+        if let Some(reason) = self.signal.reason() {
+            self.unregister();
+            return Poll::Ready(reason);
+        }
+        Poll::Pending
+    }
+
+    fn unregister(&mut self) {
+        if let Some(id) = self.registration.take() {
+            self.signal.unregister_waker(id);
+        }
+    }
 }
 
 impl Future for WaitAborted {
     type Output = AbortReason;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        if let Some(reason) = self.signal.reason() {
-            return Poll::Ready(reason);
-        }
-        self.signal.register_waker(cx.waker());
-        Poll::Pending
+        self.get_mut().poll_with(cx, || {})
+    }
+}
+
+impl Drop for WaitAborted {
+    fn drop(&mut self) {
+        self.unregister();
     }
 }
 

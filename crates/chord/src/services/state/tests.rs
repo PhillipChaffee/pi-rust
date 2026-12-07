@@ -160,7 +160,6 @@ fn incoming_accept_with_status_preserves_revision_on_source_delivery_failure() {
     ));
     assert_eq!(seen_values.borrow().last(), Some(&(12, js("rev12"))));
 
-    // Plain `accept` projects delivery failure as Err while preserving revision 13.
     fail_next.set(true);
     let Err(error) = ingress.accept(
         &StatePublication {
@@ -174,7 +173,6 @@ fn incoming_accept_with_status_preserves_revision_on_source_delivery_failure() {
     assert!(error.to_string().contains("source delivery failed"));
     assert_eq!(source.value(), Some(js("rev13")));
 
-    // Malformed operations reject pre-commit without consuming revision 14.
     let commit = ingress.accept_with_status(
         &StatePublication {
             sequence: 14,
@@ -253,8 +251,6 @@ fn incoming_accept_with_status_rejects_reentry_and_keeps_commit_on_mid_delivery_
     assert!(reentrant_rejected.get());
     assert_eq!(trailing_updates.get(), 1);
 
-    // Closing ingress during delivery halts trailing listeners, keeps commit Accepted,
-    // rejects later batches and snapshots, and preserves retained read-only values.
     close_on_seq.set(Some(15));
     let commit = ingress_rc.accept_with_status(
         &StatePublication {
