@@ -845,11 +845,6 @@ fn snapshot_members(
 /// Fans one update out to a registration's subscribers: buffering inactive
 /// ones and collecting delivery failures, upstream's `#deliver`.
 ///
-/// Keyed [`ServiceProviderUpdate::Spawned`] deliveries verify that the exact
-/// key and generation are still registered before each subscriber receives or
-/// buffers the update, so a reentrant close or replacement stops later
-/// subscribers from receiving an obsolete incarnation.
-///
 /// # Errors
 /// [`ChordError`] aggregating the listener failures, or the first listener
 /// panic carried as a [`ChordError`].

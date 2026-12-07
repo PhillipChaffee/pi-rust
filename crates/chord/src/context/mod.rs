@@ -168,7 +168,9 @@ impl AbortSignal {
             Vec::new()
         };
         for (_, waker) in wakers {
-            waker.wake();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                waker.wake();
+            }));
         }
     }
 
@@ -176,30 +178,41 @@ impl AbortSignal {
     /// one derives from, so the first abort anywhere wakes the waiter. A fan-in
     /// has no state of its own; only leaves carry wakers.
     fn register_waker(&self, waiter_id: u64, waker: &Waker) {
+        self.register_waker_with(waiter_id, waker, &Waker::clone);
+    }
+
+    fn register_waker_with(
+        &self,
+        waiter_id: u64,
+        waker: &Waker,
+        clone_waker: &dyn Fn(&Waker) -> Waker,
+    ) {
         match &*self.0 {
             SignalInner::Any(signals) => {
                 for signal in signals {
-                    signal.register_waker(waiter_id, waker);
+                    signal.register_waker_with(waiter_id, waker, clone_waker);
                 }
             }
             SignalInner::Own(state) => {
-                let replaced = state.lock().ok().and_then(|mut state| {
-                    if state.aborted {
-                        None
-                    } else if let Some((_, existing)) =
-                        state.wakers.iter_mut().find(|(id, _)| *id == waiter_id)
-                    {
-                        if existing.will_wake(waker) {
-                            None
+                let cloned = clone_waker(waker);
+                let unused = match state.lock() {
+                    Ok(mut state) if !state.aborted => {
+                        if let Some((_, existing)) =
+                            state.wakers.iter_mut().find(|(id, _)| *id == waiter_id)
+                        {
+                            if existing.will_wake(&cloned) {
+                                Some(cloned)
+                            } else {
+                                Some(std::mem::replace(existing, cloned))
+                            }
                         } else {
-                            Some(std::mem::replace(existing, waker.clone()))
+                            state.wakers.push((waiter_id, cloned));
+                            None
                         }
-                    } else {
-                        state.wakers.push((waiter_id, waker.clone()));
-                        None
                     }
-                });
-                drop(replaced);
+                    _ => Some(cloned),
+                };
+                drop(unused);
             }
         }
     }
@@ -495,6 +508,7 @@ impl<F: Future + Unpin> Future for AwaitWithContext<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if let Poll::Ready(value) = Pin::new(&mut this.future).poll(cx) {
+            this.wait = None;
             return Poll::Ready(Ok(value));
         }
         if let Some(wait) = this.wait.as_mut()

@@ -75,6 +75,8 @@ They preserve existing in-process callers.
   Replacement invalidates the old feed rather than silently changing its producer.
 - A failed remote keyed-spawn notification removes the exact inserted entry.
   Cleanup reports delivery failures without promising rollback of listener effects.
+  Reentrant listener calls retain synchronous completion and error propagation.
+  A later subscriber cannot receive an obsolete keyed spawn after a replacement.
 
 The selected-service and state-feed APIs are an architectural proof gate.
 Implementation must prove local, loopback, and external-facade behavior before

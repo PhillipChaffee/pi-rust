@@ -81,6 +81,12 @@ fn state_implementation(
     implementation
 }
 
+async fn bounded<F: Future>(label: &str, future: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(5), future)
+        .await
+        .expect(label)
+}
+
 #[test]
 fn malformed_preparation_rejects_before_callbacks_or_graph_mutation() {
     let activated = Rc::new(Cell::new(false));
@@ -651,7 +657,11 @@ async fn reentrant_preflight_cleanup_cannot_abort_or_release_another_reload() {
         "first operation still owns phase"
     );
     release.notify_one();
-    assert!(pending.await.is_err());
+    assert!(
+        bounded("preflight reload completion", pending)
+            .await
+            .is_err()
+    );
     host.reload(vec![planned("live", scope(), vec![])])
         .await
         .expect("isolated rejection did not abort host");
@@ -2364,7 +2374,7 @@ async fn cutover_retires_attached_scopes_and_fences_handles_before_teardown_drai
     let domain = ExecutionDomain::isolated();
     let base_service = service("cutover.base");
     let provider_service = service("cutover.provider");
-    let keyed_service = local("cutover.keyed");
+    let keyed_service = service("cutover.keyed");
     let sibling_service = service("cutover.sibling");
 
     let base_facet = FacetDef {
@@ -2514,9 +2524,12 @@ async fn cutover_retires_attached_scopes_and_fences_handles_before_teardown_drai
         ],
     );
 
-    let host = create_facet_host(options(vec![base_facet, consumer_v1, provider_v1, sibling]))
-        .await
-        .expect("initial host");
+    let host = bounded(
+        "initial cutover host startup",
+        create_facet_host(options(vec![base_facet, consumer_v1, provider_v1, sibling])),
+    )
+    .await
+    .expect("initial host");
 
     let provider_v2_scope = FacetScope::new(domain.clone());
     let provider_v2_input = provider_v2_scope
@@ -2673,13 +2686,17 @@ async fn cutover_retires_attached_scopes_and_fences_handles_before_teardown_drai
     ));
 
     release_teardown.notify_one();
-    pending_reload.await.expect("reload completes");
+    bounded("cutover reload completion", pending_reload)
+        .await
+        .expect("reload completes");
     assert!(provider_v1_disposed.get());
     assert!(
         weak.upgrade().is_none(),
         "replaced facet runtime drops after disposal"
     );
-    host.dispose().await.expect("dispose");
+    bounded("cutover host disposal", host.dispose())
+        .await
+        .expect("dispose");
 }
 
 #[tokio::test]
@@ -2688,6 +2705,7 @@ async fn setup_state_slot_can_back_first_keyed_instance_and_refuses_second_owner
     let singleton = service("setup.state.singleton");
     let observed: Rc<RefCell<Vec<pi_chord::handle::ServiceView>>> =
         Rc::new(RefCell::new(Vec::new()));
+    let provider_runtime: Rc<RefCell<Option<FacetRuntime>>> = Rc::new(RefCell::new(None));
 
     let owner = scope();
     let setup_keyed_input = Rc::new(
@@ -2724,93 +2742,10 @@ async fn setup_state_slot_can_back_first_keyed_instance_and_refuses_second_owner
                     .expect("state shape"),
             },
             Declaration::Activate(Box::new({
-                let setup_keyed_input = Rc::clone(&setup_keyed_input);
-                let observed = Rc::clone(&observed);
+                let provider_runtime = Rc::clone(&provider_runtime);
                 move |runtime| {
-                    let setup_keyed_input = Rc::clone(&setup_keyed_input);
-                    let observed = Rc::clone(&observed);
-                    boxed(async move {
-                        let keyed_state = runtime.state(StateSlot(0))?;
-                        assert_eq!(keyed_state.value(), Some(text("from-setup")));
-
-                        let lease = runtime.spawn(
-                            SpawnerSlot(0),
-                            "first",
-                            state_implementation(keyed_state.clone()),
-                        )?;
-                        assert_eq!(
-                            observed.borrow()[0].state("value")?.value()?,
-                            Some(text("from-setup"))
-                        );
-                        assert!(matches!(
-                            setup_keyed_input.accept_with_status(
-                                &StatePublication {
-                                    sequence: 11,
-                                    ops: vec![Op::Replace(text("published"))],
-                                },
-                                &background_context(),
-                            ),
-                            PublicationCommit::Accepted {
-                                sequence: 11,
-                                delivery: Ok(()),
-                            }
-                        ));
-                        assert_eq!(
-                            observed.borrow()[0].state("value")?.value()?,
-                            Some(text("published"))
-                        );
-
-                        let second_error = runtime
-                            .spawn(
-                                SpawnerSlot(0),
-                                "second",
-                                state_implementation(keyed_state.clone()),
-                            )
-                            .expect_err("second keyed owner must be refused");
-                        assert!(
-                            second_error
-                                .to_string()
-                                .contains("independently retiring owner")
-                        );
-
-                        let singleton_state = runtime.state(StateSlot(1))?;
-                        let singleton_conflict = runtime
-                            .spawn(
-                                SpawnerSlot(0),
-                                "singleton-conflict",
-                                state_implementation(singleton_state),
-                            )
-                            .expect_err("singleton-claimed state cannot back keyed instance");
-                        assert!(
-                            singleton_conflict
-                                .to_string()
-                                .contains("independently retiring owner")
-                        );
-
-                        lease.close()?;
-                        assert!(matches!(
-                            setup_keyed_input.accept_with_status(
-                                &StatePublication {
-                                    sequence: 12,
-                                    ops: vec![Op::Replace(text("late"))],
-                                },
-                                &background_context(),
-                            ),
-                            PublicationCommit::Rejected(_)
-                        ));
-                        assert_eq!(
-                            keyed_state.value(),
-                            Some(text("published")),
-                            "retained read-only value survives instance retirement"
-                        );
-                        assert!(
-                            runtime
-                                .spawn(SpawnerSlot(0), "first", state_implementation(keyed_state))
-                                .is_err(),
-                            "retired setup state cannot be reused by a successor instance"
-                        );
-                        Ok(())
-                    })
+                    *provider_runtime.borrow_mut() = Some(runtime);
+                    boxed(async { Ok(()) })
                 }
             })),
         ],
@@ -2831,6 +2766,102 @@ async fn setup_state_slot_can_back_first_keyed_instance_and_refuses_second_owner
     let host = create_facet_host(options(vec![watcher, provider]))
         .await
         .expect("setup state backs first keyed instance cleanly");
+
+    let runtime = provider_runtime
+        .borrow()
+        .as_ref()
+        .expect("provider runtime")
+        .clone();
+    let keyed_state = runtime.state(StateSlot(0)).expect("setup state slot");
+    assert_eq!(keyed_state.value(), Some(text("from-setup")));
+
+    let lease = runtime
+        .spawn(
+            SpawnerSlot(0),
+            "first",
+            state_implementation(keyed_state.clone()),
+        )
+        .expect("first keyed instance claims setup state");
+    assert_eq!(
+        observed.borrow()[0]
+            .state("value")
+            .expect("observed state")
+            .value()
+            .expect("observed value"),
+        Some(text("from-setup"))
+    );
+    assert!(matches!(
+        setup_keyed_input.accept_with_status(
+            &StatePublication {
+                sequence: 11,
+                ops: vec![Op::Replace(text("published"))],
+            },
+            &background_context(),
+        ),
+        PublicationCommit::Accepted {
+            sequence: 11,
+            delivery: Ok(()),
+        }
+    ));
+    assert_eq!(
+        observed.borrow()[0]
+            .state("value")
+            .expect("observed state")
+            .value()
+            .expect("observed value"),
+        Some(text("published"))
+    );
+
+    let second_error = runtime
+        .spawn(
+            SpawnerSlot(0),
+            "second",
+            state_implementation(keyed_state.clone()),
+        )
+        .expect_err("second keyed owner must be refused");
+    assert!(
+        second_error
+            .to_string()
+            .contains("independently retiring owner")
+    );
+
+    let singleton_state = runtime.state(StateSlot(1)).expect("singleton state slot");
+    let singleton_conflict = runtime
+        .spawn(
+            SpawnerSlot(0),
+            "singleton-conflict",
+            state_implementation(singleton_state),
+        )
+        .expect_err("singleton-claimed state cannot back keyed instance");
+    assert!(
+        singleton_conflict
+            .to_string()
+            .contains("independently retiring owner")
+    );
+
+    lease.close().expect("close first instance");
+    assert!(matches!(
+        setup_keyed_input.accept_with_status(
+            &StatePublication {
+                sequence: 12,
+                ops: vec![Op::Replace(text("late"))],
+            },
+            &background_context(),
+        ),
+        PublicationCommit::Rejected(_)
+    ));
+    assert_eq!(
+        keyed_state.value(),
+        Some(text("published")),
+        "retained read-only value survives instance retirement"
+    );
+    assert!(
+        runtime
+            .spawn(SpawnerSlot(0), "first", state_implementation(keyed_state))
+            .is_err(),
+        "retired setup state cannot be reused by a successor instance"
+    );
+
     host.dispose().await.expect("dispose");
 }
 

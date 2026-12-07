@@ -97,10 +97,6 @@ impl ScopeBinding {
             Self::Checked(scope) => scope.assert_live(),
         }
     }
-
-    fn retire(&self) {
-        self.scope().retire();
-    }
 }
 
 struct FacetLifecycle {
@@ -117,8 +113,7 @@ struct FacetLifecycle {
 
 impl Drop for FacetLifecycle {
     fn drop(&mut self) {
-        self.revoke();
-        self.state.set(LifecycleState::Dead);
+        self.retire_on_drop();
     }
 }
 
@@ -246,9 +241,22 @@ impl FacetLifecycle {
         self.scope.borrow().assert_service_access()
     }
 
+    fn retire_scope(&self) {
+        let scope = self.scope.borrow().scope().clone();
+        scope.retire();
+    }
+
     fn revoke(&self) {
         self.service_access.set(false);
-        self.scope.borrow().retire();
+        self.retire_scope();
+    }
+
+    fn retire_on_drop(&self) {
+        self.service_access.set(false);
+        self.state.set(LifecycleState::Dead);
+        let runtime = self.planned_runtime.borrow_mut().take();
+        drop(runtime);
+        self.retire_scope();
     }
 
     fn own(&self, disposal: Disposal) -> Result<(), ChordError> {
@@ -302,8 +310,9 @@ impl FacetLifecycle {
             return Ok(());
         }
         self.state.set(LifecycleState::Disposing);
-        self.scope.borrow().retire();
-        self.planned_runtime.borrow_mut().take();
+        self.retire_scope();
+        let runtime = self.planned_runtime.borrow_mut().take();
+        drop(runtime);
         let mut errors = Vec::new();
         let effects: Vec<Disposal> = self.effects.borrow_mut().drain(..).rev().collect();
         for effect in effects {
@@ -504,19 +513,19 @@ impl FacetEnvironment {
                 local: service.local,
             });
         let slots = self.slots.clone();
-        let lifecycle = self.weak_lifecycle();
         let base_access = weak_service_access(&self.runtime.lifecycle, &self.runtime.facet_id);
         let service = service.clone();
         let observe: Observation = Box::new(move || {
+            let stopped = Rc::new(Cell::new(false));
             let gated_handler: crate::types::KeyedViewHandler = {
-                let lifecycle = lifecycle.clone();
+                let access = base_access.clone();
+                let stopped = stopped.clone();
                 Rc::new(move |view, context| {
-                    if lifecycle.assert_active().is_ok() {
+                    if !stopped.get() && (access)().is_ok() {
                         handler(view, context);
                     }
                 })
             };
-            let stopped = Rc::new(Cell::new(false));
             let stop = slots.observe(&service, base_access, gated_handler)?;
             Ok(sync_disposal(move || {
                 if stopped.get() {
@@ -748,7 +757,15 @@ impl StagedServiceSpawner {
             })
         };
         let close_handle = close.clone();
-        lifecycle.own(sync_disposal(move || close_handle()))?;
+        if let Err(error) = lifecycle.own(sync_disposal(move || close_handle())) {
+            return match close() {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(ChordError::Aggregate(
+                    vec![error, cleanup],
+                    "Failed to own and close spawned service instance".into(),
+                )),
+            };
+        }
         Ok(close)
     }
 }
@@ -777,7 +794,7 @@ pub trait KeyedSource {
 /// The registry of process-local keyed services, upstream's
 /// `LocalKeyedServiceRegistry`.
 pub struct LocalKeyedServiceRegistry {
-    registrations: RefCell<Vec<(String, Rc<RefCell<LocalKeyedRegistration>>)>>,
+    registrations: RefCell<Vec<(String, Rc<LocalKeyedRegistration>)>>,
     disposed: Cell<bool>,
 }
 
@@ -790,7 +807,7 @@ impl std::fmt::Debug for LocalKeyedServiceRegistry {
 }
 
 struct LocalKeyedRegistration {
-    generations: HashMap<String, u64>,
+    generations: RefCell<HashMap<String, u64>>,
     directory: InstanceDirectory,
 }
 
@@ -803,10 +820,10 @@ impl LocalKeyedServiceRegistry {
                     .map(|service| {
                         (
                             service.id,
-                            Rc::new(RefCell::new(LocalKeyedRegistration {
-                                generations: HashMap::new(),
+                            Rc::new(LocalKeyedRegistration {
+                                generations: RefCell::new(HashMap::new()),
                                 directory: InstanceDirectory::new(true, on_error.clone()),
-                            })),
+                            }),
                         )
                     })
                     .collect(),
@@ -833,39 +850,31 @@ impl LocalKeyedServiceRegistry {
             ));
         }
         let registration = self.registration(&service.id)?;
-        if registration.borrow().directory.get(key).is_some() {
+        if registration.directory.get(key).is_some() {
             return Err(ChordError::Message(format!(
                 "Local service {} already has a live instance with key {key}",
                 service.id
             )));
         }
-        let generation = registration
-            .borrow()
-            .generations
-            .get(key)
-            .copied()
-            .unwrap_or(0)
-            + 1;
-        registration
-            .borrow_mut()
-            .generations
-            .insert(key.to_string(), generation);
+        let generation = {
+            let mut generations = registration.generations.borrow_mut();
+            let generation = generations.get(key).copied().unwrap_or(0) + 1;
+            generations.insert(key.to_string(), generation);
+            generation
+        };
         let entry = Rc::new(InstanceDirectoryEntry {
             key: key.to_string(),
             generation,
             service: ServiceTarget::Local(Rc::new(implementation)),
             deactivate: Rc::new(|| {}),
         });
-        registration.borrow().directory.insert(entry.clone())?;
+        registration.directory.insert(entry.clone())?;
         Ok(move || {
-            registration.borrow().directory.remove(&entry);
+            registration.directory.remove(&entry);
         })
     }
 
-    fn registration(
-        &self,
-        service_id: &str,
-    ) -> Result<Rc<RefCell<LocalKeyedRegistration>>, ChordError> {
+    fn registration(&self, service_id: &str) -> Result<Rc<LocalKeyedRegistration>, ChordError> {
         self.registrations
             .borrow()
             .iter()
@@ -892,10 +901,10 @@ impl LocalKeyedServiceRegistry {
             return;
         }
         self.disposed.set(true);
-        for (_, registration) in self.registrations.borrow().iter() {
-            registration.borrow().directory.dispose();
+        let registrations: Vec<_> = self.registrations.borrow_mut().drain(..).collect();
+        for (_, registration) in registrations {
+            registration.directory.dispose();
         }
-        self.registrations.borrow_mut().clear();
     }
 }
 
@@ -907,7 +916,7 @@ impl KeyedSource for LocalKeyedServiceRegistry {
     ) -> Result<Unsubscribe, ChordError> {
         self.assert_active()?;
         let registration = self.registration(&service.id)?;
-        registration.borrow().directory.observe(handler)
+        registration.directory.observe(handler)
     }
 }
 
@@ -1112,6 +1121,17 @@ struct KernelCore {
     internal_services: RefCell<Option<Rc<RemoteServiceBinding>>>,
     local_keyed_services: RefCell<Option<Rc<LocalKeyedServiceRegistry>>>,
     phase: Cell<GenerationPhase>,
+}
+
+impl Drop for KernelCore {
+    fn drop(&mut self) {
+        self.phase.set(GenerationPhase::Dead);
+        let records = std::mem::take(self.facets.get_mut());
+        for (_, record) in &records {
+            record.lifecycle.retire_on_drop();
+        }
+        drop(records);
+    }
 }
 
 impl FacetKernel {
@@ -1614,7 +1634,7 @@ impl FacetKernel {
         replaced: &[Rc<RuntimeRecord>],
     ) -> Result<(), ChordError> {
         for previous in replaced {
-            previous.lifecycle.scope.borrow().retire();
+            previous.lifecycle.retire_scope();
         }
         for candidate in candidate_order {
             for provision in candidate.provisions.borrow().iter() {

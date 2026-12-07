@@ -758,11 +758,11 @@ async fn cutover_retired_observer_skips_late_callback_before_teardown_drains() {
     let teardown_entered = Rc::new(Cell::new(false));
     let blocker_v1 = blocking_teardown_facet(&dep, &release_teardown, &teardown_entered);
 
-    let host = ok(create_facet_host(FacetKernelOptions {
+    let host = ok(bounded(create_facet_host(FacetKernelOptions {
         facets: vec![blocker_v1, observer_v1],
         service_sources: vec![source],
         on_error: no_error_reporter(),
-    })
+    }))
     .await);
     let observer_v1_handler = some(captured.borrow_mut().take());
 
@@ -791,9 +791,9 @@ async fn cutover_retired_observer_skips_late_callback_before_teardown_drains() {
     );
 
     release_teardown.notify_one();
-    ok(pending_reload.await);
+    ok(bounded(pending_reload).await);
     assert!(observer_v1_disposed.get());
-    ok(host.dispose().await);
+    ok(bounded(host.dispose()).await);
 }
 
 #[tokio::test]
@@ -861,4 +861,226 @@ async fn immediately_ready_keyed_observer_can_own_cleanup_once() {
 
     ok(host.dispose().await);
     assert_eq!(cleanups.get(), 1);
+}
+
+async fn bounded<F: Future>(future: F) -> F::Output {
+    ok(tokio::time::timeout(std::time::Duration::from_secs(5), future).await)
+}
+
+#[derive(Default)]
+struct DropCallbackProbe {
+    scope_retired: Cell<bool>,
+    signal_aborted: Cell<bool>,
+    deactivate_ran: Cell<bool>,
+    commit: RefCell<Option<PublicationCommit>>,
+}
+
+fn drop_probe_provider(
+    keyed: Service,
+    scope: FacetScope,
+    state: PublishedState,
+    deactivate_ran: Rc<Cell<bool>>,
+    runtime_slot: Rc<RefCell<Option<FacetRuntime>>>,
+) -> FacetDef {
+    ok(FacetDef::planned(
+        "provider",
+        scope,
+        FacetPlan::new(vec![
+            Declaration::State {
+                slot: StateSlot(0),
+                state,
+            },
+            Declaration::ProvideMany {
+                slot: SpawnerSlot(0),
+                service: keyed,
+                contract: ok(InstanceContract::new(vec![(
+                    "read".into(),
+                    PreparedMemberKind::Method,
+                )])),
+            },
+            Declaration::Deactivate(Box::new(move || {
+                deactivate_ran.set(true);
+                boxed(async { Ok(()) })
+            })),
+            Declaration::Activate(Box::new(move |runtime| {
+                *runtime_slot.borrow_mut() = Some(runtime);
+                boxed(async { Ok(()) })
+            })),
+        ]),
+    ))
+}
+
+#[tokio::test]
+async fn kernel_drop_during_spawn_callback_retires_scope_before_spawn_returns() {
+    let keyed = ok(define_local_service("test.drop.during.spawn.keyed"));
+    let provider_scope = FacetScope::new(ExecutionDomain::isolated());
+    let provider_signal = provider_scope.retirement_signal();
+    let provider_input = Rc::new(ok(
+        provider_scope.incoming_state(base_snapshot(1, "init"), no_error_reporter())
+    ));
+    let provider_runtime: Rc<RefCell<Option<FacetRuntime>>> = Rc::new(RefCell::new(None));
+    let deactivate_ran = Rc::new(Cell::new(false));
+    let host_slot: Rc<RefCell<Option<FacetHost>>> = Rc::new(RefCell::new(None));
+    let probe = Rc::new(DropCallbackProbe::default());
+    let reported_errors: Rc<RefCell<Vec<ChordError>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let provider = drop_probe_provider(
+        keyed.clone(),
+        provider_scope.clone(),
+        provider_input.source(),
+        Rc::clone(&deactivate_ran),
+        Rc::clone(&provider_runtime),
+    );
+
+    let observer = ok(FacetDef::planned(
+        "observer",
+        FacetScope::new(ExecutionDomain::isolated()),
+        FacetPlan::new(vec![Declaration::Observe {
+            service: keyed,
+            handler: Rc::new({
+                let host_slot = Rc::clone(&host_slot);
+                let provider_scope = provider_scope.clone();
+                let provider_signal = provider_signal.clone();
+                let provider_input = Rc::clone(&provider_input);
+                let deactivate_ran = Rc::clone(&deactivate_ran);
+                let probe = Rc::clone(&probe);
+                move |_runtime, _view, _context| {
+                    drop(host_slot.borrow_mut().take());
+                    probe.scope_retired.set(provider_scope.is_retired());
+                    probe.signal_aborted.set(provider_signal.aborted());
+                    probe.deactivate_ran.set(deactivate_ran.get());
+                    *probe.commit.borrow_mut() = Some(provider_input.accept_with_status(
+                        &StatePublication {
+                            sequence: 2,
+                            ops: vec![Op::Replace(js("after-kernel-drop"))],
+                        },
+                        &background_context(),
+                    ));
+                }
+            }),
+        }]),
+    ));
+
+    let host = ok(bounded(create_facet_host(FacetKernelOptions {
+        facets: vec![observer, provider],
+        service_sources: vec![],
+        on_error: Rc::new({
+            let reported_errors = Rc::clone(&reported_errors);
+            move |error| reported_errors.borrow_mut().push(error.clone())
+        }),
+    }))
+    .await);
+    *host_slot.borrow_mut() = Some(host);
+
+    let runtime = some(provider_runtime.borrow_mut().take());
+    let spawn_result = runtime.spawn(SpawnerSlot(0), "trigger", read_impl("v1"));
+
+    assert!(
+        reported_errors.borrow().is_empty(),
+        "spawn callback dropping host must not panic: {:?}",
+        reported_errors.borrow()
+    );
+    assert!(host_slot.borrow().is_none());
+    assert!(probe.scope_retired.get());
+    assert!(probe.signal_aborted.get());
+    assert!(!probe.deactivate_ran.get());
+    assert!(!deactivate_ran.get());
+    assert!(
+        matches!(
+            probe.commit.borrow().as_ref(),
+            Some(PublicationCommit::Rejected(_))
+        ),
+        "retained ingress must reject immediately after kernel drop before spawn returns"
+    );
+    assert!(spawn_result.is_err());
+}
+
+struct PanickingWaker;
+
+impl Wake for PanickingWaker {
+    #[expect(
+        clippy::panic,
+        reason = "test fixture verifies AbortSignal::abort isolates panicking retirement wakers"
+    )]
+    fn wake(self: Arc<Self>) {
+        panic!("retirement waker boom");
+    }
+}
+
+fn arm_healthy_waiter(signal: &AbortSignal) -> (crate::context::WaitAborted, Arc<WakerCell>) {
+    let mut wait = signal.wait();
+    let tracker = Arc::new(WakerCell(
+        std::sync::atomic::AtomicBool::new(false),
+        signal.clone(),
+    ));
+    let waker = Waker::from(Arc::clone(&tracker));
+    let mut cx = TaskContext::from_waker(&waker);
+    assert_eq!(std::pin::pin!(&mut wait).poll(&mut cx), Poll::Pending);
+    (wait, tracker)
+}
+
+#[tokio::test]
+async fn panicking_retirement_waker_does_not_unwind_kernel_drop_or_block_healthy_waiters() {
+    let first_scope = FacetScope::new(ExecutionDomain::isolated());
+    let second_scope = FacetScope::new(ExecutionDomain::isolated());
+    let first_signal = first_scope.retirement_signal();
+    let second_signal = second_scope.retirement_signal();
+
+    let first = ok(FacetDef::planned(
+        "first",
+        first_scope.clone(),
+        FacetPlan::new(vec![]),
+    ));
+    let second = ok(FacetDef::planned(
+        "second",
+        second_scope.clone(),
+        FacetPlan::new(vec![]),
+    ));
+    let host = ok(bounded(create_facet_host(FacetKernelOptions {
+        facets: vec![first, second],
+        service_sources: vec![],
+        on_error: no_error_reporter(),
+    }))
+    .await);
+
+    let (mut before_wait, before_tracker) = arm_healthy_waiter(&first_signal);
+    let mut panic_wait = first_signal.wait();
+    let panic_waker = Waker::from(Arc::new(PanickingWaker));
+    let mut panic_cx = TaskContext::from_waker(&panic_waker);
+    assert_eq!(
+        std::pin::pin!(&mut panic_wait).poll(&mut panic_cx),
+        Poll::Pending
+    );
+    let (mut after_wait, after_tracker) = arm_healthy_waiter(&first_signal);
+    let (mut second_wait, second_tracker) = arm_healthy_waiter(&second_signal);
+
+    drop(host);
+
+    assert!(first_scope.is_retired());
+    assert!(second_scope.is_retired());
+    assert!(before_tracker.0.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        after_tracker.0.load(std::sync::atomic::Ordering::SeqCst),
+        "later healthy waiter on the same signal must still be notified"
+    );
+    assert!(
+        second_tracker.0.load(std::sync::atomic::Ordering::SeqCst),
+        "later facet scope must still retire during KernelCore drop"
+    );
+
+    let expected = Poll::Ready(AbortReason::Caller(
+        "Facet publication scope is retired".into(),
+    ));
+    let noop = Waker::noop();
+    let mut noop_cx = TaskContext::from_waker(noop);
+    assert_eq!(
+        std::pin::pin!(&mut before_wait).poll(&mut noop_cx),
+        expected
+    );
+    assert_eq!(std::pin::pin!(&mut panic_wait).poll(&mut noop_cx), expected);
+    assert_eq!(std::pin::pin!(&mut after_wait).poll(&mut noop_cx), expected);
+    assert_eq!(
+        std::pin::pin!(&mut second_wait).poll(&mut noop_cx),
+        expected
+    );
 }
