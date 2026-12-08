@@ -180,7 +180,7 @@ The selected implementation combines that interface with batch capture before
 callbacks, rather than a fallible delivery journal that changes existing
 synchronous source-listener behavior.
 
-The first independently verified change establishes the state-feed foundation.
+The first implementation unit establishes the state-feed foundation.
 It does not yet establish selected-provider authority or attachment propagation.
 
 - Admission captures a complete snapshot and registers an inactive feed without
@@ -197,8 +197,9 @@ It does not yet establish selected-provider authority or attachment propagation.
   from the successor.
 - An incoming source's own scope retirement ends its feeds even while a caller
   retains the source.
-- Listener and error-reporter panics cannot interrupt destructor-driven feed
-  cleanup or prevent other feeds from draining.
+- Under unwinding panic semantics, feed delivery catches listener and
+  error-reporter panics so other feeds can drain.
+  This does not cover panic-abort builds or panicking resource destructors.
 - Existing fallible source-listener delivery and incoming publication acceptance
   remain separate from feed delivery.
 
