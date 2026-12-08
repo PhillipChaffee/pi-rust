@@ -26,7 +26,7 @@ use pi_coding_agent::session_manager::ManagerAccessError;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use fixture::{Capture, Package, Sessions, print_mode as run_print_mode, runtime};
+use fixture::{Capture, GatedRun, Package, Sessions, print_mode as run_print_mode, runtime};
 
 static OUTPUT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -138,6 +138,237 @@ fn package_with_hold() -> Package {
     package.config["hold"] = json!(true);
     package.seal(2);
     package
+}
+
+fn wait_package() -> Package {
+    let mut package = Package::new();
+    package.config["actions"] = json!([LifecycleAction::WaitForIdle]);
+    package.seal(2);
+    package
+}
+
+fn assert_wait_unchanged(package: &Package, created: &Sessions) {
+    assert_eq!(created.lock().expect("sessions").len(), 1);
+    let records = package.records();
+    assert!(!records.iter().any(
+        |record| record["kind"] == "setup" || record["frame"]["type"] == "generation_advanced"
+    ));
+}
+
+fn assert_wait_completed(package: &Package) {
+    let records = package.records();
+    let requests: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record["kind"] == "lifecycle_sent" && record["action"]["type"] == "wait_for_idle"
+        })
+        .collect();
+    let request = requests.last().expect("command wait request");
+    let results: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "action_result")
+        .collect();
+    assert_eq!(results.len(), 1, "{records:?}");
+    assert_eq!(results[0]["frame"]["type"], "lifecycle_result");
+    assert_eq!(results[0]["frame"]["value"], json!({"type":"unit"}));
+    assert_eq!(results[0]["frame"]["owner"]["request"], request["request"]);
+    assert_eq!(
+        results[0]["frame"]["owner"]["scope"],
+        request["access"]["scope"]
+    );
+}
+
+#[tokio::test]
+async fn native_idle_wait_requires_command_authority_and_completes_without_replacement() {
+    let _output = OUTPUT.lock().await;
+    let mut package = wait_package();
+    package.config["event_wait"] = json!(true);
+    package.seal(2);
+    let lifecycle = RuntimeLifecycle::new();
+    let created = sessions();
+    let (code, _) = run_print_acceptance(
+        &package,
+        &lifecycle,
+        &created,
+        command_print_options(),
+        "idle wait cleanup",
+    )
+    .await;
+    assert_eq!(code, 0);
+    let records = package.records();
+    let denied: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "event_wait_denied")
+        .collect();
+    assert_eq!(denied.len(), 1, "{records:?}");
+    assert_eq!(
+        denied[0]["frame"]["error"]["code"],
+        "command_context_required"
+    );
+    assert_wait_completed(&package);
+    assert_wait_unchanged(&package, &created);
+    package.assert_peer_completed(1);
+    package.assert_reaped(&lifecycle, 1);
+}
+
+#[tokio::test]
+async fn native_busy_wait_pumps_context_requests_until_provider_is_released() {
+    let _output = OUTPUT.lock().await;
+    let mut package = wait_package();
+    package.config["wait_probe"] = json!(true);
+    package.seal(2);
+    let lifecycle = RuntimeLifecycle::new();
+    let pkg = &package;
+    let (code, created) = run_rpc_acceptance(pkg, &lifecycle, |tx, capture, sessions| async move {
+        let session = sessions.lock().expect("sessions")[0].clone();
+        let gate = GatedRun::default();
+        gate.install(&session);
+        let prompt_session = session.clone();
+        let prompt =
+            tokio::spawn(
+                async move { prompt_session.prompt("C2 gated run".to_owned(), None).await },
+            );
+        gate.wait().await;
+        assert!(session.is_streaming());
+        drop(session);
+        command(&tx);
+        let records = pkg.wait("wait_probe_result").await;
+        let request = records
+            .iter()
+            .find(|record| record["kind"] == "lifecycle_sent")
+            .expect("wait request barrier");
+        let probe = records
+            .iter()
+            .find(|record| record["kind"] == "wait_probe_result")
+            .expect("driver pump barrier");
+        assert_ne!(probe["frame"]["owner"]["request"], request["request"]);
+        assert_eq!(probe["frame"]["owner"]["scope"], request["access"]["scope"]);
+        assert_eq!(probe["frame"]["value"], false);
+        assert_eq!(probe["frame"]["outcome"], json!({"type":"ok"}));
+        assert!(
+            !records
+                .iter()
+                .any(|record| record["kind"] == "action_result")
+        );
+        assert!(!prompt.is_finished());
+        assert!(!capture.lines().iter().any(|line| line["id"] == "slash"));
+        gate.release();
+        prompt
+            .await
+            .expect("owned prompt task")
+            .expect("gated prompt");
+        pkg.wait("command_done").await;
+        assert_eq!(capture.response("slash").await["success"], true);
+        tx
+    })
+    .await;
+    assert_eq!(code, 0);
+    assert_wait_completed(&package);
+    assert_wait_unchanged(&package, &created);
+    package.assert_peer_completed(1);
+    package.assert_reaped(&lifecycle, 1);
+}
+
+#[tokio::test]
+async fn native_outer_mode_cancellation_aborts_pending_wait_without_late_completion() {
+    let _output = OUTPUT.lock().await;
+    let mut package = wait_package();
+    package.config["wait_probe"] = json!(true);
+    package.seal(2);
+    let lifecycle = RuntimeLifecycle::new();
+    let created = sessions();
+    let _capture = Capture::new();
+    NativeHostRuntime::new(lifecycle.clone())
+        .run(|client| async {
+            let runtime = runtime(&package, client, lifecycle.clone(), created.clone()).await;
+            let session = runtime.session().clone();
+            let gate = GatedRun::default();
+            gate.install(&session);
+            let prompt =
+                tokio::spawn(
+                    async move { session.prompt("C2 cancelled wait".to_owned(), None).await },
+                );
+            gate.wait().await;
+            let mode = tokio::spawn(async move {
+                Box::pin(run_print_mode(runtime, command_print_options())).await
+            });
+            let records = package.wait("wait_probe_result").await;
+            assert!(records.iter().any(|record| {
+                record["kind"] == "wait_probe_result" && record["frame"]["value"] == false
+            }));
+            assert!(!prompt.is_finished());
+            assert!(
+                !records
+                    .iter()
+                    .any(|record| record["kind"] == "action_result")
+            );
+            mode.abort();
+            assert!(mode.await.expect_err("outer mode cancelled").is_cancelled());
+            wait_for_cleanup_report(&lifecycle, "pending wait cleanup").await;
+            gate.release();
+            let _ = prompt.await.expect("owned prompt task");
+        })
+        .await
+        .expect("host cleanup");
+    assert_wait_unchanged(&package, &created);
+    assert!(
+        !package.records().iter().any(|record| {
+            record["kind"] == "action_result" || record["kind"] == "command_done"
+        })
+    );
+    assert!(lifecycle.cleanup_report().expect("report").cancelled > 0);
+    package.assert_reaped(&lifecycle, 1);
+}
+
+#[tokio::test]
+async fn native_local_host_drop_reaps_child_with_pending_idle_wait() {
+    let _output = OUTPUT.lock().await;
+    let mut package = wait_package();
+    package.config["wait_probe"] = json!(true);
+    package.seal(2);
+    let lifecycle = RuntimeLifecycle::new();
+    let created = sessions();
+    let _capture = Capture::new();
+    let gate = GatedRun::default();
+    let mut prompt = None;
+    let mut owner = Box::pin(
+        NativeHostRuntime::new(lifecycle.clone()).run(|client| async {
+            let runtime = runtime(&package, client, lifecycle.clone(), created.clone()).await;
+            let session = runtime.session().clone();
+            gate.install(&session);
+            prompt = Some(tokio::spawn(async move {
+                session
+                    .prompt("C2 local cancelled wait".to_owned(), None)
+                    .await
+            }));
+            gate.wait().await;
+            Box::pin(run_print_mode(runtime, command_print_options())).await
+        }),
+    );
+    tokio::select! {
+        _ = &mut owner => panic!("native host must retain the pending wait"),
+        records = package.wait("wait_probe_result") => {
+            assert!(records.iter().any(|record| {
+                record["kind"] == "wait_probe_result" && record["frame"]["value"] == false
+            }));
+            assert!(!records.iter().any(|record| record["kind"] == "action_result"));
+        }
+    }
+    drop(owner);
+    wait_for_cleanup_report(&lifecycle, "local pending wait cleanup").await;
+    gate.release();
+    let _ = prompt
+        .expect("owned prompt task")
+        .await
+        .expect("prompt joined");
+    assert_wait_unchanged(&package, &created);
+    assert!(
+        !package.records().iter().any(|record| {
+            record["kind"] == "action_result" || record["kind"] == "command_done"
+        })
+    );
+    assert!(lifecycle.cleanup_report().expect("report").cancelled > 0);
+    package.assert_reaped(&lifecycle, 1);
 }
 
 fn assert_setup_publication(package: &Package, created: &Sessions) {
@@ -434,7 +665,6 @@ async fn native_unsupported_offers_and_actions_do_not_mutate_session() {
             setup: Some(RegistrationId::new(1).expect("setup")),
             with_session: Some(RegistrationId::new(2).expect("continuation")),
         },
-        LifecycleAction::WaitForIdle,
         LifecycleAction::Reload,
         LifecycleAction::Fork {
             entry_id: "absent".to_owned(),
@@ -470,7 +700,7 @@ async fn native_unsupported_offers_and_actions_do_not_mutate_session() {
         .iter()
         .filter(|record| record["kind"] == "action_result")
         .collect();
-    assert_eq!(results.len(), 6, "{records:?}");
+    assert_eq!(results.len(), 5, "{records:?}");
     assert!(
         results
             .iter()

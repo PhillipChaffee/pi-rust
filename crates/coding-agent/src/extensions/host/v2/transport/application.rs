@@ -35,7 +35,16 @@ impl LocalApplication for NativeApplication {
             match request {
                 ApplicationRequest::Lifecycle { context, action } => {
                     let admitted = (action, context.capability.clone());
-                    let result = match admitted {
+                    ApplicationCompletion::Lifecycle(match admitted {
+                        (LifecycleAction::WaitForIdle, Some(ScopeCapability::Command(command))) => {
+                            command
+                                .wait_for_idle()
+                                .await
+                                .map(|()| LifecycleValue::Unit)
+                                .map_err(|error| {
+                                    runtime_error(&AgentSessionRuntimeError::Message(error))
+                                })
+                        }
                         (
                             LifecycleAction::NewSession {
                                 parent_session,
@@ -55,8 +64,7 @@ impl LocalApplication for NativeApplication {
                             })
                             .map_err(|error| runtime_error(&error)),
                         _ => Err(unsupported()),
-                    };
-                    ApplicationCompletion::Lifecycle(result)
+                    })
                 }
                 ApplicationRequest::Service {
                     context,

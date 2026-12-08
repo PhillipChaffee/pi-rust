@@ -31,6 +31,52 @@ use super::common::sdk_fixture::{Fixture, assistant_message, user_message};
 pub type Session = AgentSession<InMemorySettingsStorage>;
 pub type Sessions = Arc<Mutex<Vec<Arc<Session>>>>;
 
+#[derive(Default)]
+pub struct GatedRun {
+    stream: Arc<Mutex<Option<pi_ai::utils::event_stream::AssistantMessageEventStream>>>,
+    started: Arc<tokio::sync::Notify>,
+}
+
+impl GatedRun {
+    pub(super) fn install(&self, session: &Session) {
+        let pending = self.stream.clone();
+        let started = self.started.clone();
+        session
+            .agent()
+            .set_stream_function(Some(Arc::new(move |_, _, _| {
+                let stream = pi_ai::utils::event_stream::assistant_message_event_stream();
+                stream.push(pi_ai::types::AssistantMessageEvent::Start {
+                    partial: super::common::sdk_fixture::done_message(),
+                });
+                *pending.lock().expect("gated stream") = Some(stream.clone());
+                started.notify_one();
+                stream
+            })));
+    }
+
+    pub(super) async fn wait(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.started.notified())
+            .await
+            .expect("provider run-start barrier");
+    }
+
+    pub(super) fn release(&self) {
+        let stream = self.stream.lock().expect("gated stream").take();
+        if let Some(stream) = stream {
+            stream.push(pi_ai::types::AssistantMessageEvent::Done {
+                reason: pi_ai::types::StopReason::Stop,
+                message: super::common::sdk_fixture::done_message(),
+            });
+        }
+    }
+}
+
+impl Drop for GatedRun {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 pub struct Package {
     pub fixture: Fixture,
     pub root: PathBuf,

@@ -23,13 +23,14 @@ def lifecycle(frame, action):
     request_id += 1
     send(dict(type="lifecycle_call", access=access(frame),
               request=request_id, action=action))
+    record("lifecycle_sent", request=request_id, access=access(frame), action=action)
 
 
-def service(frame, method, params=None):
+def service(frame, method, params=None, target="ui"):
     global request_id
     request_id += 1
     value = dict(type="service_call", access=access(frame),
-                 request=request_id, service="ui", method=method)
+                 request=request_id, service=target, method=method)
     if params is not None:
         value["params"] = params
     send(value)
@@ -62,6 +63,8 @@ while True:
         if operation["type"] == "command":
             command = frame
             lifecycle(frame, next(actions))
+            if CONFIG.get("wait_probe", False):
+                service(frame, "is_idle", target="context")
         else:
             channel = operation["channel"]
             if channel == "session_before_switch":
@@ -69,6 +72,12 @@ while True:
                 denial = receive()
                 assert denial["type"] == "lifecycle_error", denial
                 assert denial["error"]["code"] == "command_context_required", denial
+            if channel == "session_start" and CONFIG.get("event_wait", False):
+                lifecycle(frame, dict(type="wait_for_idle"))
+                denial = receive()
+                assert denial["type"] == "lifecycle_error", denial
+                assert denial["error"]["code"] == "command_context_required", denial
+                record("event_wait_denied", frame=denial)
             if channel == "session_start" and CONFIG["dialog"]:
                 service(frame, "confirm", dict(title="C2 pending", message="continue?"))
                 answer = receive()
@@ -105,6 +114,9 @@ while True:
             record("command_done")
         else:
             lifecycle(command, action)
+    elif kind == "service_complete":
+        assert CONFIG["wait_probe"], frame
+        record("wait_probe_result", frame=frame)
     elif kind in ("generation_advanced", "scope_retired", "cancel_scope"):
         pass
     else:
