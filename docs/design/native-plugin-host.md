@@ -144,7 +144,8 @@ No unit alone completes the ticket.
 
 1. Generic chord lifetime, publication-ownership, acceptance, and exact spawn
    cleanup corrections.
-2. Guarded selected-service attachments and original-operation feeds.
+2. Original-operation feed admission and ordered delivery, then guarded
+   selected-service attachments and exact producer ownership.
 3. Child failed-activation retirement and late-state draining.
 4. Private host preparation, duplex dispatch, owner grants, and process supervision.
 5. Native method, callback, state, keyed-observation, cancellation, partial-reload,
@@ -164,3 +165,50 @@ The ticket remains open until required review and CI pass and the implementation
 merges.
 Product adapters, artifact verification, execution consent, and package-selection
 integration remain downstream.
+
+## State feeds precede selection wiring
+
+Stable `ServiceView` and `RemoteFacade` handles follow replacements.
+A native subscription instead needs one producer incarnation and its original
+operation batches.
+Ordinary value subscriptions cannot reconstruct those batches.
+
+Two implementation sketches compared a retained selected-producer capability
+with a borrowed selection that admits an owned subscription.
+The borrowed selection exposes less retained authority.
+The selected implementation combines that interface with batch capture before
+callbacks, rather than a fallible delivery journal that changes existing
+synchronous source-listener behavior.
+
+The first implementation unit establishes the state-feed foundation.
+It does not yet establish selected-provider authority or attachment propagation.
+
+- Admission captures a complete snapshot and registers an inactive feed without
+  invoking its listener.
+- A pending feed buffers original publications until its owner activates it after
+  the snapshot acknowledgement.
+- Publication captures the original operations and producer sequence into every
+  admitted feed before any callback can publish again.
+- Delivery runs outside state locks and mutable borrows.
+  Nested publication cannot overtake an older batch in another feed.
+- Buffer exhaustion terminates the affected feed explicitly.
+  Dropping a pending or active subscription releases only that registration.
+- Replica clear or replacement ends its old feeds rather than hydrating them
+  from the successor.
+- An incoming source's own scope retirement ends its feeds even while a caller
+  retains the source.
+- Under unwinding panic semantics, feed delivery catches listener and
+  error-reporter panics so other feeds can drain.
+  This does not cover panic-abort builds or panicking resource destructors.
+- Existing fallible source-listener delivery and incoming publication acceptance
+  remain separate from feed delivery.
+
+After the foundation passes CI, selected-service wiring must preserve every
+layered access gate and fence the producer independently of the consumer.
+Loopback provenance must accompany the exact selected subscription snapshot and
+updates, not come from a later lookup that could find a replacement.
+External facades can provide exact feeds without process-local attachments.
+
+The foundation changes no native protocol, provider routing, artifact checks, or
+execution-consent policy.
+The local, loopback, and external selected-service proof gate remains required.

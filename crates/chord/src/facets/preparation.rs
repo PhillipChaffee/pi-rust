@@ -49,6 +49,7 @@ struct ScopeInner {
     retirement: AbortController,
     claimed: Cell<bool>,
     attached: Cell<bool>,
+    retirement_callbacks: RefCell<Vec<Weak<dyn Fn()>>>,
 }
 
 impl FacetScope {
@@ -60,6 +61,7 @@ impl FacetScope {
             retirement: AbortController::new(),
             claimed: Cell::new(false),
             attached: Cell::new(false),
+            retirement_callbacks: RefCell::new(Vec::new()),
         }))
     }
 
@@ -130,10 +132,29 @@ impl FacetScope {
         Ok(())
     }
 
+    pub(crate) fn on_retire(&self, callback: &Rc<dyn Fn()>) {
+        if self.is_retired() {
+            callback();
+            return;
+        }
+        let mut callbacks = self.0.retirement_callbacks.borrow_mut();
+        callbacks.retain(|callback| callback.strong_count() != 0);
+        callbacks.push(Rc::downgrade(callback));
+    }
+
     pub(crate) fn retire(&self) {
+        if self.is_retired() {
+            return;
+        }
         self.0
             .retirement
             .abort("Facet publication scope is retired");
+        let callbacks = std::mem::take(&mut *self.0.retirement_callbacks.borrow_mut());
+        for callback in callbacks {
+            if let Some(callback) = callback.upgrade() {
+                callback();
+            }
+        }
     }
 }
 
