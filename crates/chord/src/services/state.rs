@@ -10,6 +10,7 @@
 //! handle type itself carries those roles here, so the registry disappears.
 
 use std::cell::RefCell;
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
@@ -20,6 +21,12 @@ use crate::errors::ChordError;
 use crate::facets::preparation::FacetScope;
 use crate::handle::{ErrorReporter, no_error_reporter};
 use crate::types::{JsonValue, ReplicatedStateDelivery, ReplicatedStateDeliveryKind, Unsubscribe};
+
+mod feed;
+use feed::FeedRegistry;
+pub use feed::{
+    ActiveStateFeed, PendingStateFeed, StateFeedEnd, StateFeedEvent, StateFeedListener,
+};
 
 /// The context for synthetic service deliveries without a caller.
 #[must_use]
@@ -56,8 +63,9 @@ impl<T> ListenerList<T> {
         id
     }
 
-    fn remove(&mut self, id: u64) {
-        self.entries.retain(|(stored, _)| *stored != id);
+    fn remove(&mut self, id: u64) -> Option<T> {
+        let index = self.entries.iter().position(|(stored, _)| *stored == id)?;
+        Some(self.entries.remove(index).1)
     }
 }
 
@@ -77,6 +85,7 @@ struct MutableStateInner {
     sequence: u64,
     listeners: ListenerList<ValueListener>,
     source_listeners: ListenerList<SourceListener>,
+    feeds: FeedRegistry,
 }
 
 /// Initialized mutable state a producer exposes through a service implementation.
@@ -119,6 +128,7 @@ impl MutableReplicatedState {
             sequence: 0,
             listeners: ListenerList::new(),
             source_listeners: ListenerList::new(),
+            feeds: FeedRegistry::default(),
         })))
     }
 
@@ -138,6 +148,22 @@ impl MutableReplicatedState {
     #[must_use]
     pub fn sequence(&self) -> u64 {
         lock_state(&self.0, "state lock").sequence
+    }
+
+    /// Flushes pending mutations, then atomically captures a baseline and feed.
+    /// Existing listeners may run during the flush; this feed starts only on
+    /// activation. This grants no provider selection.
+    ///
+    /// # Errors
+    /// Propagates an existing source listener's flush delivery error.
+    pub fn admit(&self, capacity: NonZeroUsize) -> Result<PendingStateFeed, ChordError> {
+        self.publish(&service_delivery_context())?;
+        let mut inner = lock_state(&self.0, "state lock");
+        let snapshot = StateSnapshot {
+            sequence: inner.sequence,
+            ops: vec![Op::Replace(inner.published.clone())],
+        };
+        Ok(inner.feeds.admit(snapshot, capacity, no_error_reporter()))
     }
 
     /// Accesses the tracked surface, the `state.` proxy writes upstream
@@ -164,7 +190,7 @@ impl MutableReplicatedState {
     /// vocabulary cannot make happen; a panic here is a port bug, not a
     /// runtime condition.
     pub fn publish(&self, context: &Context) -> Result<(), ChordError> {
-        let (ops, sequence, published, sources, listeners) = {
+        let (ops, sequence, published, sources, listeners, feeds) = {
             let mut inner = lock_state(&self.0, "state lock");
             let ops = inner.tracker.flush();
             if ops.is_empty() {
@@ -178,6 +204,11 @@ impl MutableReplicatedState {
             let published = apply_immutable(Some(inner.published.clone()), &ops)
                 .expect("tracker-emitted ops apply to their own baseline");
             inner.published = published.clone();
+            let publication = StatePublication {
+                sequence: inner.sequence,
+                ops: ops.clone(),
+            };
+            let feeds = inner.feeds.collect(&publication, context);
             (
                 ops,
                 inner.sequence,
@@ -194,8 +225,10 @@ impl MutableReplicatedState {
                     .iter()
                     .map(|(_, l)| l.clone())
                     .collect::<Vec<ValueListener>>(),
+                feeds,
             )
         };
+        let _feeds = feeds;
         for source in &sources {
             source(&ops, sequence, context)?;
         }
@@ -222,17 +255,22 @@ impl MutableReplicatedState {
     pub fn subscribe(&self, listener: ValueListener) -> Result<Unsubscribe, ChordError> {
         let context = service_delivery_context();
         self.publish(&context)?;
-        let mut inner = lock_state(&self.0, "state lock");
-        let id = inner.listeners.add(listener.clone());
-        let delivery = ReplicatedStateDelivery {
-            kind: ReplicatedStateDeliveryKind::Hydrate,
-            sequence: inner.sequence,
+        let (id, published, delivery) = {
+            let mut inner = lock_state(&self.0, "state lock");
+            (
+                inner.listeners.add(listener.clone()),
+                inner.published.clone(),
+                ReplicatedStateDelivery {
+                    kind: ReplicatedStateDeliveryKind::Hydrate,
+                    sequence: inner.sequence,
+                },
+            )
         };
-        listener(&inner.published, &context, &delivery);
-        drop(inner);
+        listener(&published, &context, &delivery);
         let state = self.clone();
         Ok(Box::new(move || {
-            lock_state(&state.0, "state lock").listeners.remove(id);
+            let removed = lock_state(&state.0, "state lock").listeners.remove(id);
+            drop(removed);
         }))
     }
 
@@ -245,9 +283,10 @@ impl MutableReplicatedState {
             .add(listener);
         let state = self.clone();
         Box::new(move || {
-            lock_state(&state.0, "state lock")
+            let removed = lock_state(&state.0, "state lock")
                 .source_listeners
                 .remove(id);
+            drop(removed);
         })
     }
 }
@@ -257,6 +296,7 @@ struct ReplicaInner {
     sequence: Option<u64>,
     listeners: ListenerList<ValueListener>,
     report_error: ErrorReporter,
+    feeds: FeedRegistry,
 }
 
 /// A cold read-only state used by service consumers until a complete snapshot arrives, upstream's `ReplicatedStateReplica`.
@@ -287,6 +327,7 @@ impl ReplicatedStateReplica {
             sequence: None,
             listeners: ListenerList::new(),
             report_error,
+            feeds: FeedRegistry::default(),
         })))
     }
 
@@ -297,6 +338,29 @@ impl ReplicatedStateReplica {
         lock_state(&self.0, "replica lock").value.clone()
     }
 
+    /// Captures this hydrated incarnation, never a later replacement.
+    ///
+    /// # Errors
+    /// Rejects a cold or cleared replica. Activation of a retired pending feed
+    /// drains only its collected history and terminal event.
+    pub fn admit(&self, capacity: NonZeroUsize) -> Result<PendingStateFeed, ChordError> {
+        let mut inner = lock_state(&self.0, "replica lock");
+        let (Some(sequence), Some(value)) = (inner.sequence, inner.value.clone()) else {
+            return Err(ChordError::Message(
+                "Replicated state is unavailable".into(),
+            ));
+        };
+        let reporter = inner.report_error.clone();
+        Ok(inner.feeds.admit(
+            StateSnapshot {
+                sequence,
+                ops: vec![Op::Replace(value)],
+            },
+            capacity,
+            reporter,
+        ))
+    }
+
     /// Subscribes; an already-hydrated replica delivers one hydrate
     /// immediately.
     #[must_use]
@@ -305,10 +369,16 @@ impl ReplicatedStateReplica {
         reason = "the listener is registered and then invoked for a possible hydrate delivery; the by-value signature is the ported public surface"
     )]
     pub fn subscribe(&self, listener: ValueListener) -> Unsubscribe {
-        let mut inner = lock_state(&self.0, "replica lock");
-        let id = inner.listeners.add(listener.clone());
-        if let Some(value) = inner.value.clone()
-            && let Some(sequence) = inner.sequence
+        let (id, value, sequence) = {
+            let mut inner = lock_state(&self.0, "replica lock");
+            (
+                inner.listeners.add(listener.clone()),
+                inner.value.clone(),
+                inner.sequence,
+            )
+        };
+        if let Some(value) = value
+            && let Some(sequence) = sequence
         {
             let delivery = ReplicatedStateDelivery {
                 kind: ReplicatedStateDeliveryKind::Hydrate,
@@ -316,10 +386,10 @@ impl ReplicatedStateReplica {
             };
             listener(&value, &service_delivery_context(), &delivery);
         }
-        drop(inner);
         let replica = self.clone();
         Box::new(move || {
-            lock_state(&replica.0, "replica lock").listeners.remove(id);
+            let removed = lock_state(&replica.0, "replica lock").listeners.remove(id);
+            drop(removed);
         })
     }
 
@@ -334,15 +404,27 @@ impl ReplicatedStateReplica {
             ));
         }
         let value = apply_immutable(None, ops)?;
-        let mut inner = lock_state(&self.0, "replica lock");
-        inner.sequence = Some(sequence);
-        inner.value = Some(value);
+        let (retired, listeners, reporter) = {
+            let mut inner = lock_state(&self.0, "replica lock");
+            inner.sequence = Some(sequence);
+            inner.value = Some(value.clone());
+            (
+                std::mem::take(&mut inner.feeds),
+                inner
+                    .listeners
+                    .entries
+                    .iter()
+                    .map(|(_, l)| l.clone())
+                    .collect::<Vec<_>>(),
+                inner.report_error.clone(),
+            )
+        };
+        retired.retire();
         let delivery = ReplicatedStateDelivery {
             kind: ReplicatedStateDeliveryKind::Hydrate,
             sequence,
         };
-        deliver_all(&inner, context, &delivery);
-        drop(inner);
+        deliver_all(&value, listeners, &reporter, context, &delivery);
         Ok(())
     }
 
@@ -353,28 +435,62 @@ impl ReplicatedStateReplica {
     /// sequence is not exactly one past the applied one — the gap clears the
     /// replica before the error surfaces.
     pub fn update(&self, sequence: u64, ops: &[Op], context: &Context) -> Result<(), ChordError> {
-        let mut inner = lock_state(&self.0, "replica lock");
-        let ReplicaInner {
-            value,
-            sequence: applied_sequence,
-            ..
-        } = &mut *inner;
-        apply_revision(value, applied_sequence, sequence, ops)?;
+        let (result, retired, feeds, listeners, reporter) = {
+            let mut inner = lock_state(&self.0, "replica lock");
+            let ReplicaInner {
+                value,
+                sequence: applied_sequence,
+                ..
+            } = &mut *inner;
+            let result = apply_revision(value, applied_sequence, sequence, ops);
+            let retired = if inner.value.is_none() {
+                std::mem::take(&mut inner.feeds)
+            } else {
+                FeedRegistry::default()
+            };
+            let feeds = result.as_ref().ok().map(|_| {
+                inner.feeds.collect(
+                    &StatePublication {
+                        sequence,
+                        ops: ops.to_vec(),
+                    },
+                    context,
+                )
+            });
+            (
+                result,
+                retired,
+                feeds,
+                inner
+                    .listeners
+                    .entries
+                    .iter()
+                    .map(|(_, l)| l.clone())
+                    .collect::<Vec<_>>(),
+                inner.report_error.clone(),
+            )
+        };
+        retired.retire();
+        let _feeds = feeds;
+        let value = result?;
         let delivery = ReplicatedStateDelivery {
             kind: ReplicatedStateDeliveryKind::Update,
             sequence,
         };
-        deliver_all(&inner, context, &delivery);
-        drop(inner);
+        deliver_all(&value, listeners, &reporter, context, &delivery);
         Ok(())
     }
 
     /// Drops the retained value and sequence, the cold state a consumer
     /// restarts from.
     pub fn clear(&self) {
-        let mut inner = lock_state(&self.0, "replica lock");
-        inner.value = None;
-        inner.sequence = None;
+        let retired = {
+            let mut inner = lock_state(&self.0, "replica lock");
+            inner.value = None;
+            inner.sequence = None;
+            std::mem::take(&mut inner.feeds)
+        };
+        retired.retire();
     }
 }
 
@@ -431,6 +547,7 @@ impl PublicationCommit {
 
 struct IncomingInner {
     scope: FacetScope,
+    retirement_callback: Option<Rc<dyn Fn()>>,
     owner: Option<Rc<()>>,
     retired: bool,
     delivering: bool,
@@ -440,6 +557,7 @@ struct IncomingInner {
     listeners: ListenerList<ValueListener>,
     sources: ListenerList<SourceListener>,
     reporter: ErrorReporter,
+    feeds: FeedRegistry,
 }
 
 /// A sealed provider source: either a local writer or incoming read-only state.
@@ -489,8 +607,10 @@ impl IncomingState {
             ));
         }
         let value = apply_immutable(None, &initial.ops)?;
-        Ok(Self(Rc::new(RefCell::new(IncomingInner {
+        let retirement_scope = scope.clone();
+        let state = Rc::new(RefCell::new(IncomingInner {
             scope,
+            retirement_callback: None,
             owner: None,
             retired: false,
             delivering: false,
@@ -500,7 +620,19 @@ impl IncomingState {
             listeners: ListenerList::new(),
             sources: ListenerList::new(),
             reporter,
-        }))))
+            feeds: FeedRegistry::default(),
+        }));
+        let callback: Rc<dyn Fn()> = Rc::new({
+            let state = Rc::downgrade(&state);
+            move || {
+                if let Some(state) = state.upgrade() {
+                    PublishedState(PublicationSource::Incoming(state)).retire();
+                }
+            }
+        });
+        state.borrow_mut().retirement_callback = Some(callback.clone());
+        retirement_scope.on_retire(&callback);
+        Ok(Self(state))
     }
 
     /// Retains this exact producer source, never a replacement's member slot.
@@ -512,7 +644,7 @@ impl IncomingState {
     /// Retires this ingress so later publications and new snapshots reject,
     /// while preserving retained read-only [`PublishedState::value`] reads.
     pub fn close(&self) {
-        self.0.borrow_mut().retired = true;
+        self.source().retire();
     }
 
     /// Applies the next batch and reports commit acceptance separately from
@@ -551,10 +683,20 @@ impl IncomingState {
             } = &mut *inner;
             let value = match apply_revision(value, sequence, batch.sequence, &batch.ops) {
                 Ok(value) => value,
-                Err(error) => return PublicationCommit::Rejected(error),
+                Err(error) => {
+                    let retired = if inner.value.is_none() {
+                        std::mem::take(&mut inner.feeds)
+                    } else {
+                        FeedRegistry::default()
+                    };
+                    drop(inner);
+                    retired.retire();
+                    return PublicationCommit::Rejected(error);
+                }
             };
             inner.snapshot_ops = vec![Op::Replace(value.clone())];
             inner.delivering = true;
+            let feeds = inner.feeds.collect(batch, context);
             (
                 value,
                 inner
@@ -570,10 +712,12 @@ impl IncomingState {
                     .map(|(_, listener)| listener.clone())
                     .collect::<Vec<_>>(),
                 inner.reporter.clone(),
+                feeds,
             )
         };
         let _guard = DeliveryGuard(source);
-        let (value, sources, listeners, reporter) = committed;
+        let (value, sources, listeners, reporter, feeds) = committed;
+        let _feeds = feeds;
         let delivery = (|| {
             for listener in sources {
                 if source.borrow().retired || source.borrow().scope.assert_live().is_err() {
@@ -615,6 +759,33 @@ impl IncomingState {
 }
 
 impl PublishedState {
+    /// Admits a bounded exact-source feed without selecting or retaining a graph.
+    /// The baseline and registration are atomic; feed callbacks start on activation.
+    ///
+    /// # Errors
+    /// Rejects unavailable/retired incoming state or a local pending flush failure.
+    pub fn admit(&self, capacity: NonZeroUsize) -> Result<PendingStateFeed, ChordError> {
+        match &self.0 {
+            PublicationSource::Local(state) => state.admit(capacity),
+            PublicationSource::Incoming(state) => {
+                let mut inner = state.borrow_mut();
+                inner.scope.assert_live()?;
+                if inner.retired {
+                    return Err(ChordError::Message("Incoming state is retired".into()));
+                }
+                let (Some(sequence), Some(_)) = (inner.sequence, inner.value.as_ref()) else {
+                    return Err(ChordError::Message("Incoming state is unavailable".into()));
+                };
+                let snapshot = StateSnapshot {
+                    sequence,
+                    ops: inner.snapshot_ops.clone(),
+                };
+                let reporter = inner.reporter.clone();
+                Ok(inner.feeds.admit(snapshot, capacity, reporter))
+            }
+        }
+    }
+
     /// Last accepted value; retirement preserves retained source reads.
     #[must_use]
     pub fn value(&self) -> Option<JsonValue> {
@@ -646,7 +817,10 @@ impl PublishedState {
                     },
                 );
                 let state = state.clone();
-                Ok(Box::new(move || state.borrow_mut().listeners.remove(id)))
+                Ok(Box::new(move || {
+                    let removed = state.borrow_mut().listeners.remove(id);
+                    drop(removed);
+                }))
             }
         }
     }
@@ -687,7 +861,10 @@ impl PublishedState {
             PublicationSource::Incoming(state) => {
                 let id = state.borrow_mut().sources.add(listener);
                 let state = state.clone();
-                Box::new(move || state.borrow_mut().sources.remove(id))
+                Box::new(move || {
+                    let removed = state.borrow_mut().sources.remove(id);
+                    drop(removed);
+                })
             }
         }
     }
@@ -732,7 +909,12 @@ impl PublishedState {
 
     pub(crate) fn retire(&self) {
         if let PublicationSource::Incoming(state) = &self.0 {
-            state.borrow_mut().retired = true;
+            let retired = {
+                let mut inner = state.borrow_mut();
+                inner.retired = true;
+                std::mem::take(&mut inner.feeds)
+            };
+            retired.retire();
         }
     }
 }
@@ -761,21 +943,18 @@ fn apply_revision(
     Ok(applied)
 }
 
-fn deliver_all(inner: &ReplicaInner, context: &Context, delivery: &ReplicatedStateDelivery) {
-    let Some(value) = inner.value.clone() else {
-        return;
-    };
-    let listeners: Vec<ValueListener> = inner
-        .listeners
-        .entries
-        .iter()
-        .map(|(_, l)| l.clone())
-        .collect();
+fn deliver_all(
+    value: &JsonValue,
+    listeners: Vec<ValueListener>,
+    reporter: &ErrorReporter,
+    context: &Context,
+    delivery: &ReplicatedStateDelivery,
+) {
     for listener in listeners {
         let result =
-            std::panic::catch_unwind(AssertUnwindSafe(|| listener(&value, context, delivery)));
+            std::panic::catch_unwind(AssertUnwindSafe(|| listener(value, context, delivery)));
         if let Err(panic) = result {
-            (inner.report_error)(&ChordError::Message(panic_message(&*panic)));
+            reporter(&ChordError::Message(panic_message(&*panic)));
         }
     }
 }

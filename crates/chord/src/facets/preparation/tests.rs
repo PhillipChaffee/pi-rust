@@ -81,6 +81,37 @@ fn scope_attachment_and_retirement_signal_share_single_state() {
     );
 }
 
+#[test]
+fn local_retirement_callbacks_are_weak_pruned_and_immediate_after_retirement() {
+    let scope = FacetScope::new(ExecutionDomain::isolated());
+    for _ in 0..16 {
+        let callback: Rc<dyn Fn()> = Rc::new(|| {});
+        scope.on_retire(&callback);
+        assert_eq!(scope.0.retirement_callbacks.borrow().len(), 1);
+    }
+    let calls = Rc::new(Cell::new(0));
+    let callback: Rc<dyn Fn()> = Rc::new({
+        let scope = scope.clone();
+        let calls = calls.clone();
+        move || {
+            assert!(scope.is_retired());
+            assert!(scope.0.retirement_callbacks.borrow().is_empty());
+            scope.retire();
+            let immediate: Rc<dyn Fn()> = Rc::new({
+                let calls = calls.clone();
+                move || calls.set(calls.get() + 1)
+            });
+            scope.on_retire(&immediate);
+            calls.set(calls.get() + 1);
+        }
+    });
+    scope.on_retire(&callback);
+    scope.retire();
+    scope.retire();
+    assert_eq!(calls.get(), 2);
+    assert!(scope.0.retirement_callbacks.borrow().is_empty());
+}
+
 #[derive(Default)]
 struct ProxyState {
     runtime: Option<WeakFacetRuntime>,
