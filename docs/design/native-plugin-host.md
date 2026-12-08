@@ -212,3 +212,12 @@ External facades can provide exact feeds without process-local attachments.
 The foundation changes no native protocol, provider routing, artifact checks, or
 execution-consent policy.
 The local, loopback, and external selected-service proof gate remains required.
+
+The proposed
+[selected-service ownership design](selected-service-ownership.md)
+uses a borrowed selection and exact-source loopback admission.
+Sequential provider callbacks can overtake a delayed replica, so its value is not
+the selected feed's admission baseline.
+The [implementation plan](../superpowers/plans/2026-12-08-selected-service-ownership.md)
+awaits API and scope review. No selected-service implementation or runtime result
+is claimed.
