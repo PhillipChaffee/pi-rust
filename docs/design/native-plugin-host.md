@@ -215,9 +215,17 @@ The local, loopback, and external selected-service proof gate remains required.
 
 The proposed
 [selected-service ownership design](selected-service-ownership.md)
-uses a borrowed selection and exact-source loopback admission.
-Sequential provider callbacks can overtake a delayed replica, so its value is not
-the selected feed's admission baseline.
+borrows the graph's selection. Loopback admits from the exact source captured
+with its subscription, so the feed baseline can lead the ordinary facade.
+Chord's proposed endpoint captures the committed baseline and original deltas
+before a callback can publish again. Its [failure contract remains open](selected-service-ownership.md#the-publisher-compatibility-gate):
+ordered delivery can reach a publisher that an earlier source error would skip.
+External bindings admit from a complete, valid replica in receipt order.
+Cutover marks all retiring signals and fences their feeds before waking a waiter.
+Last binding-handle drop ends selected access; retained ordinary views keep
+their original gates. The bridge checks its consumer signal before activation
+and forwarding. The native owner must drive outside disposal through all
+pending opens and closes; a delegated close can await only a handoff created
+inside the binding's active poll.
 The [implementation plan](../superpowers/plans/2026-12-08-selected-service-ownership.md)
-awaits API and scope review. No selected-service implementation or runtime result
-is claimed.
+gives the decision traces and CI cases for this prerequisite.
